@@ -20,8 +20,8 @@ Solver "Conduction (FEM)":
   * trilinear 8-node hexahedral finite elements; laminates (FR-4, G10, CFK) are orthotropic:
     the through-plane axis is the thinnest extent of the body.
   * exposed faces lose heat by convection (natural-convection correlations for vertical,
-    upward- and downward-facing surfaces with gravity along -Z, forced air from an air speed,
-    or a fixed h) and by radiation to the ambient. Air enclosed in a housing conducts heat as
+    upward- and downward-facing surfaces with gravity along -Z, or a fixed h; moving air
+    from a fan belongs to the Airflow solver) and by radiation to the ambient. Air enclosed in a housing conducts heat as
     still air. Face conditions: fixed temperature, heat flux, own convection, insulated.
   * steady state by Picard iteration over the non-linear surface terms, transient by implicit
     Euler; each linear system is solved by conjugate gradients with a two-level preconditioner.
@@ -503,9 +503,8 @@ FLOW_KINDS = ("fan", "vent")    # airflow devices placed in the study (not solid
 DEFAULT_SETTINGS = {
     "mode": "conduction",      # "conduction" (FEM, air on the surfaces) or "airflow" (CHT)
     "ambient_c": 25.0,         # ambient air and surroundings
-    "convection": "natural",   # "natural" (correlations, gravity -Z), "forced" (air speed) or "fixed"
+    "convection": "natural",   # "natural" (correlations, gravity -Z) or "fixed"
     "h": 10.0,                 # W/(m²·K) for "fixed"
-    "air_speed": 1.0,          # m/s for "forced" (flow along the surfaces, e.g. from a fan)
     "radiation": True,
     "cell_mm": 0.0,            # 0 = automatic
     "max_cells": 400000,
@@ -1524,9 +1523,8 @@ def study_settings(data):
                 settings[key] = str(value)
         except (TypeError, ValueError):
             pass
-    if settings["convection"] not in ("natural", "forced", "fixed"):
-        settings["convection"] = "natural"
-    settings["air_speed"] = max(0.0, settings["air_speed"])
+    if settings["convection"] not in ("natural", "fixed"):
+        settings["convection"] = "natural"      # (also studies saved with the former "forced")
     if settings["mode"] not in ("conduction", "airflow", "structural"):
         settings["mode"] = "conduction"
     if settings["struct_analysis"] not in STRUCTURAL_ANALYSES:
@@ -1589,8 +1587,6 @@ def estimate_time_constant(study):
     if capacity <= 0 or area <= 0:
         return None
     h = settings["h"] if settings["convection"] == "fixed" else 7.0
-    if settings["convection"] == "forced":
-        h = max(h, float(_forced_h(settings["air_speed"], 0.05)))
     if settings["radiation"]:
         h += 6.0 * emissive / area            # ≈ 4 σ T³ ε near room temperature
     return capacity / max(h * area, 1e-12)
@@ -1942,7 +1938,8 @@ def voxelize(V_cells, shape):
 
 def _natural_h(dT, length, orientation):
     """Natural-convection coefficient W/(m²·K) of air (simplified correlations, Holman):
-    orientation 0 = vertical, 1 = hot surface facing up, 2 = facing down. `length` in m."""
+    orientation 0 = vertical, 1 = hot surface facing up, 2 = facing down. `length` in m: the
+    height of a vertical surface, the side length of a horizontal one."""
     dT = np.maximum(dT, 0.05)
     ra = 9.3e7 * dT * length ** 3                     # Rayleigh number of air near 300 K
     vertical = np.where(ra < 1e9, 1.42 * (dT / length) ** 0.25, 1.31 * dT ** (1.0 / 3.0))
@@ -4776,12 +4773,13 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
         for body in bodies] + [1.0])
     face_length = np.where(orientation == 0, vertical_length[face_body],
                            horizontal_length[face_body])
-    forced_h = None
-    if settings["convection"] == "forced":
-        # flow along the surface: the length of a face is the body's mean extent in its plane
-        along = np.array([[max((body["extent"].sum() - body["extent"][axis]) / 2.0, 2.0) / 1000.0
-                           for axis in range(3)] for body in bodies] + [[1.0] * 3])
-        forced_h = _forced_h(settings["air_speed"], along[face_body, face_dir // 2])
+    # air on horizontal faces: the simplified correlations of _natural_h take the side length of
+    # the face (4 · area / perimeter: the side of a square, twice the width of a long strip).
+    # With area / perimeter, a quarter of it, the top and bottom of a block came out 40 % too
+    # well cooled — a 50 mm cube 13 % cooler than measured (the liquids' correlations in
+    # _liquid_natural_h do take area / perimeter)
+    air_length = np.where(orientation == 0, vertical_length[face_body],
+                          np.maximum(4.0 * horizontal_length[face_body], 0.005))
     face_emissivity = np.array([body["emissivity"] for body in bodies] + [0.0])[face_body]
     exposed_area = np.bincount(face_body, face_area, air_index + 1)
     if exposed_area.sum() <= 0:
@@ -5010,9 +5008,7 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
         else:
             mean = np.bincount(face_body, face_t * face_area, air_index + 1) / \
                 np.maximum(exposed_area, 1e-30)
-            convection = _natural_h(mean[face_body] - ambient, face_length, orientation)
-            if forced_h is not None:              # mixed convection: natural and forced combined
-                convection = np.cbrt(convection ** 3 + forced_h ** 3)
+            convection = _natural_h(mean[face_body] - ambient, air_length, orientation)
         radiation = np.zeros(len(face_t))
         if settings["radiation"]:
             tk = face_t + 273.15
@@ -8375,7 +8371,6 @@ SWEEP_PARAMETERS = {   # kind: (title, unit, target: "body" | "part" | "flux" | 
     "contact": ("Contact resistance / layer thickness", "", "contact"),
     "ambient": ("Ambient temperature", "°C", None),
     "h": ("Convection coefficient h (fixed)", "W/m²K", None),
-    "air_speed": ("Air speed (forced air)", "m/s", None),
     "fan_flow": ("Volume flow of a fan", "m³/h", "fan"),
     "coolant_flow": ("Flow rate of a coolant channel", "L/min", "coolant"),
     "coolant_inlet": ("Inlet temperature of a coolant channel", "°C", "coolant"),
@@ -8478,13 +8473,10 @@ def sweep_apply(study, sweep, value):
             raise ThermalError(f"The swept part '{name}' is not in the study (any more).")
         return found
 
-    if kind in ("ambient", "h", "air_speed", "inlet_speed"):
-        settings[{"ambient": "ambient_c", "h": "h", "air_speed": "air_speed",
-                  "inlet_speed": "inlet_speed"}[kind]] = float(value)
+    if kind in ("ambient", "h", "inlet_speed"):
+        settings[{"ambient": "ambient_c", "h": "h", "inlet_speed": "inlet_speed"}[kind]] = float(value)
         if kind == "h":
             settings["convection"] = "fixed"
-        elif kind == "air_speed":
-            settings["convection"] = "forced"
     elif kind == "cell":
         settings["flow_cell_mm" if settings["mode"] == "airflow" else "cell_mm"] = max(1e-3, float(value))
     elif kind in ("power", "material", "emissivity", "setpoint"):
@@ -10954,9 +10946,8 @@ class SweepDialog(QDialog):
         kind = self.cb_parameter.currentData()
         target = self.cb_target.currentData()
         settings = study["settings"]
-        if kind in ("ambient", "h", "air_speed", "inlet_speed"):
-            return settings[{"ambient": "ambient_c", "h": "h", "air_speed": "air_speed",
-                             "inlet_speed": "inlet_speed"}[kind]]
+        if kind in ("ambient", "h", "inlet_speed"):
+            return settings[{"ambient": "ambient_c", "h": "h", "inlet_speed": "inlet_speed"}[kind]]
         if kind == "cell":
             value = settings["flow_cell_mm" if settings["mode"] == "airflow" else "cell_mm"]
             if value <= 0:
@@ -11120,7 +11111,7 @@ class SweepDialog(QDialog):
         if kind in ("fan_flow", "inlet_speed") and mode != "airflow":
             problems.append("This parameter acts in the Airflow + heat solver only (Simulation "
                             "panel → Solver).")
-        if kind in ("h", "air_speed") and mode == "airflow":
+        if kind == "h" and mode == "airflow":
             problems.append("This parameter acts in the Conduction solver only.")
         if problems:
             text = "⚠ " + " ".join(problems)
@@ -12762,18 +12753,13 @@ class ThermalDialog(QDialog):
         self._environment_rows += [self.sp_ambient, put(self.sp_ambient, "Ambient:")]
         self.cb_convection = QComboBox()
         self.cb_convection.addItem("Natural convection (auto h)", "natural")
-        self.cb_convection.addItem("Forced air (air speed)", "forced")
         self.cb_convection.addItem("Fixed coefficient h", "fixed")
         self.cb_convection.setToolTip(
             "Natural convection: h from correlations for vertical, upward and downward facing "
-            "surfaces (gravity along −Z).\nForced air: air flows along the surfaces at the given "
-            "speed (flat-plate correlation, combined with natural convection).\nFixed: one heat "
-            "transfer coefficient for all surfaces (≈ 5–10 still air, 20–100 with a fan).")
+            "surfaces (gravity along −Z).\nFixed: one heat transfer coefficient for all surfaces "
+            "(≈ 5–10 still air, 20–100 with a fan).\nFor moving air place a fan and use the "
+            "Airflow + heat solver.")
         self._conduction_rows += [self.cb_convection, put(self.cb_convection, "Convection:")]
-        self.sp_air_speed = _spin(0.0, 100.0, " m/s", 0.1, decimals=2)
-        self.sp_air_speed.setToolTip("Speed of the air along the surfaces (a small fan gives "
-                                     "≈ 1–3 m/s)")
-        self._speed_rows = [self.sp_air_speed, put(self.sp_air_speed, "Air speed:")]
         self.sp_h = _spin(0.0, 100000.0, " W/m²K", 1.0, decimals=2)
         self._h_rows = [self.sp_h, put(self.sp_h, "h:")]
         self.chk_radiation = QCheckBox("Radiation to the surroundings")
@@ -12883,7 +12869,7 @@ class ThermalDialog(QDialog):
                             self.sp_max_cells, put(self.sp_max_cells, "Max cells:"),
                             self.lbl_estimate]
         put(self.lbl_estimate, span=True)
-        for widget in (self.sp_ambient, self.sp_h, self.sp_cell, self.sp_air_speed,
+        for widget in (self.sp_ambient, self.sp_h, self.sp_cell,
                        self.sp_flow_space, self.sp_flow_below, self.sp_flow_above,
                        self.sp_inlet_speed, self.sp_wall_temperature, self.sp_flow_cell):
             widget.valueChanged.connect(self._on_settings_edited)
@@ -12903,7 +12889,7 @@ class ThermalDialog(QDialog):
                                 self.chk_auto_cell, self.sp_cell, self.sp_max_cells,
                                 self.cb_analysis, self.sp_duration, self.cb_duration_unit,
                                 self.sp_time_steps, self.chk_initial_ambient, self.sp_initial,
-                                self.sp_air_speed, self.cb_mode, self.sp_flow_space,
+                                self.cb_mode, self.sp_flow_space,
                                 self.sp_flow_below, self.sp_flow_above, self.sp_inlet_speed,
                                 self.sp_wall_temperature, self.cb_turbulence,
                                 self.chk_auto_flow_cell, self.sp_flow_cell, self.sp_flow_max_cells,
@@ -15767,7 +15753,6 @@ class ThermalDialog(QDialog):
             self.cb_convection.setCurrentIndex(max(0, self.cb_convection.findData(
                 settings["convection"])))
             self.sp_h.setValue(settings["h"])
-            self.sp_air_speed.setValue(settings["air_speed"])
             self.chk_radiation.setChecked(settings["radiation"])
             automatic = settings["cell_mm"] <= 0
             self.chk_auto_cell.setChecked(automatic)
@@ -15819,7 +15804,6 @@ class ThermalDialog(QDialog):
             show(self._environment_rows, thermal)
             show(self._conduction_rows, not airflow and thermal)
             show(self._transient_rows, transient and not structural)
-            show(self._speed_rows, not airflow and thermal and settings["convection"] == "forced")
             show(self._h_rows, not airflow and thermal and settings["convection"] == "fixed")
             show(self._mesh_rows, not airflow and thermal)
             show(self._airflow_rows, airflow)
@@ -15844,7 +15828,6 @@ class ThermalDialog(QDialog):
         settings["ambient_c"] = float(self.sp_ambient.value())
         settings["convection"] = self.cb_convection.currentData()
         settings["h"] = float(self.sp_h.value())
-        settings["air_speed"] = float(self.sp_air_speed.value())
         settings["radiation"] = self.chk_radiation.isChecked()
         settings["cell_mm"] = 0.0 if self.chk_auto_cell.isChecked() else float(self.sp_cell.value())
         settings["max_cells"] = int(self.sp_max_cells.value())
@@ -17198,7 +17181,6 @@ class ThermalDialog(QDialog):
                                         "mixing": "Turbulent (mixing length)"}[settings["turbulence"]]))
         else:
             rows.append(("Convection", {"natural": "Natural convection (correlations)",
-                                        "forced": f"Forced air, {settings['air_speed']:g} m/s",
                                         "fixed": f"Fixed h = {settings['h']:g} W/m²K"}[settings["convection"]]))
         rows.append(("Radiation", "to the surroundings" if settings["radiation"] else "off"))
         if result is not None:

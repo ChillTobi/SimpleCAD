@@ -806,7 +806,7 @@ python build.py --platform linux --venv</code></pre>
 </ul>
 <h4>Airflow + heat (CHT)</h4>
 <ul>
-  <li>Air and solids on one <b>rectilinear grid</b> that is fine at the parts and grows towards the sides of the air box.</li>
+  <li>Air and solids on one <b>rectilinear grid</b> that is fine at the parts and grows towards the sides of the air box; the sides of every part's bounding box get a cell face, so stacked plates and blocks (a heat source on a board) keep their real thickness.</li>
   <li>Steady incompressible <b>Navier–Stokes</b> with <b>Boussinesq buoyancy</b>, finite volumes on a staggered grid, SIMPLEC with a pseudo time step. One energy equation for air and solids (conjugate heat transfer).</li>
   <li>Laminar or mixing-length eddy viscosity; a thermal wall function for coarse cells.</li>
   <li>Converged when the mass residual, temperature change and heat balance (within 0.5 %) settle.</li>

@@ -28,7 +28,9 @@ Solver "Conduction (FEM)":
 
 Solver "Airflow + heat (CHT)":
   * air and solids on one rectilinear grid that is fine at the parts and grows towards the sides
-    of an air box (open, wall, fixed-temperature wall, inlet or symmetry plane per side).
+    of an air box (open, wall, fixed-temperature wall, inlet or symmetry plane per side). The
+    sides of every part's bounding box get a cell face, so stacked plates and blocks (a heat
+    source on a board) keep their real thickness.
   * steady incompressible Navier–Stokes with Boussinesq buoyancy, finite volumes on a staggered
     grid, SIMPLEC with a pseudo time step; one energy equation for air and solids; laminar or a
     mixing-length eddy viscosity; a thermal wall function for coarse cells. Fans (fixed flow or
@@ -5924,12 +5926,29 @@ FLOW_BALANCE_TOLERANCE = 0.005
 MIXING_KAPPA = 0.41
 
 
-def _stretched_axis(lo_dom, lo_fine, hi_fine, hi_dom, h):
+FLOW_SNAP_SHARE = 0.3        # part faces closer together than this share of the cell size merge
+
+
+def _stretched_axis(lo_dom, lo_fine, hi_fine, hi_dom, h, planes=()):
     """Cell faces along one axis: cells of about h between lo_fine and hi_fine, growing
-    geometrically (FLOW_STRETCH, at most FLOW_MAX_RATIO · h) towards the domain ends."""
-    n = max(1, int(math.ceil((hi_fine - lo_fine) / h - 1e-6)))
-    fine = np.linspace(lo_fine, hi_fine, n + 1)
-    step = (hi_fine - lo_fine) / n
+    geometrically (FLOW_STRETCH, at most FLOW_MAX_RATIO · h) towards the domain ends.
+    `planes`: positions of part faces (the sides of the bodies' bounding boxes) between
+    lo_fine and hi_fine that get a cell face, so that plates and blocks keep their real
+    thickness (a cell-centre test alone makes a 1.6 mm board 1.2 mm thick on 1.2 mm cells,
+    and its heat spreading a quarter too small). Faces closer together than FLOW_SNAP_SHARE · h
+    merge."""
+    keep = [float(lo_fine)]
+    gap = FLOW_SNAP_SHARE * h
+    for value in sorted(float(v) for v in planes):
+        if value - keep[-1] >= gap and hi_fine - value >= gap:
+            keep.append(value)
+    keep.append(float(hi_fine))
+    pieces = [np.array([keep[0]])]
+    for start, stop in zip(keep[:-1], keep[1:]):
+        n = max(1, int(math.ceil((stop - start) / h - 1e-6)))
+        pieces.append(np.linspace(start, stop, n + 1)[1:])
+    fine = np.concatenate(pieces)
+    step = min(h, (hi_fine - lo_fine) / max(1, int(math.ceil((hi_fine - lo_fine) / h - 1e-6))))
 
     def grow(length):
         if length <= 1e-9:
@@ -5990,11 +6009,16 @@ def plan_flow_grid(jobs, settings, flow_items=()):
         if thin:
             h = min(h, _nice(max(min(thin) / 2.0, h / 4.0)))
     for _ in range(60):
-        lo_fine = np.where(size < h, (low + high) / 2.0 - h / 2.0, low)
-        hi_fine = np.where(size < h, (low + high) / 2.0 + h / 2.0, high)
+        # an extent thinner than a cell keeps its real size as one cell, unless it is so thin
+        # that the cell would be a sliver
+        sliver = size < FLOW_SNAP_SHARE * h
+        lo_fine = np.where(sliver, (low + high) / 2.0 - h / 2.0, low)
+        hi_fine = np.where(sliver, (low + high) / 2.0 + h / 2.0, high)
         dom_low = np.minimum(lo_fine - pad_low, lo_fine)
         dom_high = np.maximum(hi_fine + pad_high, hi_fine)
-        faces = [_stretched_axis(dom_low[a], lo_fine[a], hi_fine[a], dom_high[a], h) for a in range(3)]
+        faces = [_stretched_axis(dom_low[a], lo_fine[a], hi_fine[a], dom_high[a], h,
+                                 [box[side][a] for box in boxes for side in (0, 1)])
+                 for a in range(3)]
         shape = tuple(len(f) - 1 for f in faces)
         cells = int(np.prod(shape))
         if cells <= max_cells:

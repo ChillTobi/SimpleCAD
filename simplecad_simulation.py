@@ -7405,7 +7405,15 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
         matrix = _seven_point(sp, Sc, aP_relaxed, nb)
         inverse = 1.0 / aP_relaxed.ravel()
         preconditioner = spla.LinearOperator(matrix.shape, dtype=float, matvec=lambda v: inverse * v)
-        solution, _info = spla.bicgstab(matrix, b.ravel(), x0=U.ravel(), rtol=1e-3, atol=0.0,
+        # tolerance: a thousandth of the right-hand side, but always a tenth of the starting
+        # residual at most. The right-hand side holds the inertia and under-relaxation terms
+        # (∝ U), so against it alone a flow that still develops slowly counted as solved: the
+        # velocities froze, every change dropped to zero and the run reported convergence —
+        # with an inlet at 1 m/s a block read 61 °C instead of 30 °C
+        rhs = b.ravel()
+        tolerance = min(1e-3 * float(np.linalg.norm(rhs)),
+                        0.1 * float(np.linalg.norm(rhs - matrix @ U.ravel())))
+        solution, _info = spla.bicgstab(matrix, rhs, x0=U.ravel(), rtol=0.0, atol=tolerance,
                                         maxiter=60, M=preconditioner)
         if not np.all(np.isfinite(solution)):
             raise ThermalError("The air flow did not converge (the velocities grew without "
@@ -7901,9 +7909,13 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
             capacity.reshape(-1)[cells] = bodies[index]["props"]["density"] * volume_flat[cells] * \
                 _curve_factor(bodies[index]["cp_curve"], flat_T[cells])
 
+    watched = solid | liquid
+    if not watched.any():
+        watched = np.ones(shape, bool)
+
     def iterate(number, refresh):
         """One SIMPLEC iteration (momentum, pressure correction, energy); returns (mass
-        residual, velocity change, temperature change)."""
+        residual, velocity change, temperature change of the parts and liquids)."""
         nonlocal T
         hottest_now = float(T[solid].max()) if solid.any() else float(T.max())
         velocity_scale[0] = max(math.sqrt(GRAVITY * beta * max(hottest_now - ambient, 0.5) * length),
@@ -7953,7 +7965,9 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
         if film_groups and number % 5 == 1:
             update_bath_films()
         T_new = energy(refresh)
-        dT = float(np.abs(T_new - T).max())
+        # change of the parts and liquids: the air of a plume keeps flickering by hundredths
+        # of a kelvin long after the parts have settled
+        dT = float(np.abs(T_new - T)[watched].max())
         T = T_new
         return mass, change, dT
 
@@ -8038,9 +8052,14 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
                  f"Iteration {iteration}: mass {mass_residual:.2e}, ΔT {T_change:.2e} K, "
                  f"T max {float(T[solid].max()) if solid.any() else float(T.max()):.1f} °C, "
                  f"balance {balance_error:+.1%}")
-            if iteration >= 40 and mass_residual < FLOW_MASS_TOLERANCE and \
-                    velocity_change < FLOW_VELOCITY_TOLERANCE and settled and \
-                    T_change < FLOW_DT_TOLERANCE * span and abs(balance_error) < FLOW_BALANCE_TOLERANCE:
+            # settled: velocities and temperatures both within tolerance, or — a plume that
+            # keeps flickering — velocities within ten times theirs while the parts change ten
+            # times less than their tolerance
+            calm = (velocity_change < FLOW_VELOCITY_TOLERANCE and T_change < FLOW_DT_TOLERANCE * span) or \
+                (velocity_change < 10.0 * FLOW_VELOCITY_TOLERANCE and
+                 T_change < 0.1 * FLOW_DT_TOLERANCE * span)
+            if iteration >= 40 and mass_residual < FLOW_MASS_TOLERANCE and calm and settled and \
+                    abs(balance_error) < FLOW_BALANCE_TOLERANCE:
                 converged = True
                 break
         if thermostats is not None:

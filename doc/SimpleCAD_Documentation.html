@@ -761,7 +761,7 @@ python build.py --platform linux --venv</code></pre>
 <div class="table-wrap"><table>
 <tr><th>Setting</th><th>Default</th><th>Meaning</th></tr>
 <tr><td>Ambient</td><td>25 °C</td><td>Temperature of the surrounding air and surfaces</td></tr>
-<tr><td>Convection (Conduction solver)</td><td><b>Natural convection (auto h)</b></td><td>h from correlations for vertical, upward- and downward-facing surfaces (gravity along −Z)</td></tr>
+<tr><td>Convection (Conduction solver)</td><td><b>Natural convection (auto h)</b></td><td>h from correlations for vertical, upward- and downward-facing surfaces (gravity along −Z). Parts that touch count as one stack: the height and footprint of the whole stack set h, not those of the single part</td></tr>
 <tr><td></td><td>Fixed coefficient h</td><td>One h for all surfaces (default 10 W/m²K; ≈ 5–10 for still air, 20–100 with a fan). For moving air, place a fan and use the Airflow + heat solver</td></tr>
 <tr><td>Radiation</td><td>on</td><td>Radiation exchange with the surroundings at ambient temperature, using each body's emissivity</td></tr>
 </table></div>

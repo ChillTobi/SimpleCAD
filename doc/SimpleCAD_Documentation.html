@@ -790,7 +790,7 @@ python build.py --platform linux --venv</code></pre>
 <tr><td>Flow</td><td>Automatic</td><td>Automatic: laminar for natural convection, turbulent (mixing length) once a fan or inlet blows. The turbulent model keeps the air right at a wall and slow flow over small parts laminar, so a small part in a gentle air stream is cooled like a flat plate in laminar flow. Or force Laminar / Turbulent.</td></tr>
 <tr><td>Grid</td><td>automatic</td><td>Cell size at the parts; cells grow towards the domain sides (factor 1.18, at most 10 × the part cell size)</td></tr>
 <tr><td>Max cells</td><td>250 000</td><td>Upper limit of grid cells (air and solid)</td></tr>
-<tr><td>Iterations</td><td>800</td><td>Steady: upper limit; the run stops earlier once flow and heat balance settle</td></tr>
+<tr><td>Iterations</td><td>800</td><td>Steady: upper limit; the run stops earlier once flow and heat balance settle. Natural convection usually needs 250–500, a fan or inlet 400–800</td></tr>
 <tr><td>Per time step</td><td>30</td><td>Transient: upper limit of inner iterations per time step</td></tr>
 </table></div>
 
@@ -800,15 +800,16 @@ python build.py --platform linux --venv</code></pre>
   <li>All visible bodies are <b>voxelised</b> on one Cartesian grid. A cell belongs to a body if its centre is inside (majority vote of three ray directions, so slightly open meshes still work). Where bodies overlap the later body wins; placed heat sources always win.</li>
   <li>Touching bodies share grid nodes (bonded contact). Contact items lower the conductivity of the two touching cell layers accordingly.</li>
   <li>Trilinear 8-node <b>hexahedral finite elements</b>; laminates are orthotropic.</li>
-  <li>Exposed faces lose heat by <b>convection</b> (natural / fixed h) and <b>radiation</b>. Air enclosed in a housing conducts heat as still air (k = 0.026 W/m·K).</li>
+  <li>Exposed faces lose heat by <b>convection</b> (natural / fixed h) and <b>radiation</b>. Natural convection uses the simplified flat-plate formulas for air (height of a vertical face, side length of a horizontal one), taken from the size of the whole stack of touching parts. Air enclosed in a housing conducts heat as still air (k = 0.026 W/m·K).</li>
   <li><b>Steady state</b> by Picard iteration over the non-linear surface terms; <b>transient</b> by implicit Euler. Each linear system is solved by conjugate gradients with a two-level preconditioner.</li>
 </ul>
 <h4>Airflow + heat (CHT)</h4>
 <ul>
   <li>Air and solids on one <b>rectilinear grid</b> that is fine at the parts and grows towards the sides of the air box; the sides of every part's bounding box get a cell face, so stacked plates and blocks (a heat source on a board) keep their real thickness.</li>
   <li>Steady incompressible <b>Navier–Stokes</b> with <b>Boussinesq buoyancy</b>, finite volumes on a staggered grid, SIMPLEC with a pseudo time step. One energy equation for air and solids (conjugate heat transfer).</li>
-  <li>Laminar or mixing-length eddy viscosity; a thermal wall function for coarse cells.</li>
-  <li>Converged when the mass residual, temperature change and heat balance (within 0.5 %) settle.</li>
+  <li>Laminar or mixing-length eddy viscosity. The eddies are damped towards walls (van Driest) and switched off in boundary layers that are still laminar, so the turbulent model only acts in jets, wakes and fast or long boundary layers. The air cell at a wall conducts as still air, or like a flat plate in the local air speed where the cells are too coarse to resolve the boundary layer (thermal wall function).</li>
+  <li>Checked against a flat plate in an air stream: 100 × 100 mm at 5 and 15 m/s within 2 % of the laminar flat-plate formula; at 1 m/s the plate runs about 30 % cooler than the formula (the formula ignores the edges and the thickness of the plate).</li>
+  <li>Converged when the mass residual, the velocity change, the temperature change of the parts and the heat balance (within 0.5 %) settle. A plume or wake that keeps flickering counts as settled once the parts no longer change.</li>
   <li>Validated against the de Vahl Davis heated cavity (Ra 10³ … 10⁶, Nusselt number within 2 %).</li>
   <li>Transient: implicit time steps, each converged by inner iterations.</li>
   <li>With <i>Liquid flow solved</i>, the liquid of a bath or channel is simulated on the same grid (buoyancy from the liquid's density table; a channel is fed by its pump at the inlet).</li>
@@ -883,7 +884,7 @@ python build.py --platform linux --venv</code></pre>
 <tr><td>… is thinner than one cell / coarsely resolved</td><td>Reduce the cell size or increase Max cells so that thin walls have at least two cells across.</td></tr>
 <tr><td>Heat balance off by …; the result is not converged</td><td>Increase iterations (airflow), refine the mesh, or check for extreme material contrasts.</td></tr>
 <tr><td>The surface coefficients did not fully settle / the linear solver stopped early</td><td>Usually small; check the heat balance. Refine or simplify the model if needed.</td></tr>
-<tr><td>The air flow did not fully settle in N iterations</td><td>Increase <i>Iterations</i> or coarsen the airflow grid.</td></tr>
+<tr><td>The air flow did not fully settle in N iterations</td><td>Increase <i>Iterations</i> or coarsen the airflow grid. With a fan or inlet the wake often keeps moving a little: if the heat balance is closed and the maximum temperature in the progress line has stopped changing, the temperatures can be used.</td></tr>
 <tr><td>Still heating up at the end: … rises N K/min</td><td>The transient duration is too short to reach the final temperature. Use a longer duration (about 5 τ) or Steady state.</td></tr>
 <tr><td>An on / off cycle switches faster than the time step</td><td>Increase the number of time steps if the ripple matters.</td></tr>
 <tr><td>Thermostat switches at almost every time step</td><td>More time steps or a larger hysteresis.</td></tr>
@@ -901,6 +902,9 @@ python build.py --platform linux --venv</code></pre>
   <li>Do a quick mesh study: run a <i>Cell size</i> sweep and use a cell size at which the maximum temperature hardly changes.</li>
   <li>Natural convection correlations are typical engineering values; expect deviations of roughly 10–20 % from measurements. Contact resistances and emissivities are often the biggest unknowns, so sweep them.</li>
   <li>Use the Conduction solver for fast design iterations and the Airflow solver for housings, fans, vents and chimney effects.</li>
+  <li>The two solvers agree within a few kelvin on single blocks and plates in still air, and within about 7 K on a small heat source mounted on a larger part. Where they differ on stacked parts, trust the Airflow solver.</li>
+  <li>Wide horizontal plates in still air tend to read somewhat hot in both solvers: measured values for the upper side are up to 50 % better than the formulas and the steady flow used here.</li>
+  <li>With a fan or inlet, the results are checked for small parts in air up to 15 m/s. Long parts at high speed and ducts, where the boundary layer itself is turbulent, are less certain.</li>
   <li>Use a <i>Symmetry</i> side in the airflow solver to simulate half a symmetric model with twice the resolution.</li>
 </ul>
 </section>

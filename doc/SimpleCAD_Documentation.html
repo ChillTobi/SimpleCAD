@@ -787,7 +787,7 @@ python build.py --platform linux --venv</code></pre>
     <li><b>Inlet</b>: air blows in at the <i>Inlet speed</i> (default 1 m/s) and ambient temperature</li>
     <li><b>Symmetry</b>: mirror plane (free slip, no heat crosses); simulates half a model</li>
   </ul></td></tr>
-<tr><td>Flow</td><td>Automatic</td><td>Automatic: laminar for natural convection, turbulent (mixing length) once a fan or inlet blows. Or force Laminar / Turbulent.</td></tr>
+<tr><td>Flow</td><td>Automatic</td><td>Automatic: laminar for natural convection, turbulent (mixing length) once a fan or inlet blows. The turbulent model keeps the air right at a wall and slow flow over small parts laminar, so a small part in a gentle air stream is cooled like a flat plate in laminar flow. Or force Laminar / Turbulent.</td></tr>
 <tr><td>Grid</td><td>automatic</td><td>Cell size at the parts; cells grow towards the domain sides (factor 1.18, at most 10 × the part cell size)</td></tr>
 <tr><td>Max cells</td><td>250 000</td><td>Upper limit of grid cells (air and solid)</td></tr>
 <tr><td>Iterations</td><td>800</td><td>Steady: upper limit; the run stops earlier once flow and heat balance settle</td></tr>

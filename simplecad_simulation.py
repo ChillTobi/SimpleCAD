@@ -33,7 +33,7 @@ Solver "Airflow + heat (CHT)":
     source on a board) keep their real thickness.
   * steady incompressible Navier–Stokes with Boussinesq buoyancy, finite volumes on a staggered
     grid, SIMPLEC with a pseudo time step; one energy equation for air and solids; laminar or a
-    mixing-length eddy viscosity; a thermal wall function for coarse cells. Fans (fixed flow or
+    mixing-length eddy viscosity (damped at walls and in laminar boundary layers); a thermal wall function for coarse cells. Fans (fixed flow or
     fan curve) and vents (pressure loss from the free area) open the walls they overlap.
   * checked against the de Vahl Davis heated cavity (Ra 1e3 … 1e6, Nu within 2 %).
 
@@ -7259,6 +7259,16 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
                 mixing[cells] = np.minimum(MIXING_KAPPA * wall_distance[cells],
                                            0.07 * region["geometry"]["dh_mm"] / 1000.0)
 
+    near_wall = None              # per cell: index of the nearest air cell that touches a part
+    if any_turbulent:
+        touching = np.zeros(shape, bool)
+        for c in range(3):
+            touching[sl(c, 0, -1)] |= air_cells[sl(c, 0, -1)] & solid[sl(c, 1, None)]
+            touching[sl(c, 1, None)] |= air_cells[sl(c, 1, None)] & solid[sl(c, 0, -1)]
+        if touching.any():
+            near_wall = tuple(ndi.distance_transform_edt(~touching, sampling=spacing,
+                                                         return_distances=False, return_indices=True))
+
     def cell_velocity():
         return [0.5 * (velocity[c][sl(c, 0, -1)] + velocity[c][sl(c, 1, None)]) for c in range(3)]
 
@@ -7271,7 +7281,24 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
             for j in range(3):
                 s = 0.5 * (grads[i][j] + grads[j][i])
                 strain = strain + 2.0 * s * s
-        new = rho_cell * mixing ** 2 * np.sqrt(strain)
+        rate = np.sqrt(strain)
+        # van Driest damping of the air: no eddies in the viscous sublayer, l = κ·y·(1 − e^(−y⁺/26)).
+        # y⁺ with the shear velocity of the nearest wall, u_τ² = ν·u / y of the air cell at that
+        # wall. Undamped, κ·y gave the first cells at a wall many times the conductivity of air,
+        # and the slow flow over a small part was turbulent from its leading edge
+        damping = 1.0
+        if near_wall is not None:
+            nu_cell = mu_cell / rho_cell
+            speed = np.sqrt(sum(component ** 2 for component in centre))
+            shear_velocity = np.sqrt(nu_cell * speed / np.maximum(0.5 * wall_distance, 1e-9))[near_wall]
+            y_plus = wall_distance * shear_velocity / nu_cell
+            # and no eddies in a boundary layer that is still laminar: the vorticity Reynolds
+            # number y²·|S|/ν peaks at 2.2 · Re_θ across a boundary layer (Menter); in the
+            # disturbed air behind a fan the layer turns turbulent around Re_θ ≈ 140 … 270.
+            # Away from walls (jets, wakes) y is large and the eddies stay
+            onset = np.clip((wall_distance ** 2 * rate / nu_cell - 300.0) / 300.0, 0.0, 1.0)
+            damping = np.where(air_cells, (1.0 - np.exp(-y_plus / 26.0)) * np.sqrt(onset), 1.0)
+        new = rho_cell * (mixing * damping) ** 2 * rate
         new[~turbulent_cells] = 0.0
         mu_t[:] = 0.5 * mu_t + 0.5 * np.minimum(new, 1000.0 * mu_cell)
 
@@ -7530,8 +7557,12 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
                 speed_air = np.where(kind == 1, parallel[sl(c, 1, None)], parallel[sl(c, 0, -1)])
                 body_side = np.where(kind == 1, wall_index[sl(c, 0, -1)], wall_index[sl(c, 1, None)])
                 film = 1.0 / np.maximum(_forced_h(speed_air, run_length[body_side, c]), 1e-12)
-                lo_half = np.where(kind == 2, np.minimum(lo_half, film), lo_half)
-                hi_half = np.where(kind == 1, np.minimum(hi_half, film), hi_half)
+                # the half cell at the wall conducts with the conductivity of the air alone:
+                # the eddies of the cell centre do not reach down to the wall (with them a
+                # plate in 5 m/s was cooled 14 times better than a flat plate can be)
+                still = along(D[c], c) / (2.0 * k_cell[c])
+                lo_half = np.where(kind == 2, np.minimum(still[sl(c, 0, -1)], film), lo_half)
+                hi_half = np.where(kind == 1, np.minimum(still[sl(c, 1, None)], film), hi_half)
             kind = liquid_face[c]                    # 1: solid below / liquid above
             if kind.any():
                 pick = lambda values: np.where(kind == 1, values[sl(c, 1, None)], values[sl(c, 0, -1)])

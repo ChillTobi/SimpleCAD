@@ -5949,6 +5949,7 @@ FLOW_MASS_TOLERANCE = 1e-4    # converged: mass residual, temperature change and
 FLOW_DT_TOLERANCE = 2e-5      # temperature change per iteration, share of the temperature span
 FLOW_VELOCITY_TOLERANCE = 2e-4    # velocity change per iteration, share of the top speed
 FLOW_BALANCE_TOLERANCE = 0.005
+FLOW_STEADY_PARTS = 0.003     # with a fan or inlet: change of the parts over 50 iterations, share of the span
 MIXING_KAPPA = 0.41
 
 
@@ -7910,6 +7911,11 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
     q_stored = 0.0
     speeds = [settings["inlet_speed"] if any(k == "inlet" for pair in side_kind for k in pair) else 0.0]
     speeds += [device.get("speed", 0.0) for device in devices]
+    # a fan on a curve: half its free-blowing flow as the scale (without it the residuals of a
+    # 4 m/s jet were measured against the weak buoyant flow and never counted as settled)
+    speeds += [0.5 * float(np.max(flow_curve(device["flow"])[0])) / 3600.0 / device["area"]
+               for device in devices
+               if device["kind"] == "fan" and device["flow"]["flow_mode"] == "curve" and device.get("area")]
     for region in regions:
         if region["kind"] == "coolant":
             speeds.append(region["flow_m3s"] / max(region["geometry"]["area_mm2"] * 1e-6, 1e-12))
@@ -8068,6 +8074,7 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
             thermostats.duty[:] = 1.0
             heat_sources(factors=thermostats.duty)
         settled = thermostats is None
+        snapshots = []
         for iteration in range(1, max_iterations + 1):
             refresh = iteration % 10 == 1
             if k_tabled and iteration % 5 == 1:
@@ -8093,6 +8100,19 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
                     abs(balance_error) < FLOW_BALANCE_TOLERANCE:
                 converged = True
                 break
+            # a fan or an inlet: the wake behind the parts keeps moving a little and the
+            # residuals never drop all the way. Settled as well once the parts have changed by
+            # less than FLOW_STEADY_PARTS of the temperature span over 50 iterations
+            if forced and iteration % 25 == 0:
+                snapshots.append(T[watched].copy())
+                del snapshots[:-3]
+                if len(snapshots) == 3 and iteration >= 100 and settled and \
+                        float(np.abs(snapshots[2] - snapshots[0]).max()) < FLOW_STEADY_PARTS * span and \
+                        mass_residual < 10.0 * FLOW_MASS_TOLERANCE and \
+                        velocity_change < 10.0 * FLOW_VELOCITY_TOLERANCE and \
+                        abs(balance_error) < FLOW_BALANCE_TOLERANCE:
+                    converged = True
+                    break
         if thermostats is not None:
             for j, (_name, _t, sensor, _l) in enumerate(thermostats.sources):
                 thermostats.sensor_values[j] = sensor(T)

@@ -84,7 +84,7 @@ ol.steps li{margin-bottom:6px}
 <div class="layout">
 
 <nav>
-  <div class="brand"><img src="../icons/cad_app_dark.png" alt=""><div><b>SimpleCAD</b><span>User documentation · v2.1b · Thermal 2.2</span></div></div>
+  <div class="brand"><img src="../icons/cad_app_dark.png" alt=""><div><b>SimpleCAD</b><span>User documentation · v2.1b · Simulation 2.4</span></div></div>
   <ol>
     <li><a href="#intro">Introduction</a></li>
     <li><a href="#install">Installation &amp; start</a></li>
@@ -94,13 +94,16 @@ ol.steps li{margin-bottom:6px}
     <li><a href="#sketcher">Sketcher</a>
       <ol><li><a href="#sk-plane">Starting a sketch</a></li><li><a href="#sk-modes">Modes</a></li><li><a href="#sk-draw">Drawing tools</a></li><li><a href="#sk-edit">Editing geometry</a></li><li><a href="#sk-group">Groups &amp; arrays</a></li><li><a href="#sk-constraints">Constraints</a></li><li><a href="#sk-references">References &amp; Sketch Explorer</a></li><li><a href="#sk-finish">Accepting a sketch</a></li></ol></li>
     <li><a href="#features">3-D features</a>
-      <ol><li><a href="#f-surface">Surface</a></li><li><a href="#f-cutsurface">Cut Surface</a></li><li><a href="#f-extrude">Extrusion</a></li><li><a href="#f-ring">Ring Extrusion</a></li><li><a href="#f-draft">Angle Extrusion</a></li><li><a href="#f-bridge">Bridge / Merge</a></li><li><a href="#f-chamfer">Chamfer &amp; Fillet</a></li><li><a href="#f-gear">Gear generator</a></li><li><a href="#f-thread">Thread generator</a></li><li><a href="#f-measure">Measure</a></li></ol></li>
+      <ol><li><a href="#f-surface">Surface</a></li><li><a href="#f-cutsurface">Cut Surface</a></li><li><a href="#f-extrude">Extrusion</a></li><li><a href="#f-ring">Ring Extrusion</a></li><li><a href="#f-draft">Angle Extrusion</a></li><li><a href="#f-bridge">Bridge / Merge</a></li><li><a href="#f-chamfer">Chamfer &amp; Fillet</a></li><li><a href="#f-gear">Gear generator</a></li><li><a href="#f-thread">Thread generator</a></li><li><a href="#f-pump">Water pump</a></li><li><a href="#f-measure">Measure</a></li></ol></li>
     <li><a href="#manage">Managing objects</a></li>
     <li><a href="#io">Import &amp; export</a></li>
     <li><a href="#drawing">Technical Drawing</a></li>
-    <li><a href="#assembly">Assembly</a></li>
-    <li><a href="#thermal">Thermal add-on</a>
+    <li><a href="#assembly">Assembly</a>
+      <ol><li><a href="#motion">Motion</a></li></ol></li>
+    <li><a href="#thermal">Simulation add-on</a>
       <ol><li><a href="#th-window">Window layout</a></li><li><a href="#th-steps">Step by step</a></li><li><a href="#th-parts">Parts &amp; bodies</a></li><li><a href="#th-sources">Heat sources</a></li><li><a href="#th-profiles">Power profiles</a></li><li><a href="#th-thermostat">Thermostats</a></li><li><a href="#th-conditions">Face conditions</a></li><li><a href="#th-contacts">Contacts</a></li><li><a href="#th-airflow">Fans &amp; vents</a></li><li><a href="#th-liquid">Liquid cooling</a></li><li><a href="#th-pcb">PCB import &amp; packages</a></li><li><a href="#th-materials">Materials</a></li><li><a href="#th-settings">Simulation settings</a></li><li><a href="#th-solvers">How the solvers work</a></li><li><a href="#th-results">Results</a></li><li><a href="#th-sweep">Parameter sweep</a></li><li><a href="#th-export">Export</a></li><li><a href="#th-example">Example</a></li><li><a href="#th-trouble">Messages &amp; accuracy</a></li></ol></li>
+    <li><a href="#structural">Structural studies</a>
+      <ol><li><a href="#st-steps">Step by step</a></li><li><a href="#st-conditions">Supports &amp; loads</a></li><li><a href="#st-settings">Settings</a></li><li><a href="#st-materials">Material data</a></li><li><a href="#st-results">Results</a></li><li><a href="#st-solver">How the solver works</a></li><li><a href="#st-limits">Limits &amp; accuracy</a></li></ol></li>
     <li><a href="#shortcuts">Keyboard &amp; mouse</a></li>
     <li><a href="#settings">Settings &amp; troubleshooting</a></li>
     <li><a href="#files">File formats</a></li>
@@ -151,14 +154,14 @@ sketch. Because of this the object tree always shows how the parts depend on eac
   <li>Python 3.10 (developed on Windows; Linux is supported through <code>run.sh</code>)</li>
   <li>PyQt5 5.15, numpy, PyOpenGL 3.1, qt-modern-style, ezdxf (DXF import), svgpathtools, manifold3d</li>
   <li>CadQuery / OCP for STEP import and export</li>
-  <li>scipy, only for the optional Thermal add-on</li>
+  <li>scipy, only for the optional Simulation (Thermal) add-on; gmsh for its Structural studies (pyamg optional)</li>
 </ul>
 <h3>Setting up with <code>build.py</code></h3>
 <pre><code>python build.py --venv        # create .venv and install all dependencies
 python build.py --exe         # build a single-file executable with PyInstaller
 python build.py --shortcut    # create a desktop shortcut / launcher with icon
 python build.py --platform linux --venv</code></pre>
-<p>If <code>simplecad_thermal.py</code> is in the same folder, <code>build.py</code> adds its extra dependencies and bundles it into the executable.</p>
+<p>If <code>simplecad_simulation.py</code> is in the same folder, <code>build.py</code> adds its extra dependencies and bundles it into the executable.</p>
 <h3>Starting</h3>
 <ul>
   <li>Windows: <code>run.bat</code> (activates <code>.venv</code> and runs <code>SimpleCAD.py</code>)</li>
@@ -187,7 +190,7 @@ python build.py --platform linux --venv</code></pre>
 <tr><td>Zoom</td><td>Mouse wheel</td></tr>
 <tr><td>Select hovered object</td><td>Left click without dragging</td></tr>
 <tr><td>Deselect</td><td>Right click</td></tr>
-<tr><td>Standard views</td><td>View → Isometric, Top (XY), Front (XZ), Right (YZ), Left (YZ); Fit All <kbd>Ctrl</kbd>+<kbd>F</kbd></td></tr>
+<tr><td>Standard views</td><td>View → Isometric, Top (XY), Bottom (XY), Front (XZ), Right (YZ), Left (YZ); Fit All <kbd>Ctrl</kbd>+<kbd>F</kbd></td></tr>
 </table>
 <p>The hovered axis, plane or solid face is highlighted (light green). Selected faces turn dark green. The origin axes are labelled x, y, z and can be hidden with the origin button.</p>
 
@@ -206,7 +209,7 @@ python build.py --platform linux --venv</code></pre>
   <li>Sketches, extrusions, surfaces, cut surfaces, features, technical drawings and assemblies form a tree. Each child sits under the object it depends on. Imported models are root entries.</li>
   <li>The <b>checkbox</b> toggles the visibility of that one object only. The context menu has extra actions that also show or hide children.</li>
   <li><kbd>Shift</kbd>/<kbd>Ctrl</kbd>+click selects several objects.</li>
-  <li>Right-click opens the context menu: Edit, Rename (<kbd>F2</kbd>), Delete (<kbd>Del</kbd>), visibility actions, and for sketches <i>Copy to face / surface…</i>.</li>
+  <li>Right-click opens the context menu: Edit, Rename (<kbd>F2</kbd>), Delete (<kbd>Del</kbd>), visibility actions, and for sketches <i>Copy to face / surface</i>.</li>
   <li>Double-click a technical drawing or assembly entry to open it.</li>
 </ul>
 
@@ -243,7 +246,7 @@ python build.py --platform linux --venv</code></pre>
   <li>Click <b>New Sketch</b>, then a base plane, a flat face of an extrusion, a planar face of an imported STEP model, or a Surface. Or select a Surface first and then click New Sketch. <kbd>Esc</kbd> or right-click cancels picking.</li>
   <li>The view switches to an orthographic top view of the plane. On side faces world +Z points up, on horizontal faces world +Y points up. An indicator at the bottom left shows the world axes.</li>
   <li>On a face, the <b>face outline</b> appears as fixed white reference geometry. It shows the face as it really is after cuts and fillets. It cannot be deleted or trimmed, but you can use it for constraints.</li>
-  <li>While you sketch on an attached Surface, the supporting solid is shown as a shaded silhouette underneath. This is for display only.</li>
+  <li>While you sketch on a base plane, a Surface or a face, all visible solids (the supporting one and any separate bodies) are shown as a shaded silhouette underneath. This is for display only; untick <b>Solid bodies</b> in the Sketch Explorer to hide it (remembered for the session).</li>
 </ul>
 
 <h3 id="sk-modes">Modes</h3>
@@ -364,7 +367,7 @@ python build.py --platform linux --venv</code></pre>
 <p>Click Bridge, then a face on each of two bodies. If the faces of two extrusions do not face each other, Bridge searches for a suitable pair. Curved targets such as cylinders work as well. The solids and the bridge are fused into one new solid under the first selected solid. The original solids are kept but hidden.</p>
 
 <h3 id="f-chamfer"><img src="../icons/chamfer.png" alt="" width="24"> Chamfer &amp; <img src="../icons/fillet.png" alt="" width="24"> Fillet</h3>
-<p>Click the edges in the 3-D view. Selected edges continue automatically along tangent chains. Chamfer modes: <b>Equal length</b>, <b>Two lengths</b>, <b>Length + angle</b>. <i>Flip</i> measures from the other face, and <i>Outside</i> adds material instead of cutting it. A fillet only needs a radius. Tight corners are handled without folding over.</p>
+<p>Click the edges in the 3-D view. Selected edges continue automatically along tangent chains. Chamfer modes: <b>Equal length</b>, <b>Two lengths</b>, <b>Length + angle</b>. <i>Flip</i> measures from the other face, and <i>Outside</i> adds material instead of cutting it. A fillet only needs a radius. Tight corners are handled without folding over. A chamfer or fillet that is larger than its faces allow (on an outside edge or in an inside corner) is made smaller automatically until it fits — a chamfer with <b>Two lengths</b> only shortens the length on the face that is too narrow; the panel, the status bar and the tooltip of the feature show the size actually used. Where an edge meets another body, the fillet adds material between the two bodies and stays on that body's flat face, also when that body has rounded edges of its own; if it is too large for either face, it is made smaller in the same way.</p>
 
 <h3 id="f-gear"><img src="../icons/gear.png" alt="" width="24"> Gear generator</h3>
 <p>The involute gear generator creates the gear with an optional matching counterpart (ratio or mate diameter):</p>
@@ -386,6 +389,27 @@ python build.py --platform linux --venv</code></pre>
 <h3 id="f-thread"><img src="../icons/thread.png" alt="" width="24"> Thread generator</h3>
 <p>Select a cylindrical surface. Then choose a <b>standard size</b> (metric / imperial) or <i>Custom</i> (turns per mm, thread depth). Choose <b>External</b> (screw) or <b>Internal</b> (nut), a fit grade (6 or 7, radial clearance), and the length (a distance or the full length). The profile is the ISO / Unified 60° profile.</p>
 
+<h3 id="f-pump"><img src="../icons/pump.png" alt="" width="24"> Water pump</h3>
+<p>The <b>Pump</b> tool builds a working centrifugal pump as separate bodies: housing, lid, impeller and, with a motor, a motor mount (plus a magnet rotor for a magnetic drive) or, with bearings, a bearing housing. They are placed side by side for printing, or assembled. The panel shows a live preview and a rough performance estimate. To change a generated pump later, use <i>Edit</i> on any of its parts.</p>
+<div class="table-wrap"><table>
+<tr><th>Setting</th><th>Options</th></tr>
+<tr><td>Chamber</td><td><b>Round</b>, <b>Spiral volute</b> (the chamber widens round the impeller up to a tongue at the outlet; more pressure) or <b>Double volute</b> (a rib splits the second half into its own channel). The volute is added round the inner diameter, so the outer diameter grows. At the outlet the channel narrows smoothly from its full height to the round bore.</td></tr>
+<tr><td>Impeller</td><td><b>Semi-open</b> (blades on a back plate), <b>Open</b> (blades on the hub only) or <b>Closed</b> (a front cover with a neck that turns in a recess of the lid).</td></tr>
+<tr><td>Blade shape</td><td><b>Backward curved</b> (the usual choice: the blades lean back against the turn and the motor load stays steady), <b>Radial</b> (straight spokes) or <b>Forward curved</b> (more pressure for the size, but the load rises with the flow). <b>Inner</b> and <b>outer blade angle</b> are measured from the tangent (90&deg; = radial), and the blade turns smoothly from the one to the other. <b>Blade thickness</b>: Auto is 3 % of the outer diameter, at least 1.6 mm. The estimate uses the outer angle, the thickness and the splitters.</td></tr>
+<tr><td>Height at rim / Splitter blades</td><td><b>Height at rim</b> under 100 % makes the back plate rise toward the rim as a cone. The passage narrows outward, while the blade tops stay flat under the lid. <b>Splitter blades</b> are short blades halfway between the full ones, over the outer 60 % of their length, with a round nose toward the hub. Both need a back plate (semi-open or closed impeller).</td></tr>
+<tr><td>Motor</td><td>None, N20 gear motor, 130, RS-385, 775 or NEMA 17. A motor adds a mount under the housing, screwed to the housing lugs, and sets the shaft diameter and shape. The mount height lets the shaft reach into the hub; a short shaft gets a hub extension. The dimensions are typical catalogue values, so check them against your motor.</td></tr>
+<tr><td>Drive / Magnets</td><td><b>Shaft</b>: the shaft runs through the floor into the impeller. <b>Magnetic</b>: the floor stays closed, so the pump cannot leak at the shaft. The impeller turns on a fixed steel pin (the shaft diameter), pressed into a boss on the thinner floor; the magnets pull the hub down onto the boss. Disc magnets (5 &times; 2 to 12 &times; 5 mm) are printed into the impeller's back plate: pause the print at the height the panel gives, drop them in with alternating poles, and resume. A matching ring sits in a magnet rotor on the motor shaft under the housing (set screw reached through a side hole of the motor mount). The panel gives the magnet count, the gap between the rings and the pin length. Needs a motor and a semi-open or closed impeller; shaft shape, seal and bearings do not apply. A magnetic coupling slips when overloaded: use larger magnets if it slips at start.</td></tr>
+<tr><td>Shaft shape / fit</td><td>Round, D-flat, double D, hex or keyway (DIN 6885, from 6 mm). Fit: press (nominal bore), push (+0.1 mm) or clearance (+0.3 mm). <b>Set screw</b> adds a tapped hole in the hub, with an access hole through the blades.</td></tr>
+<tr><td>Shaft seal</td><td>None, <b>Lip seal</b> (radial shaft seal, typical sizes 3 to 50 mm, pressed in from the chamber side) or <b>O-ring</b> as a rotary seal (ISO 3601 ring close to the shaft diameter). Under the seat a drip chamber with a weep hole lets water that gets past drip out sideways instead of running into the motor. Where the floor is too thin, the housing's whole bottom (casing, lugs and outlet boss) goes on further down, so the housing still stands flat on the print bed; the weep hole then comes out at the side of this base. The seal must run on a round part of the shaft; a hex shaft cannot be sealed.</td></tr>
+<tr><td>Bearings</td><td>None, <b>One</b> or <b>Two</b> bearings for a separate pump shaft (only without a motor, whose own bearings carry its shaft). Choose a deep groove ball bearing (60x, 62x, 69x, MR and the 60/62/63 series) or a plain bush from the bearing library whose bore is the shaft diameter. They sit in a <b>bearing housing</b> screwed to the housing lugs from below: pushed in from below against a shoulder, with a shallow recess so that only the outer ring touches it. Two bearings sit apart for a spacer sleeve. The seat is 0.1 mm over the bearing's outside, as printed holes come out a little small. The bearing housing prints plate down without supports. Hold the shaft axially with a collar or circlip; without a shaft seal use sealed (2RS) bearings.</td></tr>
+<tr><td>Lid fixing</td><td><b>Self-tapping screws</b> (pilot holes in the housing lugs), <b>Heat-set inserts</b> (melted into the lugs from the top; typical insert sizes, check yours), <b>Nut traps</b> (hex nuts slid into side slots of the lugs), <b>Through bolts</b> (through lid and housing, the nuts held in hex pockets at the bottom), a <b>Twist lock</b> (tabs on the lid turn clockwise under hooks on the housing, up to a stop) or <b>Snap clips</b> (arms on the housing whose hooks catch the lid's top edge; they hold the lid lightly). Inserts, nuts and bolts need a metric screw size. With a motor mount or bearing housing the housing keeps its lugs for it: inserts and nut traps then go in from below as well, through bolts go through the mount, and clips or hooks sit halfway between the lugs. <b>Fixings</b> sets the number of lugs, clips or tabs. The panel lists the screws or bolts to use.</td></tr>
+<tr><td>Mounting</td><td><b>None</b>, <b>Feet</b> or a <b>Base plate</b>. With feet the pump lies on its side, axis horizontal and the outlet pointing straight up. A foot under the housing, and under the motor mount or bearing housing, ends in a flat sole with two screw holes. The holes lie beside the pump, where a screwdriver reaches them, and are teardrop-shaped so they print without supports. The sole is far enough out that the lugs, clips, motor and intake stay clear of the base. A motor mount that is too thin for screws only rests on the base. The base plate is a square plate under the lowest part, for standing the pump upright on a shelf or panel. The motor, the bearing housing or the shaft goes through a cut-out, and the panel gives its size. The plate turns, or grows, until its four corner holes are clear of the lugs, the outlet and the intake above them. Both use screws of the <b>Screw diameter</b>. Nut traps and snap clips are kept away from the feet. With a shaft seal the weep hole points down beside the foot, or runs out at the plate's edge.</td></tr>
+<tr><td>Seal</td><td><b>Groove</b> (your own width and height) or <b>O-ring (ISO 3601)</b>: choose from the standard rings (AS568 sizes) that fit the rim. The groove is sized for about 22 % squeeze. If no ring fits, the outer diameter grows to the nearest size that does.</td></tr>
+<tr><td>Print without supports</td><td>On for new pumps. Where the round intake or outlet tube runs above the bed, it stands on a thin web down to it. Side by side, the motor mount, the bearing housing and the magnet rotor lie turned over, so their recesses open upward; with a magnetic drive or a base plate under it, the motor mount stays upright. The magnet pockets in the impeller get 0.25 mm of room round the magnets and 0.3 mm over them, so they drop in at the print pause. The bores stay round: their tops are short overhangs that most printers manage, and a closed impeller&rsquo;s cover bridges the passages between the blades.</td></tr>
+<tr><td>Motor speed</td><td>Your motor speed, listed in the estimate table next to 60, 600 and 3000 rpm. Under the table a <b>load check</b> at that speed shows the power and torque the pump needs at full flow (its heaviest load), including the shaft seal&rsquo;s friction and the torque it takes to break the seal loose. With a motor it compares that with the motor&rsquo;s typical torque at that speed and, for a DC motor, says where it settles straight on its nominal voltage. With a magnetic drive it estimates the torque at which the coupling slips (N35 magnets). It also tells how high the intake may lie above the water before the pump cavitates, at full and at half flow. Warnings are shown in orange. All values are rough estimates; the motor values are typical and should be checked against your motor&rsquo;s datasheet.</td></tr>
+<tr><td>Hose length / diameter, Lift height</td><td>The <b>pump curve</b> under the speed fields plots the estimated pressure against the flow at the motor speed, together with the curve of the hose and the lift (the height from the water level to the hose&rsquo;s end; Darcy&ndash;Weisbach friction plus entry and exit losses). They cross at the <b>operating point</b>, which the line under the plot gives with the shaft power. An orange band marks the flows at which the pump would cavitate with its intake at the water level. Move the mouse over the plot to read both pressures at any flow. Hose diameter Auto uses the outlet bore. These values do not change the shape of the pump. The curve comes from the same hand estimate as the table, not from a simulation. A coolant channel in the Simulation can use it: choose this pump under <i>Pump</i>.</td></tr>
+</table></div>
+
 <h3 id="f-measure"><img src="../icons/measurement.png" alt="" width="24"> Measure</h3>
 <p>Click any number of edges and corners. Results appear in the status bar and in the Measurement panel: edge lengths, the relations between edges (connected, same face, parallel, perpendicular, with 3-D and 2-D XY values), and between corners the 3-D distance, ΔX / ΔY / ΔZ and angles. Measured items are highlighted in the inverted body colour. Right-click an item to remove it. Right-click elsewhere or press <kbd>Esc</kbd> to clear everything.</p>
 </section>
@@ -396,7 +420,7 @@ python build.py --platform linux --venv</code></pre>
 <ul>
   <li><b>Edit</b> <img src="../icons/edit_selected.png" alt="" width="18">: a sketch reopens in drawing mode, and an extrusion reopens its settings. Dependent objects are rebuilt.</li>
   <li><b>Rename</b> (<kbd>F2</kbd>) and <b>Delete</b> (<kbd>Del</kbd>). Delete asks for confirmation and also removes dependent objects.</li>
-  <li><b>Copy to face / surface…</b> (sketch context menu): click a target face, Surface or base plane. A new sketch opens there with the copied geometry and its internal constraints.</li>
+  <li><b>Copy to face / surface</b> (sketch context menu): click a target face, Surface or base plane. A new sketch opens there with the copied geometry and its internal constraints.</li>
   <li><b>Undo / Redo</b>: every project change (accepted sketch, extrusion, delete, rename, visibility, colour, edits) can be undone and redone.</li>
   <li><b>Show All Objects</b> (View menu) makes everything visible again.</li>
 </ul>
@@ -429,7 +453,8 @@ python build.py --platform linux --venv</code></pre>
 
 <h3>Views</h3>
 <ul>
-  <li>Place the top, front, left, right, isometric and section views manually. Views snap to the grid and align with each other.</li>
+  <li>Place the top, bottom, front, left, right, isometric and section views manually. Views snap to the grid and align with each other.</li>
+  <li>Drag on the empty sheet to select several views and dimensions at once (as in the sketcher: everything the rectangle touches). <kbd>Del</kbd> removes them; dragging one of the selected views moves all of them together.</li>
   <li>Rotate the model in XYZ quarter turns. Hidden lines (dashed blue) can be switched off per view.</li>
   <li><b>Sections</b> A-A, B-B …: add, rotate by 90°, or remove them in the Views panel, or click a view with the Cut tool. Drag a cutting line to move it, and right-click it to rotate or delete it.</li>
   <li>Threads are drawn following DIN ISO 6410-1. Centre lines are added for holes and bosses.</li>
@@ -445,7 +470,7 @@ python build.py --platform linux --venv</code></pre>
 </ul>
 
 <h3>Navigation &amp; finishing</h3>
-<p>Wheel zooms, the middle mouse button pans, right-click cancels or deselects, and <kbd>Home</kbd> fits the sheet. Undo / Redo cover every change while the editor is open. <b>Finish Drawing</b> (<kbd>Ctrl</kbd>+<kbd>Enter</kbd>) stores the drawing as a child of the extrusion.</p>
+<p>Wheel zooms, the middle mouse button pans, right-click cancels or deselects, and <kbd>Home</kbd> fits the sheet. Undo / Redo cover every change while the editor is open. <b>Finish Drawing</b> (<kbd>Ctrl</kbd>+<kbd>Enter</kbd>) stores the drawing as an item of its own at the top level of the Objects explorer (like an assembly). The <b>Technical Drawing</b> button opens the project's drawing again (the selected one if several); a new one is created only when the project has none. To add another drawing, right-click any item in the Objects explorer and choose <b>New Technical Drawing</b> (it starts with that object when it is a solid or an assembly).</p>
 
 <h3>Export</h3>
 <ul>
@@ -464,19 +489,51 @@ python build.py --platform linux --venv</code></pre>
   <li><b>Import</b>: STEP / STL / OBJ files (a SimpleCAD <code>.obj</code> project contributes each of its parent solids), or parts of the open project. Parts are snapshots. They cannot be edited here, only placed.</li>
   <li><b>Placing</b>: arrows move along X / Y / Z, and rings rotate (snapping every 15°, hold <kbd>Ctrl</kbd> for free rotation, <kbd>Shift</kbd> for whole mm). The XYZ fields work too.</li>
   <li><b>Align</b> <img src="../icons/assembly_align.png" alt="" width="18">: click a surface, corner, edge midpoint or hole rim on the part to move, then the same on another part (<kbd>Alt</kbd>+click on a surface = object centre). Two surfaces become parallel and coplanar, two points coincide. Alignments follow the target. <i>Apply</i> re-establishes them, and unticking releases them.</li>
-  <li><b>Update Selected / Update All</b> <img src="../icons/update_all.png" alt="" width="18">: re-reads parts whose source changed (marked <i>outdated</i>). Placement, colour and transparency are kept.</li>
+  <li><b>Update Selected / Update All</b> <img src="../icons/update_all.png" alt="" width="18">: re-reads parts whose source changed (marked <i>outdated</i>). Placement, colour and transparency are kept; bodies added to the source since (e.g. a new extrusion) take the colour and transparency set for the part.</li>
   <li><b>Cut Surface</b>: cuts the whole assembly at a movable plane. <i>Apply</i> makes the cut permanent, optionally splitting each object into <i>part 1 / part 2</i>.</li>
   <li><b>Measure</b> is available here as well.</li>
   <li><b>Export</b>: the ticked parts as one STEP or STL file.</li>
   <li><b>Saving</b>: assemblies of project parts are stored inside the project as an "Assembly N" entry. <i>Save As</i> writes a <code>.asby</code> file.</li>
 </ul>
+
+<h3 id="motion">Motion (add-on)</h3>
+<div class="note">Optional: available when <code>simplecad_motion.py</code> is next to <code>SimpleCAD.py</code> (or bundled). It needs no extra packages; GIF export uses Pillow, MP4 export needs <code>ffmpeg</code> on the PATH.</div>
+<p>The <b>Motion</b> button <img src="../icons/gear.png" alt="" width="18"> at the end of the Assembly toolbar switches to Motion mode: the toolbar row shows the motion tools, the right panel gets a <b>Motion</b> tab and a time slider appears under the view. The assembled placement never changes by itself; <b>Reset</b> shows it again and <b>Apply position</b> takes over the shown frame on purpose (Undo takes it back). Motion studies are saved with the assembly, several per assembly (e.g. "open" and "close").</p>
+<ol>
+  <li><b>Joint ▾</b>: choose the kind, click a reference on the <i>base</i> part (it carries the joint), then on the <i>moving</i> part — both on the same hole or shaft. A hole rim or circular edge gives a point and an axis, a flat face its normal, a straight edge its direction, a corner a point. The joint is made in the assembled position, so nothing jumps. The first joint gets a driver automatically.<br>
+  <b>Bearing</b> (turns in place) and <b>Guide</b> (slides in place) need only one click on the part: it is held in space, without a frame part. On a gear or rack made with the Gear tool any face will do — the axis comes from the gear.<br>
+  <b>Gears automatically</b> sets up a gear train in one step: a bearing on every gear, a guide on a rack, a gear (or rack) coupling for every pair that meshes (found from the centre distance m·(z₁ + z₂)/2) and a driver. Meshing gears never get a joint between each other — they turn in their own bearings and are tied by the coupling.</li>
+  <li><b>Driver</b>: a motor on the selected joint — constant speed (360 °/s = 60 rpm), oscillation (amplitude · sin(2π t / period)) or a position over time (table or CSV).</li>
+  <li><b>Coupling ▾</b> (optional): ties two joints. Gear pair, belt / chain, rack and pinion and worm drive take their ratio from the teeth when the parts were made with the Gear tool; screw uses a lead; <i>Ratio</i> is your own value.</li>
+  <li><b>Trace point</b> (optional): pick a point on a part; its path is drawn and plotted.</li>
+  <li><b>▶ Compute</b> (<kbd>F5</kbd>), then play with the slider or ▶. The plot under the results shows position, speed or acceleration of a joint or a trace point; a click in it jumps to that time.</li>
+</ol>
+<div class="table-wrap"><table>
+<tr><th>Joint</th><th>Freedom</th><th>Typical use</th></tr>
+<tr><td>Revolute</td><td>turns about an axis</td><td>hinge, wheel on a shaft, crank</td></tr>
+<tr><td>Bearing</td><td>turns about its own axis, held in space</td><td>gear, wheel or pulley in a bearing (one click)</td></tr>
+<tr><td>Guide</td><td>slides along a line, held in space</td><td>rack in its guide (one click)</td></tr>
+<tr><td>Slider</td><td>slides along an axis</td><td>piston, carriage on a rail</td></tr>
+<tr><td>Cylindrical</td><td>turns about and slides along an axis</td><td>shaft in a plain bearing</td></tr>
+<tr><td>Planar</td><td>slides on a plane, turns about its normal</td><td>part lying on a table</td></tr>
+<tr><td>Ball</td><td>turns in every direction about a point</td><td>ball joint</td></tr>
+<tr><td>Fixed</td><td>none</td><td>parts held together</td></tr>
+</table></div>
+<ul>
+  <li><b>Fixed parts</b> (Settings): the frame of the mechanism; by default the base part of the first joint. Enabled alignments hold their two parts together during the motion (unless a joint connects the same two parts).</li>
+  <li><b>Degrees of freedom</b> are shown under the settings, like in the sketcher. Redundant equations are normal for planar linkages made of hinges; over-driven mechanisms are refused, under-driven ones keep the free parts as still as possible.</li>
+  <li><b>Checks</b>: overlapping parts are shown red during playback and listed with the time they start (parts that share a joint or an alignment are not checked against each other); joint limits, dead points and lock-ups (the mechanism cannot follow its driver) are reported.</li>
+  <li><b>Export ▾</b>: the animation as GIF or MP4, and all values over time as CSV.</li>
+  <li>Angles and slides count from the position each joint was made in; angles turn right-handed about the joint's axis.</li>
+  <li>Checked against theory: crank-slider and four-bar positions agree with the analytic solutions to better than 10<sup>−8</sup>; gear trains and a rack and pinion follow the tooth ratio exactly.</li>
+</ul>
 </section>
 
 <!-- ───────────────────────── Thermal ───────────────────────── -->
 <section id="thermal">
-<h2><img src="../icons/thermal_sim.png" alt="" width="28"> Thermal add-on</h2>
-<div class="note">This feature is optional. It is only available when <code>simplecad_thermal.py</code> is next to <code>SimpleCAD.py</code> (or bundled into the executable). It needs <code>scipy</code>. Without the file, the Thermal toolbar button and menu entries are not shown. The installed add-on version (currently 2.2) is listed under Help → About.</div>
-<p>The Thermal add-on predicts the temperatures of parts and assemblies that produce heat, e.g. a power transistor on a heatsink, a PCB in a housing, or a 3-D-printed enclosure with an LED driver inside. You can answer questions like:</p>
+<h2><img src="../icons/thermal_sim.png" alt="" width="28"> Simulation add-on</h2>
+<div class="note">This feature is optional. It is only available when <code>simplecad_simulation.py</code> is next to <code>SimpleCAD.py</code> (or bundled into the executable). It needs <code>scipy</code>. Without the file, the Thermal toolbar button and menu entries are not shown. The installed add-on version (currently 2.4, listed as Simulation) is shown under Help → About.</div>
+<p>The Simulation add-on predicts the temperatures of parts and assemblies that produce heat, e.g. a power transistor on a heatsink, a PCB in a housing, or a 3-D-printed enclosure with an LED driver inside. You can answer questions like:</p>
 <ul>
   <li>How hot does the part get after a long time (<b>steady state</b>)?</li>
   <li>How quickly does it heat up, and does a duty cycle or a thermostat keep it below a limit (<b>transient</b>)?</li>
@@ -485,7 +542,7 @@ python build.py --platform linux --venv</code></pre>
   <li>How hot do the junctions of the power parts on a PCB get (<b>KiCad / Gerber import</b>)?</li>
   <li>Which material, power, fan or thermal pad is good enough (<b>parameter sweep</b>)?</li>
 </ul>
-<p>Open it with the <b>Thermal</b> toolbar button (right of Assembly) or <b>File / Edit → Thermal…</b>. Units in the window are <b>mm, W and °C</b>; the solvers work internally in SI units.</p>
+<p>Open it with the <b>Simulation</b> toolbar button (right of Assembly) or <b>File / Edit → Simulation</b>. The same window also runs <a href="#structural">Structural studies</a> (Solver: Structural). Units in the window are <b>mm, W and °C</b>; the solvers work internally in SI units.</p>
 
 <h3 id="th-window">Window layout</h3>
 <p>The Thermal window is a separate window like the Assembly window. It is divided into three areas. The two side panels can be collapsed with the arrow in their title.</p>
@@ -506,10 +563,10 @@ python build.py --platform linux --venv</code></pre>
 <tr><td><img class="ic" src="../icons/undo.png" alt=""><img class="ic" src="../icons/redo.png" alt=""></td><td>Undo / Redo</td><td>Every change of the study</td></tr>
 <tr><td><img class="ic" src="../icons/measurement.png" alt=""></td><td>Probe</td><td>Click on a part to place a temperature probe (<kbd>Esc</kbd> ends)</td></tr>
 <tr><td><img class="ic" src="../icons/delete_selected.png" alt=""></td><td>Remove</td><td>Removes the selected part or item (<kbd>Del</kbd> in the explorer)</td></tr>
-<tr><td><img class="ic" src="../icons/heat_source_extrusion.png" alt=""></td><td>Heat Source ▾</td><td>Block…, Cylinder…, Extrusion on a face…, Component package (junction model)…, Power of the selected body…</td></tr>
+<tr><td><img class="ic" src="../icons/heat_source_extrusion.png" alt=""></td><td>Heat Source ▾</td><td>Block, Cylinder, Extrusion on a face, Component package (junction model), Power of the selected body</td></tr>
 <tr><td><img class="ic" src="../icons/heat_convection.png" alt=""></td><td>Face Condition ▾</td><td>Fixed temperature, Heat flux, Convection, Insulated, Coolant channel, Liquid bath</td></tr>
-<tr><td><img class="ic" src="../icons/fit_together.png" alt=""></td><td>Contacts ▾</td><td>Detect touching parts, Contact between two bodies…</td></tr>
-<tr><td><img class="ic" src="../icons/air_flow_on.png" alt=""></td><td>Airflow ▾</td><td>Fan…, Vent / opening… (used by the Airflow + heat solver)</td></tr>
+<tr><td><img class="ic" src="../icons/fit_together.png" alt=""></td><td>Contacts ▾</td><td>Detect touching parts, Contact between two bodies</td></tr>
+<tr><td><img class="ic" src="../icons/air_flow_on.png" alt=""></td><td>Airflow ▾</td><td>Fan, Vent / opening (used by the Airflow + heat solver)</td></tr>
 <tr><td><img class="ic" src="../icons/objects.png" alt=""></td><td>Materials</td><td>Opens the material library</td></tr>
 <tr><td><img class="ic" src="../icons/start_thermal_simulation.png" alt=""></td><td>Start Simulation (<kbd>F5</kbd>)</td><td>Meshes the visible bodies and solves</td></tr>
 <tr><td><img class="ic" src="../icons/settings2.png" alt=""></td><td>Parameter sweep</td><td>Runs the study for several values of one parameter</td></tr>
@@ -541,7 +598,7 @@ python build.py --platform linux --venv</code></pre>
   <li><b>Profile</b> and <b>Thermostat</b> for the power (see below).</li>
   <li><b>Own surface emissivity</b>: overrides the material value, e.g. ε = 0.8 for anodised or painted metal.</li>
 </ul>
-<p>The right-click menu in the explorer has Update, Set power…, Rename… and Remove; on face conditions also <i>Pick faces</i>.</p>
+<p>The right-click menu in the explorer has Update, Set power, Rename and Remove; on face conditions also <i>Pick faces</i>.</p>
 
 <h3 id="th-sources">Heat sources</h3>
 <div class="table-wrap"><table>
@@ -588,7 +645,7 @@ python build.py --platform linux --venv</code></pre>
 <p>If a face is part of several conditions, the last one counts.</p>
 
 <h3 id="th-contacts">Contacts</h3>
-<p>Touching bodies share grid nodes, so their contact is <b>bonded</b> (perfect heat transfer). A contact item between two bodies adds a thermal resistance where they touch. Use <b>Detect touching parts</b> to find all pairs automatically, or <b>Contact between two bodies…</b> to add one.</p>
+<p>Touching bodies share grid nodes, so their contact is <b>bonded</b> (perfect heat transfer). A contact item between two bodies adds a thermal resistance where they touch. Use <b>Detect touching parts</b> to find all pairs automatically, or <b>Contact between two bodies</b> to add one.</p>
 <div class="table-wrap"><table>
 <tr><th>Type</th><th>Input</th><th>Notes</th></tr>
 <tr><td>Bonded</td><td>—</td><td>Same as no contact item</td></tr>
@@ -638,7 +695,7 @@ python build.py --platform linux --venv</code></pre>
 <tr><th>Setting</th><th>Default</th><th>Meaning</th></tr>
 <tr><td>Liquid</td><td>Water</td><td>One of the liquids above</td></tr>
 <tr><td>Model</td><td>Correlations (fast)</td><td><b>Correlations</b>: heat transfer from pipe-flow formulas (laminar with entry region, transitional, turbulent); works with both solvers. <b>Liquid flow solved</b>: in Airflow mode the liquid itself is simulated (needs about 4 or more cells across the channel, and takes several minutes).</td></tr>
-<tr><td>Flow</td><td>Fixed flow rate, 1 L/min</td><td>Or a <b>pump curve</b>: free flow (default 4 L/min) and shut-off pressure (default 20 kPa). The operating point is where the pump curve meets the channel's pressure drop (Darcy–Weisbach).</td></tr>
+<tr><td>Flow</td><td>Fixed flow rate, 1 L/min</td><td>Or a <b>pump curve</b>. <b>Pump</b>: a straight line from the shut-off pressure (default 20 kPa) to the free flow (default 4 L/min), or a pump made with the Pump tool in this project. Its estimated curve at the motor speed saved with it is copied into the study, scaled to the liquid's density (it is estimated for water). If the pump is edited later, the copy follows the next time the condition is shown; a pump deleted from the project keeps its last curve. The operating point is where the pump curve meets the channel's pressure drop (Darcy–Weisbach).</td></tr>
 <tr><td>Inlet</td><td>own temperature, 25 °C</td><td>Either the liquid's own inlet temperature, or the <b>outlet of another coolant channel</b> (channels in series).</td></tr>
 <tr><td>Liquid enters at the other end</td><td>off</td><td>Reverses the flow direction</td></tr>
 <tr><td>Channel</td><td>—</td><td>Shows the derived geometry (length, hydraulic diameter)</td></tr>
@@ -659,7 +716,7 @@ python build.py --platform linux --venv</code></pre>
 <div class="note">A flow-solved channel needs at least about 3–4 cells across; on coarser grids it gives a warmer wall than the correlations. Use the Correlations model for quick studies.</div>
 
 <h3 id="th-pcb">PCB import &amp; component packages</h3>
-<p><b>Import ▾ → PCB (KiCad board or Gerber files)…</b> turns a printed circuit board into a thermal body whose conductivity follows the real copper.</p>
+<p><b>Import ▾ → PCB (KiCad board or Gerber files)</b> turns a printed circuit board into a thermal body whose conductivity follows the real copper.</p>
 
 <h4>Sources</h4>
 <ul>
@@ -689,7 +746,7 @@ python build.py --platform linux --venv</code></pre>
 
 <h4>Junction model</h4>
 <p>Every package is a block of <i>Mould compound</i> (k = 0.8 W/m·K) with a <b>two-resistor model</b>: the power enters at the junction, which is connected to the package top by θ top (θJC top) and to the board by θ board (θJB, or θJC of an exposed pad or tab). The results give the <b>junction temperature</b> of every package, together with the package top and board temperatures. If a junction exceeds Tj max, the messages show a warning. Packages can be edited later in the properties (θ to top, θ to board, Tj max).</p>
-<p>A package can also be placed by hand with <b>Heat Source ▾ → Component package (junction model)…</b> (name, package, power, θ values, Tj max, top or bottom side). It is placed on the selected board, or at the origin, and can be moved with the arrows.</p>
+<p>A package can also be placed by hand with <b>Heat Source ▾ → Component package (junction model)</b> (name, package, power, θ values, Tj max, top or bottom side). It is placed on the selected board, or at the origin, and can be moved with the arrows.</p>
 <div class="table-wrap"><table>
 <tr><th>Package</th><th>Size L × W × H (mm)</th><th>θ top (K/W)</th><th>θ board (K/W)</th><th>Tj max (°C)</th></tr>
 <tr><td>SOT-23</td><td>2.9 × 1.3 × 1.0</td><td>120</td><td>80</td><td>150</td></tr>
@@ -868,8 +925,8 @@ python build.py --platform linux --venv</code></pre>
 <h3 id="th-example">Example: transistor on a heatsink</h3>
 <ol class="steps">
   <li>Model the heatsink in SimpleCAD and set its material to <i>Aluminium Black Anodized</i> in the Properties panel. Make sure the fins point up (+Z) or sideways as in reality.</li>
-  <li>Open Thermal → Import → <i>Parts of the open project…</i> and select the heatsink.</li>
-  <li>Select the heatsink, choose Heat Source → <i>Extrusion on a face…</i> and click the base face. Rectangle 10 × 15 mm, height 4.5 mm, <i>Out of the face</i>, power 5 W, material e.g. <i>Copper</i> (the package tab).</li>
+  <li>Open Thermal → Import → <i>Parts of the open project</i> and select the heatsink.</li>
+  <li>Select the heatsink, choose Heat Source → <i>Extrusion on a face</i> and click the base face. Rectangle 10 × 15 mm, height 4.5 mm, <i>Out of the face</i>, power 5 W, material e.g. <i>Copper</i> (the package tab).</li>
   <li>Contacts → <i>Detect touching parts</i>. Select the new contact, type <i>Interface layer</i>, preset <i>Silicone insulator (Sil-Pad type)</i>.</li>
   <li>Place a probe on the heat source.</li>
   <li>Solver <i>Conduction</i>, analysis <i>Steady state</i>, ambient 40 °C (inside a device), natural convection, radiation on. Press <kbd>F5</kbd>.</li>
@@ -907,6 +964,83 @@ python build.py --platform linux --venv</code></pre>
   <li>With a fan or inlet, the results are checked for small parts in air up to 15 m/s. Long parts at high speed and ducts, where the boundary layer itself is turbulent, are less certain.</li>
   <li>The file <code>tests/test_thermal.py</code> holds reference cases for both solvers (blocks, plates, a source on a plastic block, a plate in an air stream, a fan). Run <code>python -m unittest discover -s tests</code> after changing a solver; it takes about four minutes.</li>
   <li>Use a <i>Symmetry</i> side in the airflow solver to simulate half a symmetric model with twice the resolution.</li>
+</ul>
+</section>
+
+<!-- ───────────────────────── Structural ───────────────────────── -->
+<section id="structural">
+<h2><img src="../icons/thermal_sim.png" alt="" width="28"> Structural studies</h2>
+<div class="note">Structural studies are part of the Simulation window (the Simulation add-on). They need <code>simplecad_structural.py</code> next to <code>simplecad_simulation.py</code> and the Python package <code>gmsh</code> (<code>pip install gmsh</code>, or <code>python build.py --venv</code>); <code>pyamg</code> is used when installed. Without gmsh the Structural solver says so instead of running.</div>
+<p>A Structural study predicts how parts deform and how much they are stressed under supports and loads, or at which frequencies they vibrate. Typical questions:</p>
+<ul>
+  <li>Does this bracket hold 50 N without yielding, and how far does it bend (<b>static</b>)?</li>
+  <li>How much stress does heating cause in a part that cannot expand freely (<b>thermal expansion</b>)?</li>
+  <li>At which frequencies does a part or an assembly resonate (<b>natural frequencies</b>)?</li>
+</ul>
+<p>Open the <b>Simulation</b> window (toolbar button right of Assembly, or <b>File / Edit → Simulation</b>) and set <b>Solver: Structural (stress, frequencies)</b>. The parts, materials, probes, section view and exports are the same as for Thermal studies; the Face Condition menu then offers supports and loads instead of thermal conditions. A study keeps both kinds of conditions: the ones of the other study type are shown greyed out and left out of the run. Units in the window are <b>mm, N, MPa (= N/mm²) and N·m</b>.</p>
+
+<h3 id="st-steps">Step by step</h3>
+<ol>
+  <li>Import the parts and give every body a material with mechanical data (Young's modulus; the built-in materials have it).</li>
+  <li>Choose <b>Solver: Structural</b> and the <b>Analysis</b>: <i>Static</i> or <i>Natural frequencies</i>.</li>
+  <li><b>Face Condition → Fixed / Sliding / Pinned support</b>: pick the faces that hold the parts.</li>
+  <li><b>Face Condition → Force / Pressure / Torque</b>: pick the loaded faces (static only), or switch on gravity or thermal expansion.</li>
+  <li><b>Start Simulation</b> (<kbd>F5</kbd>). The view shows the deformed shape (exaggerated) coloured by von Mises stress; the table lists the largest stress, displacement and safety factor of every body.</li>
+</ol>
+
+<h3 id="st-conditions">Supports and loads</h3>
+<div class="table-wrap"><table>
+<tr><th>Condition</th><th>Values</th><th>Effect</th></tr>
+<tr><td>Fixed support</td><td>—</td><td>The faces cannot move at all (clamped, welded, bolted to something rigid).</td></tr>
+<tr><td>Sliding support</td><td>—</td><td>The faces cannot move along their normal but slide freely along the surface (resting on a smooth support, or a symmetry plane).</td></tr>
+<tr><td>Pinned support</td><td>may slide along its axis</td><td>On the round face of a hole or a shaft: it turns freely about its axis but cannot move sideways (a pin, bolt or bearing).</td></tr>
+<tr><td>Force</td><td>Fx, Fy, Fz in N (world axes)</td><td>The total force, spread evenly over the picked faces.</td></tr>
+<tr><td>Pressure</td><td>MPa (1 bar = 0.1 MPa)</td><td>Pushes on the faces along their normals; negative values pull.</td></tr>
+<tr><td>Torque</td><td>N·m, optionally the other way round</td><td>Turns the faces about their axis: a round face about its own axis, a flat face about its normal through its centre (right-hand rule).</td></tr>
+</table></div>
+<p>Faces without a condition are free. Bodies that touch are <b>bonded</b>: the nodes of one body that lie on another body's surface follow that surface. Every body must be held, directly or through bonded neighbours; for a static run the supports must also stop it from turning (e.g. a single sliding support is not enough).</p>
+
+<h3 id="st-settings">Settings</h3>
+<div class="table-wrap"><table>
+<tr><th>Setting</th><th>Meaning</th></tr>
+<tr><td>Analysis</td><td><i>Static</i>: stresses, deformation, safety factor and reaction forces. <i>Natural frequencies</i>: the lowest frequencies (1–30) and their mode shapes; loads are not needed, and without any support the six rigid-body modes (0 Hz) are left out.</td></tr>
+<tr><td>Gravity</td><td>Adds the parts' own weight along −Z.</td></tr>
+<tr><td>Thermal expansion</td><td><i>Uniform temperature</i>: all parts at one temperature. <i>Temperatures of a Conduction run</i>: a steady Conduction run of the same study (its heat sources and thermal face conditions, with the Environment settings) runs first and gives the temperature of every point. <i>Stress-free at</i> is the temperature without thermal stress, usually the assembly temperature.</td></tr>
+<tr><td>Element size / Max elements</td><td>Edge length of the tetrahedra. Automatic: about <i>Max elements</i> elements in total (default 30 000), at least two through thin parts while the budget allows. Round faces (holes, shafts, fillets) get about 24 elements around a full circle automatically.</td></tr>
+<tr><td>Elements</td><td><i>Quadratic</i> (10-node tetrahedra, recommended) or <i>Linear</i> (faster, but far too stiff in bending: stresses and deflections come out too low).</td></tr>
+</table></div>
+
+<h3 id="st-materials">Mechanical material data</h3>
+<p>The built-in materials carry typical values of Young's modulus E, Poisson's ratio ν, yield strength and thermal expansion α (shown in the material tooltip and in Materials). For brittle materials (laminates, wood, mould compound) the strength is the tensile strength. Laminates and wood use their in-plane / along-the-grain values. Your own materials get these fields in <b>Materials → Mechanical data</b>; a material without E cannot be used in a Structural study.</p>
+
+<h3 id="st-results">Results</h3>
+<ul>
+  <li><b>Shows</b>: von Mises stress (MPa), displacement (mm) or safety factor (yield or strength / von Mises; small values in red). The white marker shows the highest stress.</li>
+  <li><b>Deformed ×</b>: the deformed shape, exaggerated so the largest displacement is about 8 % of the model size (<i>auto</i>), or by your own factor; 1 is the true shape. <b>Animate</b> moves between the unloaded and the loaded shape (a mode shape swings both ways). The thin lines show the undeformed edges.</li>
+  <li><b>Table</b>: mass, largest displacement, largest von Mises stress and the safety factor per body (orange below 1.5, red below 1).</li>
+  <li><b>Messages</b>: the resultant of every load, the reaction force and moment of every support, and the <b>force balance</b> (reactions against loads; about 1e-10 when all is well).</li>
+  <li><b>Natural frequencies</b>: choose the mode under <i>Frequency</i>; the mode shape is relative (its largest displacement is 1).</li>
+  <li><b>Probes</b> show the von Mises stress (mode shapes: the relative displacement) at their point; the <b>section view</b> colours the cut faces the same way.</li>
+  <li><b>Export</b>: CSV (bodies, reactions, loads, probes, or the frequencies), PDF report, image, and VTU for ParaView (quadratic tetrahedra with Displacement, VonMises and the stress tensor, or one array per mode shape; the <i>Warp By Vector</i> filter shows the deformed shape).</li>
+</ul>
+
+<h3 id="st-solver">How the solver works</h3>
+<ul>
+  <li>Every body is meshed with tetrahedra by gmsh: its surface is re-parametrised and re-meshed at the element size, finer near round faces.</li>
+  <li>Linear elasticity with quadratic tetrahedra; the element matrices are assembled in numpy. Supports remove the constrained directions of their nodes exactly (a pin uses the radial direction from the fitted hole axis).</li>
+  <li>Static: a direct solve for small models, else conjugate gradients with a two-level preconditioner (Gauss–Seidel around an exact solve on the element corners). Stresses are computed at the element corners and averaged per body.</li>
+  <li>Natural frequencies: shift-invert Lanczos (direct factorisation up to 50 000 unknowns, else the iterative solver).</li>
+  <li>Checked against theory: cantilever deflection within 0.7 % and bending stress within 0.7 %, first natural frequency within 0.7 %, shaft torsion within 2 % (1.5 % of it from the faceted round shaft), a plate with a hole within 1.3 % of Peterson's stress concentration, thermal expansion exact.</li>
+</ul>
+
+<h3 id="st-limits">Limits and accuracy</h3>
+<ul>
+  <li>Linear analysis: small deformations, linear elastic materials. Above the yield strength the part would yield; the result is then only an indication that it fails.</li>
+  <li>Bonded contact only: touching parts never separate or slide on each other; bolts and contact pressure are not modelled.</li>
+  <li>Stresses at sharp inside corners grow with finer meshes (a singularity); judge stresses a little away from such corners, or model the fillet.</li>
+  <li>Round faces are as round as the imported mesh: a 48-sided cylinder is about 0.6 % less stiff in torsion than a true one.</li>
+  <li>3-D-printed parts are weaker than the moulded values in the material list, especially across the layers.</li>
+  <li>Parameter sweeps work for Thermal studies only so far.</li>
 </ul>
 </section>
 
@@ -952,12 +1086,12 @@ python build.py --platform linux --venv</code></pre>
 <table>
 <tr><th>Extension</th><th>Content</th></tr>
 <tr><td><code>.obj</code></td><td>SimpleCAD project: JSON with every explorer object, including sketch geometry and constraints. Solids are rebuilt on load. Embedded drawings and assemblies are included. <i>(Not a Wavefront OBJ.)</i></td></tr>
-<tr><td><code>.asby</code></td><td>Stand-alone assembly</td></tr>
-<tr><td><code>.thml</code></td><td>Thermal study (add-on)</td></tr>
+<tr><td><code>.asby</code></td><td>Stand-alone assembly (with its motion studies)</td></tr>
+<tr><td><code>.thml</code></td><td>Simulation study, Thermal or Structural (add-on)</td></tr>
 <tr><td><code>.step</code> / <code>.stl</code></td><td>Import and export of 3-D geometry</td></tr>
 <tr><td><code>.svg</code> / <code>.dxf</code></td><td>Sketch import, drawing import and drawing export</td></tr>
-<tr><td><code>.kicad_pcb</code>, Gerber / Excellon, <code>.gbrjob</code></td><td>PCB import in the Thermal add-on</td></tr>
-<tr><td><code>thermal_materials.json</code></td><td>Your own thermal materials (Thermal add-on)</td></tr>
+<tr><td><code>.kicad_pcb</code>, Gerber / Excellon, <code>.gbrjob</code></td><td>PCB import in the Simulation add-on</td></tr>
+<tr><td><code>thermal_materials.json</code></td><td>Your own materials, with thermal and mechanical data (Simulation add-on)</td></tr>
 <tr><td><code>.pdf</code></td><td>Technical drawing export, thermal report</td></tr>
 <tr><td><code>.settings</code></td><td>User settings (shortcuts, recent files …)</td></tr>
 </table>
@@ -967,7 +1101,7 @@ python build.py --platform linux --venv</code></pre>
 <section id="dev">
 <h2>Developer notes</h2>
 <ul>
-  <li>The application is a single module, <code>SimpleCAD.py</code>. Add-ons are loaded with <code>load_addon()</code> through importlib (e.g. <code>simplecad_thermal.py</code>).</li>
+  <li>The application is a single module, <code>SimpleCAD.py</code>. Add-ons are loaded with <code>load_addon()</code> through importlib (e.g. <code>simplecad_simulation.py</code>, which loads <code>simplecad_structural.py</code> for Structural studies, and <code>simplecad_motion.py</code>, which attaches its Motion mode to the Assembly window through <code>attach(dialog)</code>).</li>
   <li><code>state["objects"]</code> is a flat list of entry dicts <code>{type, name, parent, visible, …}</code>. An extrusion's parent is its sketch. A sketch's parent is the extrusion it was drawn on, or <code>None</code>. Call <code>_rebuild_tree()</code> after every change.</li>
   <li>Tree items store <code>id(entry)</code> rather than the dict itself, because PyQt5 copies dicts through QVariant.</li>
   <li><code>Sketch.frame = (origin, u, v, w)</code>: the sketch axes in 3-D and the extrusion direction.</li>

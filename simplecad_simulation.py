@@ -8052,9 +8052,14 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
                  f"Iteration {iteration}: mass {mass_residual:.2e}, ΔT {T_change:.2e} K, "
                  f"T max {float(T[solid].max()) if solid.any() else float(T.max()):.1f} °C, "
                  f"balance {balance_error:+.1%}")
-            if iteration >= 40 and mass_residual < FLOW_MASS_TOLERANCE and \
-                    velocity_change < FLOW_VELOCITY_TOLERANCE and settled and \
-                    T_change < FLOW_DT_TOLERANCE * span and abs(balance_error) < FLOW_BALANCE_TOLERANCE:
+            # settled: velocities and temperatures both within tolerance, or — a plume that
+            # keeps flickering — velocities within ten times theirs while the parts change ten
+            # times less than their tolerance
+            calm = (velocity_change < FLOW_VELOCITY_TOLERANCE and T_change < FLOW_DT_TOLERANCE * span) or \
+                (velocity_change < 10.0 * FLOW_VELOCITY_TOLERANCE and
+                 T_change < 0.1 * FLOW_DT_TOLERANCE * span)
+            if iteration >= 40 and mass_residual < FLOW_MASS_TOLERANCE and calm and settled and \
+                    abs(balance_error) < FLOW_BALANCE_TOLERANCE:
                 converged = True
                 break
         if thermostats is not None:

@@ -4321,6 +4321,30 @@ def _voxel_owner(bodies, settings, step, messages):
             "air_index": air_index, "cavity_cells": cavity_cells}
 
 
+def _group_extents(owner, bodies):
+    """Size (x, y, z in mm) of the group of touching bodies every body belongs to."""
+    parent = list(range(len(bodies)))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for axis in range(3):
+        a = np.moveaxis(owner, axis, 0)[:-1].ravel()
+        b = np.moveaxis(owner, axis, 0)[1:].ravel()
+        touching = (a >= 0) & (b >= 0) & (a != b) & (a < len(bodies)) & (b < len(bodies))
+        for i, j in np.unique(np.stack([a[touching], b[touching]], 1), axis=0).tolist():
+            parent[root(i)] = root(j)
+    low, high = {}, {}
+    for index, body in enumerate(bodies):
+        r = root(index)
+        low[r] = np.minimum(low.get(r, body["low"]), body["low"])
+        high[r] = np.maximum(high.get(r, body["high"]), body["high"])
+    return [high[root(i)] - low[root(i)] for i in range(len(bodies))]
+
+
 def detect_contacts(jobs, settings, progress=None):
     """Touching bodies as the solver sees them (cells of different bodies side by side):
     [(job a, job b, contact area mm²)], largest first."""
@@ -4448,6 +4472,7 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
     I, J, K = np.nonzero(owner >= 0)
     element_body = owner[I, J, K].astype(np.int64)
     n_elements = len(I)
+    group_extent = _group_extents(owner, bodies)
     cells = np.bincount(element_body, minlength=air_index + 1)
     for index, body in enumerate(bodies):
         body["cells"] = int(cells[index])
@@ -4773,13 +4798,18 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
         for body in bodies] + [1.0])
     face_length = np.where(orientation == 0, vertical_length[face_body],
                            horizontal_length[face_body])
-    # air on horizontal faces: the simplified correlations of _natural_h take the side length of
-    # the face (4 · area / perimeter: the side of a square, twice the width of a long strip).
-    # With area / perimeter, a quarter of it, the top and bottom of a block came out 40 % too
-    # well cooled — a 50 mm cube 13 % cooler than measured (the liquids' correlations in
-    # _liquid_natural_h do take area / perimeter)
-    air_length = np.where(orientation == 0, vertical_length[face_body],
-                          np.maximum(4.0 * horizontal_length[face_body], 0.005))
+    # air: the simplified correlations of _natural_h take the height of a vertical face and the
+    # side length of a horizontal one (4 · area / perimeter: the side of a square, twice the
+    # width of a long strip; with area / perimeter, a quarter of it, the top and bottom of a
+    # block came out 40 % too well cooled — the liquids' correlations in _liquid_natural_h do
+    # take area / perimeter). Both lengths are those of the group of touching bodies: the air
+    # flows around the whole stack, so a small part on a larger one is not cooled like a part
+    # hanging alone in free air (a 2 W source on a plastic block read 18 K cooler than the
+    # Airflow solver that way, 4 K with the lengths of the group)
+    group_vertical = np.array([max(e[2], 5.0) / 1000.0 for e in group_extent] + [1.0])
+    group_horizontal = np.array([max(2.0 * e[0] * e[1] / (e[0] + e[1] + 1e-12), 5.0) / 1000.0
+                                 for e in group_extent] + [1.0])
+    air_length = np.where(orientation == 0, group_vertical[face_body], group_horizontal[face_body])
     face_emissivity = np.array([body["emissivity"] for body in bodies] + [0.0])[face_body]
     exposed_area = np.bincount(face_body, face_area, air_index + 1)
     if exposed_area.sum() <= 0:

@@ -88,7 +88,7 @@ import ctypes
 import SimpleCAD as cad        # the running application (SimpleCAD.load_addon registers it)
 
 ADDON_TITLE = "Simulation"
-ADDON_VERSION = "2.4"           # add-on release, shown in SimpleCAD's Help → About
+ADDON_VERSION = "2.6"           # add-on release, shown in SimpleCAD's Help → About
 THERMAL_FORMAT = "simplecad-thermal-study"
 THERMAL_EXTENSION = ".thml"
 THERMAL_DEFAULT_NAME = "Untitled"
@@ -792,6 +792,11 @@ def resolve_thermostat(study, thermostat):
 # interface layer of given thickness and conductivity (thermal paste, pad, insulating film).
 CONTACT_KINDS = {"bonded": "Bonded", "resistance": "Contact resistance",
                  "layer": "Interface layer"}
+# In Structural studies a contact item decides whether the touching faces stay glued (bonded) or
+# may lift off (separating): sliding freely along the faces (no friction) or not sliding at all
+STRUCTURAL_CONTACT_KINDS = {"bonded": "Bonded", "separating": "Separating, sliding freely",
+                            "separating_rough": "Separating, no sliding"}
+OPEN_CONTACT_RGB = (1.0, 0.3, 0.95)     # dots where a separating contact has opened
 TIM_PRESETS = (                       # (name, thickness mm, k W/(m·K)), typical datasheet values
     ("Thermal paste", 0.05, 1.0),
     ("Thermal pad", 0.5, 3.0),
@@ -808,12 +813,15 @@ def contact_new(name, a, b):
     return {"name": name, "a": [str(a[0]), int(a[1])], "b": [str(b[0]), int(b[1])],
             "kind": "bonded", "enabled": True,
             "resistance": 1.0,           # K·cm²/W (1 K·cm²/W = 1e-4 m²K/W)
-            "thickness_mm": 0.5, "k": 3.0}
+            "thickness_mm": 0.5, "k": 3.0,
+            "structural": "bonded"}      # Structural studies: STRUCTURAL_CONTACT_KINDS
 
 
 def contact_settings(data):
     contact = contact_new(str(data.get("name", "Contact")), data["a"], data["b"])
     contact["kind"] = data.get("kind") if data.get("kind") in CONTACT_KINDS else "bonded"
+    contact["structural"] = data.get("structural") if data.get("structural") in STRUCTURAL_CONTACT_KINDS \
+        else "bonded"
     contact["enabled"] = bool(data.get("enabled", True))
     for key in ("resistance", "thickness_mm", "k"):
         if key in data:
@@ -980,12 +988,30 @@ CONDITION_KINDS = {             # kind: (title, colour in the 3-D view)
     "support_fixed": ("Fixed support", (1.0, 0.35, 0.3)),
     "support_roller": ("Sliding support", (1.0, 0.62, 0.25)),
     "support_pin": ("Pinned support", (0.9, 0.5, 1.0)),
+    "displacement": ("Prescribed displacement", (1.0, 0.45, 0.6)),
     "force": ("Force", (0.35, 0.95, 0.35)),
     "pressure": ("Pressure", (0.3, 0.8, 1.0)),
     "torque": ("Torque", (1.0, 0.9, 0.3)),
+    "remote": ("Remote load", (0.65, 1.0, 0.55)),
+    "rotation": ("Rotation", (0.75, 0.65, 1.0)),
+    "bolt": ("Bolt", (0.85, 0.85, 0.85)),
 }
-STRUCTURAL_KINDS = ("support_fixed", "support_roller", "support_pin", "force", "pressure", "torque")
+STRUCTURAL_KINDS = ("support_fixed", "support_roller", "support_pin", "displacement",
+                    "force", "pressure", "torque", "remote", "rotation", "bolt")
+STRUCTURAL_SUPPORT_KINDS = ("support_fixed", "support_roller", "support_pin", "displacement")
+STRUCTURAL_LOAD_KINDS = ("force", "pressure", "torque", "remote", "rotation")
 THERMAL_KINDS = tuple(kind for kind in CONDITION_KINDS if kind not in STRUCTURAL_KINDS)
+# metric coarse threads: nominal d mm, pitch mm, stress cross-section As mm² (ISO 898-1)
+BOLT_SIZES = {"M2": (2.0, 0.4, 2.07), "M2.5": (2.5, 0.45, 3.39), "M3": (3.0, 0.5, 5.03),
+              "M4": (4.0, 0.7, 8.78), "M5": (5.0, 0.8, 14.2), "M6": (6.0, 1.0, 20.1),
+              "M8": (8.0, 1.25, 36.6), "M10": (10.0, 1.5, 58.0), "M12": (12.0, 1.75, 84.3),
+              "M14": (14.0, 2.0, 115.0), "M16": (16.0, 2.0, 157.0), "M20": (20.0, 2.5, 245.0),
+              "M24": (24.0, 3.0, 353.0)}
+# property classes: yield Rp0.2, tensile strength Rm (MPa), Young's modulus (MPa)
+BOLT_GRADES = {"4.6": (240.0, 400.0, 210000.0), "5.6": (300.0, 500.0, 210000.0),
+               "8.8": (640.0, 800.0, 210000.0), "10.9": (940.0, 1040.0, 210000.0),
+               "12.9": (1100.0, 1220.0, 210000.0), "A2-70": (450.0, 700.0, 200000.0),
+               "A4-80": (600.0, 800.0, 200000.0)}
 
 
 def condition_kinds(mode):
@@ -1026,6 +1052,20 @@ CONDITION_HINTS = {
                 "MPa = N/mm².",
     "torque": "Turns the faces about their axis: a round face about its own axis, a flat face about "
               "its normal through its centre (right-hand rule).",
+    "displacement": "The faces are moved by a given distance along the ticked world directions and "
+                    "are free along the others, e.g. a part pressed down by a known amount. Zero "
+                    "holds them like a support; the results give the force it takes.",
+    "remote": "A force and a moment at a point, e.g. a lever, a hanging load on an arm or a shaft "
+              "end beyond the part. They are spread over the faces so that the total force and "
+              "moment are exactly these; the faces stay free to deform. Moments in N·m about "
+              "world X, Y and Z (right-hand rule).",
+    "rotation": "The whole parts of the picked faces spin at this speed: each part is pulled outwards "
+                "by its own mass (centrifugal load), e.g. an impeller or a fan wheel. The axis is the "
+                "axis of the picked faces: pick the bore or shaft face of each turning part.",
+    "bolt": "A bolt through two parts: pick the hole in the part under the head and the hole (or "
+            "thread) in the part at the nut end. The faces are grouped along the bolt axis; the "
+            "first group is one end, the last the other. The bolt is tightened to its preload first, "
+            "then the loads act; the results check its force and stress.",
 }
 
 
@@ -1047,7 +1087,14 @@ def condition_new(kind, name):
             "bath_c": 25.0, "bath_start_auto": True, "evaporation": True,
             # structural: force (N, world axes), pressure (MPa), torque (N·m), pinned support
             "fx": 0.0, "fy": 0.0, "fz": -100.0, "pressure_mpa": 0.1, "torque_nm": 1.0,
-            "torque_reverse": False, "pin_axial_free": False}
+            "torque_reverse": False, "pin_axial_free": False,
+            # prescribed displacement (mm along world X, Y, Z; unticked = free)
+            "ux": 0.0, "uy": 0.0, "uz": -0.1, "ux_on": True, "uy_on": True, "uz_on": True,
+            # remote load: force N, moment N·m (world axes) at a point (world mm)
+            "remote_f": [0.0, 0.0, -100.0], "remote_m": [0.0, 0.0, 0.0],
+            "remote_at_centre": True, "remote_point": [0.0, 0.0, 0.0],
+            "rpm": 3000.0,                                          # rotation
+            "bolt_size": "M6", "bolt_grade": "8.8", "preload_auto": True, "preload_n": 10000.0}
 
 
 def condition_settings(data):
@@ -1059,9 +1106,20 @@ def condition_settings(data):
     condition["enabled"] = bool(data.get("enabled", True))
     for key in ("temperature_c", "power_w", "flux_w_m2", "h", "fluid_c", "flow_lpm",
                 "pump_max_lpm", "pump_max_kpa", "inlet_c", "fill_z", "bath_c",
-                "fx", "fy", "fz", "pressure_mpa", "torque_nm"):
+                "fx", "fy", "fz", "pressure_mpa", "torque_nm", "ux", "uy", "uz", "rpm", "preload_n"):
         if key in data:
             condition[key] = float(data[key])
+    for key in ("remote_f", "remote_m", "remote_point"):
+        values = data.get(key)
+        if isinstance(values, (list, tuple)) and len(values) == 3:
+            condition[key] = [float(v) for v in values]
+    for key in ("ux_on", "uy_on", "uz_on", "remote_at_centre", "preload_auto"):
+        condition[key] = bool(data.get(key, True))
+    if data.get("bolt_size") in BOLT_SIZES:
+        condition["bolt_size"] = data["bolt_size"]
+    if data.get("bolt_grade") in BOLT_GRADES:
+        condition["bolt_grade"] = data["bolt_grade"]
+    condition["preload_n"] = max(0.0, condition["preload_n"])
     for key in ("flow_lpm", "pump_max_lpm", "pump_max_kpa"):
         condition[key] = max(0.0, condition[key])
     if data.get("fluid") in FLUIDS:
@@ -1220,7 +1278,8 @@ def probe_world_point(study, probe):
 
 
 def study_contacts(study, jobs):
-    """Enabled contacts between simulated bodies: [{name, kind, pair (job a, job b), R m²K/W}]."""
+    """Enabled contacts between simulated bodies: [{name, kind, pair (job a, job b), R m²K/W,
+    structural (bonded / separating / separating_rough)}]."""
     job_of = {job["key"]: index for index, job in enumerate(jobs)}
     component_index = {c["name"]: i for i, c in enumerate(study["components"])}
     out = []
@@ -1232,7 +1291,8 @@ def study_contacts(study, jobs):
         if a is None or b is None or a == b:
             continue
         out.append({"name": contact["name"], "kind": contact["kind"], "pair": (a, b),
-                    "R": contact_resistance(contact), "text": contact_text(contact)})
+                    "R": contact_resistance(contact), "text": contact_text(contact),
+                    "structural": contact.get("structural", "bonded")})
     return out
 
 
@@ -8740,7 +8800,8 @@ def solve_structural_run(jobs, settings, progress=None, cancelled=None, conditio
         stage = lambda p, t: report(40 + int(0.6 * p), t)
     else:
         stage = report
-    result = structural.solve_structural(jobs, settings, stage, cancelled, loads, temperatures)
+    result = structural.solve_structural(jobs, settings, stage, cancelled, loads, temperatures,
+                                         contacts=contacts)
     result["messages"] = notes + result["messages"]
     if thermal is not None:
         result["thermal_range"] = (thermal["t_min"], thermal["t_max"])
@@ -9373,6 +9434,9 @@ class ThermalView3D(cad.AssemblyView3D):
         self.streamlines = []           # [(points (n, 3), colours (n, 3))]
         self.channel_arrows = []        # [(start, unit direction, length mm, label)] coolant in / out
         self.flow_markers = []          # [(entry, axis vector, label)] of fans / vents
+        # structural loads and reactions: [(points (k, 3) of a line, rgb, arrowhead length mm
+        # at the last point (0: none), label, label point)]
+        self.load_glyphs = []
 
     def set_pick_mode(self, mode):
         self.pick_mode = mode
@@ -9783,12 +9847,61 @@ class ThermalView3D(cad.AssemblyView3D):
         finally:
             gl.glPopAttrib()
 
+    def _draw_load_glyphs(self):
+        """Arrows of structural loads and reactions, bolt lines, rotation arcs, with labels."""
+        if not self.load_glyphs:
+            return
+        gl.glPushAttrib(gl.GL_ENABLE_BIT | gl.GL_CURRENT_BIT | gl.GL_LINE_BIT | gl.GL_POINT_BIT)
+        try:
+            gl.glDisable(gl.GL_LIGHTING)
+            gl.glDisable(gl.GL_DEPTH_TEST)
+            font = QFont("Arial", 9, QFont.Bold)
+            for points, color, head, label, label_at in self.load_glyphs:
+                points = np.asarray(points, float)
+                if head < 0:                    # dots (open contact points)
+                    for size, rgb in ((7.0, (0.05, 0.05, 0.07)), (4.5, color)):
+                        gl.glPointSize(size)
+                        gl.glColor3f(*rgb)
+                        gl.glBegin(gl.GL_POINTS)
+                        for p in points:
+                            gl.glVertex3f(float(p[0]), float(p[1]), float(p[2]))
+                        gl.glEnd()
+                    continue
+                if len(points) < 2:
+                    continue
+                for width, rgb in ((4.5, (0.05, 0.05, 0.07)), (2.5, color)):   # dark outline
+                    gl.glLineWidth(width)
+                    gl.glColor3f(*rgb)
+                    gl.glBegin(gl.GL_LINE_STRIP)
+                    for p in points:
+                        gl.glVertex3f(float(p[0]), float(p[1]), float(p[2]))
+                    gl.glEnd()
+                    if head > 0:
+                        tip = points[-1]
+                        axis = tip - points[-2]
+                        axis = axis / max(float(np.linalg.norm(axis)), 1e-12)
+                        side = np.cross(axis, np.eye(3)[int(np.argmin(np.abs(axis)))])
+                        side = side / max(float(np.linalg.norm(side)), 1e-12)
+                        other = np.cross(axis, side)
+                        gl.glBegin(gl.GL_LINES)
+                        for s in (side, -side, other, -other):
+                            gl.glVertex3f(*[float(x) for x in tip])
+                            gl.glVertex3f(*[float(x) for x in tip - head * axis + 0.4 * head * s])
+                        gl.glEnd()
+                if label:
+                    gl.glColor3f(*[min(1.0, 0.35 + c) for c in color])
+                    at = points[-1] if label_at is None else np.asarray(label_at, float)
+                    self.renderText(float(at[0]), float(at[1]), float(at[2]), "  " + label, font)
+        finally:
+            gl.glPopAttrib()
+
     def paintGL(self):
         super().paintGL()
         if self._mvp is not None:
             self._draw_face_overlays()
             self._draw_probe_markers()
             self._draw_channel_arrows()
+            self._draw_load_glyphs()
         if not self.result_mode or self.hot_marker is None or self._mvp is None:
             return
         point, label = self.hot_marker
@@ -12045,13 +12158,15 @@ class ThermalDialog(QDialog):
             "Face Condition — fixed temperature, heat flux, own convection, insulation, a coolant "
             "channel or a liquid bath on faces you click in the view", lambda: None)
         self.act_condition.setMenu(self.condition_menu)
+        self._fill_condition_menu()                  # icon and tooltip of the study's solver
         self.contact_menu = QMenu("&Contacts", self)
         self.contact_menu.setIcon(_icon("fit_together.png"))
         self.contact_menu.addAction("Detect touching parts", self._detect_contacts)
         self.contact_menu.addAction("Contact between two bodies", self._add_contact)
         self.act_contact = action(
             "heat_contact.png", "Contacts",
-            "Contacts — touching bodies are bonded", lambda: None)
+            "Contacts — touching bodies are bonded unless a contact gives them a thermal "
+            "resistance or, in Structural studies, lets them separate", lambda: None)
         self.act_contact.setMenu(self.contact_menu)
         self.act_section = action(
             "view_section.png", "Section view",
@@ -12476,6 +12591,72 @@ class ThermalDialog(QDialog):
         self.chk_pin_axial = QCheckBox("May also slide along its axis")
         put_row(self.chk_pin_axial, span=True)
         self._condition_rows["support_pin"] = [self.chk_pin_axial]
+
+        def check_spin(spin, tooltip):
+            """A row: a check box (ticked: the value counts) and its spin box."""
+            row = QWidget()
+            layout = QHBoxLayout(row)
+            layout.setContentsMargins(0, 0, 0, 0)
+            check = QCheckBox()
+            check.setToolTip(tooltip)
+            spin.setToolTip(tooltip)
+            layout.addWidget(check)
+            layout.addWidget(spin)
+            return row, check
+
+        # prescribed displacement
+        self.sp_disp, self.chk_disp = [], []
+        self._condition_rows["displacement"] = []
+        for axis in "XYZ":
+            spin = _spin(-1e4, 1e4, " mm", 0.01, decimals=4)
+            row, check = check_spin(spin, f"Ticked: the faces move by this distance along world "
+                                          f"{axis}; unticked: they are free along {axis}")
+            self.sp_disp.append(spin)
+            self.chk_disp.append(check)
+            self._condition_rows["displacement"] += [row, put_row(row, f"Move {axis}:")]
+        # remote load
+        self.sp_remote_f = [_spin(-1e9, 1e9, " N", 10.0, decimals=3) for _axis in range(3)]
+        self.sp_remote_m = [_spin(-1e7, 1e7, " N·m", 0.1, decimals=3) for _axis in range(3)]
+        self.sp_remote_point = [_spin(-1e6, 1e6, " mm", 1.0, decimals=2) for _axis in range(3)]
+        self._condition_rows["remote"] = []
+        for spins, caption, tip in ((self.sp_remote_f, "Force", "Force along world {}"),
+                                    (self.sp_remote_m, "Moment", "Moment about world {} (right-hand rule)")):
+            for spin, axis in zip(spins, "XYZ"):
+                spin.setToolTip(tip.format(axis))
+                self._condition_rows["remote"] += [spin, put_row(spin, f"{caption} {axis}:")]
+        self.chk_remote_centre = QCheckBox("Acts at the centre of the faces")
+        put_row(self.chk_remote_centre, span=True)
+        self._condition_rows["remote"].append(self.chk_remote_centre)
+        for spin, axis in zip(self.sp_remote_point, "XYZ"):
+            spin.setToolTip(f"World {axis} of the point where force and moment act")
+            self._condition_rows["remote"] += [spin, put_row(spin, f"Point {axis}:")]
+        # rotation
+        self.sp_rpm = _spin(0.0, 1e6, " rpm", 100.0, decimals=0)
+        self.lbl_rotation_axis = value_label()
+        self.lbl_rotation_axis.setWordWrap(True)
+        self.lbl_rotation_axis.setFixedWidth(value_width)
+        self._condition_rows["rotation"] = [self.sp_rpm, put_row(self.sp_rpm, "Speed:"),
+                                            self.lbl_rotation_axis, put_row(self.lbl_rotation_axis, "Axis:")]
+        # bolt
+        self.cb_bolt_size = QComboBox()
+        for size, (d, pitch, area) in BOLT_SIZES.items():
+            self.cb_bolt_size.addItem(size, size)
+        self.cb_bolt_size.setFixedWidth(value_width)
+        self.cb_bolt_grade = QComboBox()
+        for grade, (rp, _rm, _e) in BOLT_GRADES.items():
+            self.cb_bolt_grade.addItem(f"{grade}  (yield {rp:g} MPa)", grade)
+        self.cb_bolt_grade.setFixedWidth(value_width)
+        self.chk_preload_auto = QCheckBox("Usual preload (70 % of the yield load)")
+        self.sp_preload = _spin(0.0, 1e7, " N", 100.0, decimals=0)
+        self.lbl_bolt = value_label()
+        self.lbl_bolt.setWordWrap(True)
+        self.lbl_bolt.setFixedWidth(value_width)
+        self._condition_rows["bolt"] = [self.cb_bolt_size, put_row(self.cb_bolt_size, "Size:"),
+                                        self.cb_bolt_grade, put_row(self.cb_bolt_grade, "Grade:")]
+        put_row(self.chk_preload_auto, span=True)
+        self._condition_rows["bolt"] += [self.chk_preload_auto, self.sp_preload,
+                                         put_row(self.sp_preload, "Preload:"),
+                                         self.lbl_bolt, put_row(self.lbl_bolt, "Bolt:")]
         self.lbl_condition_hint = _hint("")
         self.lbl_condition_hint.setFixedWidth(span_width)
         put_row(self.lbl_condition_hint, span=True)
@@ -12502,10 +12683,15 @@ class ThermalDialog(QDialog):
         for spin in (self.sp_condition_temperature, self.sp_condition_power, self.sp_condition_flux,
                      self.sp_condition_h, self.sp_condition_fluid, self.sp_flow_lpm,
                      self.sp_pump_max_lpm, self.sp_pump_max_kpa, self.sp_inlet_c, self.sp_fill_z,
-                     self.sp_bath_c, self.sp_pressure, self.sp_torque, *self.sp_force):
+                     self.sp_bath_c, self.sp_pressure, self.sp_torque, *self.sp_force,
+                     *self.sp_disp, *self.sp_remote_f, *self.sp_remote_m, *self.sp_remote_point,
+                     self.sp_rpm, self.sp_preload):
             spin.valueChanged.connect(self._on_condition_edited)
-        for check in (self.chk_torque_reverse, self.chk_pin_axial):
+        for check in (self.chk_torque_reverse, self.chk_pin_axial, *self.chk_disp,
+                      self.chk_remote_centre, self.chk_preload_auto):
             check.toggled.connect(self._on_condition_edited)
+        for box in (self.cb_bolt_size, self.cb_bolt_grade):
+            box.currentIndexChanged.connect(self._on_condition_edited)
         for box in (self.cb_liquid_fluid, self.cb_bath_mode, self.cb_liquid_model, self.cb_coolant_flow,
                     self.cb_coolant_pump, self.cb_inlet_from):
             box.currentIndexChanged.connect(self._on_condition_edited)
@@ -12544,7 +12730,19 @@ class ThermalDialog(QDialog):
         self.cb_contact_kind.setFixedWidth(value_width)
         for kind, title in CONTACT_KINDS.items():
             self.cb_contact_kind.addItem(title, kind)
-        put_row(self.cb_contact_kind, "Type:")
+        contact_kind_label = put_row(self.cb_contact_kind, "Type:")
+        self.cb_contact_structural = QComboBox()
+        self.cb_contact_structural.setFixedWidth(value_width)
+        for kind, title in STRUCTURAL_CONTACT_KINDS.items():
+            self.cb_contact_structural.addItem(title, kind)
+        self.cb_contact_structural.setToolTip(
+            "Bonded: glued where the faces touch. Separating: the faces press on each other but "
+            "may lift off (a bolted joint can open); sliding freely has no friction, no sliding "
+            "holds them together along the faces while they press.")
+        # (widgets of the thermal and the structural contact type; one of them shows)
+        self._contact_mode_rows = {
+            "thermal": [self.cb_contact_kind, contact_kind_label],
+            "structural": [self.cb_contact_structural, put_row(self.cb_contact_structural, "Type:")]}
         self.sp_contact_resistance = _spin(0.0, 100000.0, " K·cm²/W", 0.1, decimals=3)
         self.sp_contact_resistance.setToolTip("Thermal contact resistance per area "
                                               "(1 K·cm²/W = 1·10⁻⁴ m²K/W)")
@@ -12566,15 +12764,13 @@ class ThermalDialog(QDialog):
         self.lbl_contact_info = _hint("")
         self.lbl_contact_info.setFixedWidth(span_width)
         put_row(self.lbl_contact_info, span=True)
-        contact_hint = _hint("Bonded: the bodies share their temperature where they touch. "
-                             "Contact resistance: dry joints, typically 1–10 K·cm²/W for metal on "
-                             "metal, 0.1–0.5 with thermal paste. Interface layer: a thin layer "
-                             "between the bodies that is not modelled as a part.")
-        contact_hint.setFixedWidth(span_width)
-        put_row(contact_hint, span=True)
+        self.lbl_contact_hint = _hint("")
+        self.lbl_contact_hint.setFixedWidth(span_width)
+        put_row(self.lbl_contact_hint, span=True)
         finish()
         self.chk_contact_enabled.toggled.connect(self._on_contact_edited)
         self.cb_contact_kind.currentIndexChanged.connect(self._on_contact_edited)
+        self.cb_contact_structural.currentIndexChanged.connect(self._on_contact_edited)
         self.cb_tim_preset.currentIndexChanged.connect(self._on_tim_preset)
         for spin in (self.sp_contact_resistance, self.sp_contact_thickness, self.sp_contact_k):
             spin.valueChanged.connect(self._on_contact_edited)
@@ -13066,6 +13262,12 @@ class ThermalDialog(QDialog):
         struct_grid.addWidget(self.sp_struct_scale, 2, 1)
         struct_grid.addWidget(self.chk_struct_scale_auto, 2, 2)
         struct_grid.addWidget(self.btn_struct_animate, 2, 3)
+        self.chk_struct_arrows = QCheckBox("Load and reaction arrows")
+        self.chk_struct_arrows.setChecked(True)
+        self.chk_struct_arrows.setToolTip("Arrows of the loads, the forces at the supports and the "
+                                          "bolt forces in the view")
+        self.chk_struct_arrows.toggled.connect(lambda _on: self._refresh_overlays())
+        struct_grid.addWidget(self.chk_struct_arrows, 3, 0, 1, 4)
         struct_grid.setColumnStretch(4, 1)
         self.cb_struct_field.currentIndexChanged.connect(self._on_struct_view_edited)
         self.cb_struct_mode.currentIndexChanged.connect(self._on_struct_view_edited)
@@ -13495,6 +13697,7 @@ class ThermalDialog(QDialog):
                            length, f"{condition['name']}: in"))
             arrows.append((geometry["outlet"], geometry["outlet_dir"], length, "out"))
         self.view.channel_arrows = arrows
+        self.view.load_glyphs = self._load_glyphs()
         markers = []
         values = self._probe_frame_values()
         for index, probe in enumerate(self.study["probes"]):
@@ -13769,7 +13972,16 @@ class ThermalDialog(QDialog):
                  "force": lambda c: f"({c['fx']:g}, {c['fy']:g}, {c['fz']:g}) N",
                  "pressure": lambda c: f"{c['pressure_mpa']:g} MPa",
                  "torque": lambda c: f"{c['torque_nm']:g} N·m" + (", reversed" if c["torque_reverse"]
-                                                                  else "")}[kind](condition)
+                                                                  else ""),
+                 "displacement": lambda c: ", ".join(
+                     f"{axis} {c[key]:g}" for axis, key in zip("XYZ", ("ux", "uy", "uz"))
+                     if c[key + "_on"]) + " mm" if any(c[k + "_on"] for k in ("ux", "uy", "uz"))
+                 else "no direction ⚠",
+                 "remote": lambda c: f"({', '.join(f'{v:g}' for v in c['remote_f'])}) N" + (
+                     f", ({', '.join(f'{v:g}' for v in c['remote_m'])}) N·m" if any(c["remote_m"]) else ""),
+                 "rotation": lambda c: f"{c['rpm']:g} rpm",
+                 "bolt": lambda c: f"{c['bolt_size']} {c['bolt_grade']}, " + (
+                     "usual preload" if c["preload_auto"] else f"{c['preload_n']:g} N")}[kind](condition)
         count = len(condition["faces"])
         return (f"{condition['name']}   [{CONDITION_KINDS[kind][0]}" + (f", {value}" if value else "")
                 + f"]   {count} face{'s' if count != 1 else ''}" + ("" if count else "  ⚠"))
@@ -13787,7 +13999,12 @@ class ThermalDialog(QDialog):
         return all(not self._body_label(contact[side]).endswith("(missing)") for side in ("a", "b"))
 
     def _contact_item_text(self, contact):
-        return (f"{contact['name']}   [{contact_text(contact)}]   {self._body_label(contact['a'])} ↔ "
+        if self.study["settings"]["mode"] == "structural":
+            kind = STRUCTURAL_CONTACT_KINDS.get(contact.get("structural", "bonded"), "Bonded")
+            text = kind[0].lower() + kind[1:]
+        else:
+            text = contact_text(contact)
+        return (f"{contact['name']}   [{text}]   {self._body_label(contact['a'])} ↔ "
                 f"{self._body_label(contact['b'])}")
 
     @staticmethod
@@ -14545,16 +14762,30 @@ class ThermalDialog(QDialog):
                                             f"{self._body_label(contact['b'])}")
             self.chk_contact_enabled.setChecked(contact.get("enabled", True))
             self.cb_contact_kind.setCurrentIndex(max(0, self.cb_contact_kind.findData(contact["kind"])))
+            self.cb_contact_structural.setCurrentIndex(
+                max(0, self.cb_contact_structural.findData(contact.get("structural", "bonded"))))
             self.sp_contact_resistance.setValue(contact["resistance"])
             self.sp_contact_thickness.setValue(contact["thickness_mm"])
             self.sp_contact_k.setValue(contact["k"])
             preset = next((i + 1 for i, (_n, t, k) in enumerate(TIM_PRESETS)
                            if abs(t - contact["thickness_mm"]) < 1e-9 and abs(k - contact["k"]) < 1e-9), 0)
             self.cb_tim_preset.setCurrentIndex(preset)
+            structural = self.study["settings"]["mode"] == "structural"
+            for mode, widgets in self._contact_mode_rows.items():
+                for widget in widgets:
+                    widget.setVisible((mode == "structural") == structural)
             for kind, widgets in self._contact_rows.items():
                 for widget in widgets:
                     if widget is not None:
-                        widget.setVisible(kind == contact["kind"])
+                        widget.setVisible(kind == contact["kind"] and not structural)
+            if structural:
+                self._show_structural_contact(contact)
+                return
+            self.lbl_contact_hint.setText(
+                "Bonded: the bodies share their temperature where they touch. Contact resistance: "
+                "dry joints, typically 1–10 K·cm²/W for metal on metal, 0.1–0.5 with thermal "
+                "paste. Interface layer: a thin layer between the bodies that is not modelled as a "
+                "part.")
             resistance = contact_resistance(contact)
             area = contact.get("area_mm2")
             result = next((entry for entry in (self._result or {}).get("contacts", [])
@@ -14581,12 +14812,45 @@ class ThermalDialog(QDialog):
             return
         contact["enabled"] = self.chk_contact_enabled.isChecked()
         contact["kind"] = self.cb_contact_kind.currentData()
+        contact["structural"] = self.cb_contact_structural.currentData()
         contact["resistance"] = float(self.sp_contact_resistance.value())
         contact["thickness_mm"] = float(self.sp_contact_thickness.value())
         contact["k"] = max(1e-4, float(self.sp_contact_k.value()))
         self._show_contact()
         self._rebuild_tree()
         self._changed()
+
+    def _show_structural_contact(self, contact):
+        """The contact page of a Structural study: what the type does, and the last result."""
+        kind = contact.get("structural", "bonded")
+        self.lbl_contact_hint.setText(
+            "Bonded: the bodies are glued where they touch. Separating: the touching faces press "
+            "on each other but may lift off, so a bolted joint can open (the faces must touch in "
+            "the model, no gap). Sliding freely has no friction: a bolt or a support must hold the "
+            "part sideways. No sliding holds the faces together along the joint while they "
+            "press. Touching bodies without a contact item stay bonded.")
+        result = self._result if (self._result or {}).get("mode") == "structural" else None
+        entry = next((e for e in (result or {}).get("contact_states") or []
+                      if e["name"] == contact["name"]), None)
+        if not contact.get("enabled", True):
+            info = "Not active: the bodies are bonded."
+        elif kind == "bonded":
+            info = "Glued: the bodies cannot lift off or slide where they touch."
+        else:
+            info = ("The joint may open; " + ("the faces slide without friction." if kind == "separating"
+                                              else "the faces do not slide while they press."))
+        if entry is not None:
+            info += (f"\nLast result: closed on {entry['closed_share']:.0%} of {entry['area_mm2']:.4g} mm²"
+                     + (f" ({entry['preload_share']:.0%} under the bolt preload alone)"
+                        if entry.get("preload_share") is not None else "") +
+                     f", pressing force {entry['force']:.4g} N, highest pressure "
+                     f"{entry['pressure_max']:.3g} MPa")
+            if entry["opening_max"] > 0:
+                info += f", opens up to {entry['opening_max']:.3g} mm"
+            if entry.get("sideways"):
+                info += f", force along the faces {entry['sideways']:.4g} N"
+            info += "."
+        self.lbl_contact_info.setText(info)
 
     def _on_tim_preset(self, _index):
         values = self.cb_tim_preset.currentData()
@@ -14886,9 +15150,26 @@ class ThermalDialog(QDialog):
         self.condition_menu.clear()
         mode = self.study["settings"]["mode"] if getattr(self, "study", None) else "conduction"
         for kind in condition_kinds(mode):
-            if mode == "structural" and kind == "force":
+            if mode == "structural" and kind in ("force", "bolt"):
                 self.condition_menu.addSeparator()
             self.condition_menu.addAction(f"{CONDITION_KINDS[kind][0]}", lambda k=kind: self._add_condition(k))
+        self._update_condition_action(mode)
+
+    def _update_condition_action(self, mode):
+        """Face Condition button: a support icon and the structural kinds in Structural studies,
+        the convection icon and the thermal kinds otherwise."""
+        structural = mode == "structural"
+        icon = _icon("support.png" if structural else "heat_convection.png")
+        self.condition_menu.setIcon(icon)
+        action = getattr(self, "act_condition", None)
+        if action is None:
+            return
+        action.setIcon(icon)
+        action.setToolTip(
+            "Face Condition — a support, prescribed displacement, force, pressure, torque, remote "
+            "load, rotation or bolt on faces you click in the view" if structural else
+            "Face Condition — fixed temperature, heat flux, own convection, insulation, a coolant "
+            "channel or a liquid bath on faces you click in the view")
 
     def _condition(self):
         index = self._selected_condition
@@ -14960,6 +15241,38 @@ class ThermalDialog(QDialog):
             self.sp_torque.setValue(condition["torque_nm"])
             self.chk_torque_reverse.setChecked(condition["torque_reverse"])
             self.chk_pin_axial.setChecked(condition["pin_axial_free"])
+            for spin, check, key in zip(self.sp_disp, self.chk_disp, ("ux", "uy", "uz")):
+                spin.setValue(condition[key])
+                check.setChecked(condition[key + "_on"])
+                spin.setEnabled(condition[key + "_on"])
+            for spins, key in ((self.sp_remote_f, "remote_f"), (self.sp_remote_m, "remote_m"),
+                               (self.sp_remote_point, "remote_point")):
+                for spin, value in zip(spins, condition[key]):
+                    spin.setValue(value)
+            self.chk_remote_centre.setChecked(condition["remote_at_centre"])
+            for spin in self.sp_remote_point:
+                spin.setEnabled(not condition["remote_at_centre"])
+            self.sp_rpm.setValue(condition["rpm"])
+            if kind == "rotation":
+                axis = self._condition_axis(condition)
+                self.lbl_rotation_axis.setText(
+                    "pick faces" if axis is None else
+                    f"along ({', '.join(f'{v:.3g}' for v in axis[0])}) through "
+                    f"({', '.join(f'{v:.4g}' for v in axis[1])}) mm" +
+                    ("\n⚠ flat faces: their normal is the axis" if axis[2] else ""))
+            self.cb_bolt_size.setCurrentIndex(max(0, self.cb_bolt_size.findData(condition["bolt_size"])))
+            self.cb_bolt_grade.setCurrentIndex(max(0, self.cb_bolt_grade.findData(condition["bolt_grade"])))
+            self.chk_preload_auto.setChecked(condition["preload_auto"])
+            if kind == "bolt":
+                import simplecad_structural as structural
+                data = structural.bolt_data(condition["bolt_size"], condition["bolt_grade"])
+                preload = structural.bolt_preload(condition)
+                self.sp_preload.setValue(preload)
+                self.sp_preload.setEnabled(not condition["preload_auto"])
+                self.lbl_bolt.setText(
+                    f"As {data['As']:g} mm², yield load {data['Rp'] * data['As'] / 1000.0:.3g} kN\n"
+                    f"preload {preload / (data['Rp'] * data['As']):.0%} of it; tighten to "
+                    f"≈ {structural.bolt_torque(data, preload):.3g} N·m (μ 0.12)")
             self.lbl_condition_hint.setText(CONDITION_HINTS[kind])
             mode = self.study["settings"]["mode"]
             other = (kind in STRUCTURAL_KINDS) != (mode == "structural")
@@ -15013,6 +15326,34 @@ class ThermalDialog(QDialog):
             condition["torque_nm"] = float(self.sp_torque.value())
             condition["torque_reverse"] = self.chk_torque_reverse.isChecked()
             condition["pin_axial_free"] = self.chk_pin_axial.isChecked()
+        kind = condition["kind"]
+        if kind == "displacement":
+            for spin, check, key in zip(self.sp_disp, self.chk_disp, ("ux", "uy", "uz")):
+                condition[key] = float(spin.value())
+                condition[key + "_on"] = check.isChecked()
+        elif kind == "remote":
+            for spins, key in ((self.sp_remote_f, "remote_f"), (self.sp_remote_m, "remote_m"),
+                               (self.sp_remote_point, "remote_point")):
+                condition[key] = [float(spin.value()) for spin in spins]
+            at_centre = self.chk_remote_centre.isChecked()
+            if not at_centre and condition["remote_at_centre"]:
+                # unticked: start from the centre of the faces, so the point is near them
+                centre = self._condition_centre(condition)
+                if centre is not None:
+                    condition["remote_point"] = [float(v) for v in centre]
+            condition["remote_at_centre"] = at_centre
+        elif kind == "rotation":
+            condition["rpm"] = float(self.sp_rpm.value())
+        elif kind == "bolt":
+            condition["bolt_size"] = self.cb_bolt_size.currentData()
+            condition["bolt_grade"] = self.cb_bolt_grade.currentData()
+            auto = self.chk_preload_auto.isChecked()
+            if not auto:
+                # unticking keeps the usual value as the start; afterwards the typed value counts
+                import simplecad_structural as structural
+                condition["preload_n"] = float(self.sp_preload.value()) if not condition["preload_auto"] \
+                    else structural.bolt_preload(condition)
+            condition["preload_auto"] = auto
         if condition["kind"] in LIQUID_KINDS:
             condition["fluid"] = self.cb_liquid_fluid.currentData()
             condition["liquid_model"] = self.cb_liquid_model.currentData()
@@ -15060,6 +15401,196 @@ class ThermalDialog(QDialog):
         condition.update(pump_source=source, pump_curve=table, pump_rpm=rpm, pump_density=998.0)
         if quiet:
             self._changed()
+
+    @staticmethod
+    def _world_vertices(component, body):
+        """World vertices (n, 3) of a body, cached on its render entry until it moves."""
+        entry = body.get("_render")
+        if entry is None or "solid" not in entry:
+            return np.asarray(cad.assembly_world_vertices(component, body["vertices"]), float)
+        cached = entry.get("_world_np")
+        if cached is None or cached[0] is not entry["solid"]:
+            points = np.asarray(entry["solid"][0], float).reshape(-1, 3)
+            cached = (entry["solid"], points,
+                      points.min(0) if len(points) else None, points.max(0) if len(points) else None)
+            entry["_world_np"] = cached
+        return cached[1]
+
+    def _scene_size(self):
+        """Diagonal (mm) of the visible bodies' bounding box."""
+        lows, highs = [], []
+        for component in self.study["components"]:
+            if not component.get("visible", True):
+                continue
+            for body in component["bodies"]:
+                self._world_vertices(component, body)
+                cached = (body.get("_render") or {}).get("_world_np")
+                if cached is not None and cached[2] is not None:
+                    lows.append(cached[2])
+                    highs.append(cached[3])
+        if not lows:
+            return 100.0
+        return max(float(np.linalg.norm(np.max(highs, 0) - np.min(lows, 0))), 1.0)
+
+    def _load_glyphs(self):
+        """Arrows of the structural loads (and, with a static result, the support reactions and
+        bolt forces) for the 3-D view."""
+        if self.study["settings"]["mode"] != "structural":
+            return []
+        result = getattr(self, "_result", None)
+        if not self.view.result_mode or result is None or result.get("mode") != "structural":
+            result = None
+        if result is not None and result["analysis"] == "modal":
+            return []
+        # dots where a separating contact has opened, on the deformed shape (always shown:
+        # the result messages point to them)
+        dots = []
+        if result is not None:
+            scale = self._structural_scale() * self._struct_phase
+            for entry in result.get("contact_states") or []:
+                points = np.asarray(entry.get("open_points", ()), float).reshape(-1, 3)
+                if len(points):
+                    disp = np.asarray(entry.get("open_disp", np.zeros_like(points)), float).reshape(-1, 3)
+                    dots.append((points + scale * disp, OPEN_CONTACT_RGB, -1.0, "", None))
+        if result is not None and not self.chk_struct_arrows.isChecked():
+            return dots
+        length = 0.12 * self._scene_size()
+        head = 0.22 * length
+        glyphs = []
+
+        def arrow_to(point, direction, color, label, scale=1.0):
+            """An arrow ending at `point` along `direction`, labelled at its tail."""
+            norm = float(np.linalg.norm(direction))
+            if norm < 1e-12:
+                return
+            tail = point - np.asarray(direction, float) / norm * length * scale
+            glyphs.append((np.array([tail, point]), color, head * scale, label, tail))
+
+        def arc(centre, axis, sign, color, label, radius=0.35):
+            """A three-quarter circle about `axis` turning by the right-hand rule (sign < 0: back)."""
+            axis = np.asarray(axis, float) / max(float(np.linalg.norm(axis)), 1e-12)
+            u = np.cross(axis, np.eye(3)[int(np.argmin(np.abs(axis)))])
+            u /= np.linalg.norm(u)
+            v = np.cross(axis, u)
+            angles = np.linspace(0.0, 1.5 * math.pi, 28) * (1.0 if sign >= 0 else -1.0)
+            r = radius * length
+            points = centre + r * (np.cos(angles)[:, None] * u + np.sin(angles)[:, None] * v)
+            glyphs.append((points, color, 0.6 * head, label, points[0]))
+
+        for index, condition in enumerate(self.study["conditions"]):
+            kind = condition["kind"]
+            if kind not in STRUCTURAL_KINDS or kind in ("support_fixed", "support_roller", "support_pin"):
+                continue
+            enabled = condition.get("enabled", True)
+            if not enabled and (result is not None or index != self._selected_condition):
+                continue
+            faces = self._condition_faces(condition)
+            if faces is None:
+                continue
+            normals, areas, centres = faces
+            centre = (centres * areas[:, None]).sum(0) / areas.sum()
+            color = CONDITION_KINDS[kind][1]
+            if kind == "force":
+                F = np.array([condition["fx"], condition["fy"], condition["fz"]])
+                arrow_to(centre, F, color, f"{np.linalg.norm(F):.4g} N")
+            elif kind == "pressure":
+                p = condition["pressure_mpa"]
+                if p == 0.0:
+                    continue
+                axis, _point, planar = self._condition_axis(condition)
+                if planar:
+                    arrow_to(centre, -axis * math.copysign(1.0, p), color, f"{p:g} MPa", 0.7)
+                else:
+                    picks = np.unique(np.linspace(0, len(areas) - 1, min(len(areas), 8)).astype(int))
+                    for k, i in enumerate(picks):
+                        arrow_to(centres[i], -normals[i] * math.copysign(1.0, p), color,
+                                 f"{p:g} MPa" if k == 0 else "", 0.45)
+            elif kind == "torque":
+                if condition["torque_nm"] == 0.0:
+                    continue
+                axis, point, _planar = self._condition_axis(condition)
+                sign = math.copysign(1.0, condition["torque_nm"]) * (-1.0 if condition["torque_reverse"] else 1.0)
+                arc(point, axis, sign, color, f"{abs(condition['torque_nm']):g} N·m")
+            elif kind == "remote":
+                point = centre if condition["remote_at_centre"] else np.asarray(condition["remote_point"], float)
+                F, M = np.asarray(condition["remote_f"], float), np.asarray(condition["remote_m"], float)
+                if np.linalg.norm(point - centre) > 1e-6:
+                    glyphs.append((np.array([point, centre]), tuple(0.6 * c for c in color), 0.0, "", None))
+                arrow_to(point, F, color, f"{np.linalg.norm(F):.4g} N" if np.linalg.norm(F) > 0 else "")
+                if np.linalg.norm(M) > 0:
+                    arc(point, M, 1.0, color, f"{np.linalg.norm(M):.4g} N·m", 0.25)
+            elif kind == "rotation":
+                axis, point, _planar = self._condition_axis(condition)
+                glyphs.append((np.array([point - 0.8 * length * axis, point + 0.8 * length * axis]),
+                               color, 0.0, "", None))
+                arc(point + 0.8 * length * axis, axis, 1.0, color, f"{condition['rpm']:g} rpm", 0.25)
+            elif kind == "displacement":
+                u = np.array([condition[k] if condition[k + "_on"] else 0.0 for k in ("ux", "uy", "uz")])
+                norm = float(np.linalg.norm(u))
+                if norm > 0:
+                    tip = centre + u / norm * 0.6 * length
+                    glyphs.append((np.array([centre, tip]), color, 0.6 * head,
+                                   "u " + ", ".join(f"{v:g}" for v in u) + " mm", tip))
+            elif kind == "bolt":
+                axis, point, _planar = self._condition_axis(condition)
+                along = (centres - point) @ axis
+                a = point + axis * (along.min() - 0.15 * length)
+                b = point + axis * (along.max() + 0.15 * length)
+                label = f"{condition['bolt_size']} {condition['bolt_grade']}"
+                checked = next((bolt for bolt in (result or {}).get("bolts", [])
+                                if bolt["name"] == condition["name"]), None)
+                if checked is not None:
+                    label += f"  {checked['force']:.4g} N"
+                    if checked["safety"] is not None and checked["safety"] < 1.0:
+                        label += " ⚠"
+                glyphs.append((np.array([a, b]), color, 0.0, label, b))
+        if result is not None:
+            for entry in result["reactions"]:
+                F = np.asarray(entry["force"], float)
+                if np.linalg.norm(F) > 1e-9:
+                    arrow_to(np.asarray(entry["centre"], float), F, CONDITION_KINDS[entry["kind"]][1],
+                             f"R {np.linalg.norm(F):.4g} N")
+        return dots + glyphs
+
+    def _condition_faces(self, condition):
+        """(normals (n, 3), areas (n,), centres (n, 3)) of a condition's world triangles, or None."""
+        components = {c["name"]: c for c in self.study["components"]}
+        tris = []
+        for ref in condition["faces"]:
+            component = components.get(ref["component"])
+            if component is None or not 0 <= ref["body"] < len(component["bodies"]):
+                continue
+            body = component["bodies"][ref["body"]]
+            if not 0 <= ref["face"] < len(body.get("faces", [])):
+                continue
+            V = self._world_vertices(component, body)
+            T = np.asarray(body["triangles"], np.int64).reshape(-1, 3)
+            tris.append(V[T[np.asarray(body["faces"][ref["face"]]["tris"], np.int64)]])
+        if not tris:
+            return None
+        tris = np.concatenate(tris)
+        cross = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
+        areas = 0.5 * np.linalg.norm(cross, axis=1)
+        keep = areas > 1e-12
+        if not keep.any():
+            return None
+        return cross[keep] / (2.0 * areas[keep, None]), areas[keep], tris[keep].mean(1)
+
+    def _condition_centre(self, condition):
+        """Area-weighted centre (world mm) of a condition's faces, or None."""
+        faces = self._condition_faces(condition)
+        if faces is None:
+            return None
+        _normals, areas, centres = faces
+        return (centres * areas[:, None]).sum(0) / areas.sum()
+
+    def _condition_axis(self, condition):
+        """(unit axis, point on it, planar) of a condition's faces as the solver fits it, or None."""
+        faces = self._condition_faces(condition)
+        if faces is None:
+            return None
+        import simplecad_structural as structural
+        return structural._fit_axis(*faces)
 
     def _channel_geometry(self, condition):
         """Shape of a coolant channel from its picked faces (cached), or None."""
@@ -15467,6 +15998,16 @@ class ThermalDialog(QDialog):
                      for entry in result["reactions"][:4]]
             if lines:
                 text += "<br>Reactions: " + " · ".join(lines)
+            bolts = result.get("bolts") or []
+            if bolts:
+                weakest = min(bolts, key=lambda b: b["safety"] if b["safety"] is not None else math.inf)
+                text += (f"<br>Bolts: {len(bolts)}, highest force "
+                         f"{max(b['force'] for b in bolts):.4g} N")
+                if weakest["safety"] is not None:
+                    colour = "#ff6b6b" if weakest["safety"] < 1.0 else \
+                        "#ffb454" if weakest["safety"] < 1.1 else "#9be29b"
+                    text += (f" · lowest safety <span style='color:{colour}'><b>"
+                             f"{weakest['safety']:.3g}</b></span> ({weakest['name']})")
             text += f"<br>Force balance {result['balance_error']:.1e}"
         if self._result_note:
             text = f"<span style='color:#80c8ff'>{self._result_note}</span><br>" + text
@@ -15494,6 +16035,7 @@ class ThermalDialog(QDialog):
             self._struct_phase = 1.0
             if self._result is not None and self._result.get("mode") == "structural":
                 self._apply_result_colors()
+                self.view.load_glyphs = self._load_glyphs()
                 self._schedule_section()
 
     def _struct_animation_step(self):
@@ -15506,6 +16048,8 @@ class ThermalDialog(QDialog):
         self._struct_phase = wave if self._result["analysis"] == "modal" else 0.5 * (1.0 - math.cos(
             2.0 * math.pi * elapsed / 1.6))
         self._apply_result_colors()
+        if any(len(entry.get("open_points", ())) for entry in self._result.get("contact_states") or []):
+            self.view.load_glyphs = self._load_glyphs()     # the open-contact dots move along
 
     def _check_structural(self, jobs):
         """What a Structural run needs: the packages, elastic data, supports and loads."""
@@ -15528,15 +16072,24 @@ class ThermalDialog(QDialog):
         if settings["struct_analysis"] == "modal":
             return True
         conditions = study_conditions(self.study, jobs, STRUCTURAL_KINDS)
-        if not any(c["kind"].startswith("support") and c["targets"] for c in conditions):
+        if not any(c["kind"] in STRUCTURAL_SUPPORT_KINDS and c["targets"] for c in conditions):
             QMessageBox.warning(self, "No support",
                                 "Nothing holds the parts. Put a support on faces (Face Condition → "
-                                "Fixed support, Sliding support or Pinned support).")
+                                "Fixed support, Sliding support, Pinned support or Prescribed "
+                                "displacement).")
             return False
-        if not any(c["kind"] in ("force", "pressure", "torque") and c["targets"] for c in conditions) \
+
+        def loads(c):
+            if not c["targets"]:
+                return False
+            if c["kind"] == "displacement":
+                return any(c[key + "_on"] and c[key] != 0.0 for key in ("ux", "uy", "uz"))
+            return c["kind"] in STRUCTURAL_LOAD_KINDS + ("bolt",)
+        if not any(loads(c) for c in conditions) \
                 and not settings["struct_gravity"] and settings["struct_thermal"] == "none":
             QMessageBox.warning(self, "No load",
-                                "There is no load. Put a force, pressure or torque on faces (Face "
+                                "There is no load. Put a force, pressure, torque, remote load, "
+                                "rotation, bolt or a prescribed displacement on faces (Face "
                                 "Condition), or switch on gravity or thermal expansion.")
             return False
         return True
@@ -15566,6 +16119,16 @@ class ThermalDialog(QDialog):
             for entry in result["loads"]:
                 rows.append([entry["name"], CONDITION_KINDS[entry["kind"]][0]] +
                             [f"{v:.5g}" for v in entry["resultant"]])
+            if result.get("bolts"):
+                rows += [[], ["Bolt", "Size", "Grade", "Preload N", "Bolt force N", "Change N",
+                              "Shear N", "Bending N·m", "Stress MPa", "Yield MPa", "Safety factor",
+                              "Tightening torque N·m"]]
+                for bolt in result["bolts"]:
+                    rows.append([bolt["name"], bolt["size"], bolt["grade"]] +
+                                [f"{bolt[key]:.5g}" for key in ("preload", "force", "change", "shear",
+                                                                "bending", "stress", "yield")] +
+                                ["" if bolt["safety"] is None else f"{bolt['safety']:.4g}",
+                                 f"{bolt['torque']:.4g}"])
             rows += [[], ["Force balance", f"{result['balance_error']:.3e}"]]
         rows += [[], ["Probe", "On part", "Von Mises MPa", "Displacement mm"]]
         for probe in self.study["probes"]:
@@ -15691,6 +16254,24 @@ class ThermalDialog(QDialog):
                                  [(e["name"], *[f"{v:.4g}" for v in e["force"]],
                                    f"{np.linalg.norm(e['force']):.4g}",
                                    ", ".join(f"{v:.3g}" for v in e["moment"])) for e in result["reactions"]]))
+            if result.get("bolts"):
+                out.append("<h2>Bolts</h2>")
+                rows = []
+                for bolt in result["bolts"]:
+                    safety = bolt["safety"]
+                    css = "hot" if safety is not None and safety < 1.0 else \
+                        "warn" if safety is not None and safety < 1.1 else ""
+                    rows.append((bolt["name"], f"{bolt['size']} {bolt['grade']}",
+                                 f"{bolt['preload']:.4g}", f"{bolt['torque']:.3g}",
+                                 f"{bolt['force']:.4g}", f"{bolt['shear']:.4g}",
+                                 f"{bolt['bending']:.3g}", f"{bolt['stress']:.4g}",
+                                 ("—" if safety is None else f"{safety:.3g}", css)))
+                out.append(table(["Bolt", "Size, grade", "Preload N", "Torque N·m", "Force N",
+                                  "Shear N", "Bending N·m", "Stress MPa", "Safety factor"],
+                                 rows, numeric_from=2))
+                out.append("<p class='note'>Bolt stress: tension and bending with shear and "
+                           "torsion (von Mises) on the stress cross-section, without the twist "
+                           "from tightening. Tightening torque estimated for μ 0.12.</p>")
         out.append("<h2>Messages</h2><p>" + "<br>".join(esc(line) for line in result["summary"] +
                                                         result["messages"]) + "</p>")
         out.append("<p class='note'>Linear elastic analysis: small deformations, no contact "
@@ -15818,6 +16399,7 @@ class ThermalDialog(QDialog):
     # ── settings ──────────────────────────────────────────────────────────────
     def _show_settings(self):
         settings = self.study["settings"]
+        self._update_condition_action(settings["mode"])
         self._loading = True
         try:
             airflow = settings["mode"] == "airflow"
@@ -15828,8 +16410,9 @@ class ThermalDialog(QDialog):
                 "fans and vents decide where the heat goes. Takes minutes (transient runs longer)."
                 if airflow else
                 "Structural: stresses and deformation of the parts under supports and loads (Face "
-                "Condition), or their natural frequencies. Touching parts are bonded; parts need "
-                "materials with mechanical data." + structural_missing_text() if structural
+                "Condition), or their natural frequencies. Touching parts are bonded unless a "
+                "contact makes them separating; parts need materials with mechanical data." +
+                structural_missing_text() if structural
                 else "Conduction (FEM): heat conduction in the bodies; air cooling and radiation act "
                      "on their surfaces. Fast.")
             modal = settings["struct_analysis"] == "modal"
@@ -15973,6 +16556,8 @@ class ThermalDialog(QDialog):
             self._rebuild_tree()
             if self._condition() is not None:
                 self._show_condition()
+            if self._contact() is not None:      # thermal or structural contact type
+                self._show_contact()
 
     def _update_estimate(self):
         settings = self.study["settings"]

@@ -84,7 +84,7 @@ ol.steps li{margin-bottom:6px}
 <div class="layout">
 
 <nav>
-  <div class="brand"><img src="../icons/cad_app_dark.png" alt=""><div><b>SimpleCAD</b><span>User documentation · v2.1b · Simulation 2.4</span></div></div>
+  <div class="brand"><img src="../icons/cad_app_dark.png" alt=""><div><b>SimpleCAD</b><span>User documentation · v2.1b · Simulation 2.6</span></div></div>
   <ol>
     <li><a href="#intro">Introduction</a></li>
     <li><a href="#install">Installation &amp; start</a></li>
@@ -103,7 +103,7 @@ ol.steps li{margin-bottom:6px}
     <li><a href="#thermal">Simulation add-on</a>
       <ol><li><a href="#th-window">Window layout</a></li><li><a href="#th-steps">Step by step</a></li><li><a href="#th-parts">Parts &amp; bodies</a></li><li><a href="#th-sources">Heat sources</a></li><li><a href="#th-profiles">Power profiles</a></li><li><a href="#th-thermostat">Thermostats</a></li><li><a href="#th-conditions">Face conditions</a></li><li><a href="#th-contacts">Contacts</a></li><li><a href="#th-airflow">Fans &amp; vents</a></li><li><a href="#th-liquid">Liquid cooling</a></li><li><a href="#th-pcb">PCB import &amp; packages</a></li><li><a href="#th-materials">Materials</a></li><li><a href="#th-settings">Simulation settings</a></li><li><a href="#th-solvers">How the solvers work</a></li><li><a href="#th-results">Results</a></li><li><a href="#th-sweep">Parameter sweep</a></li><li><a href="#th-export">Export</a></li><li><a href="#th-example">Example</a></li><li><a href="#th-trouble">Messages &amp; accuracy</a></li></ol></li>
     <li><a href="#structural">Structural studies</a>
-      <ol><li><a href="#st-steps">Step by step</a></li><li><a href="#st-conditions">Supports &amp; loads</a></li><li><a href="#st-settings">Settings</a></li><li><a href="#st-materials">Material data</a></li><li><a href="#st-results">Results</a></li><li><a href="#st-solver">How the solver works</a></li><li><a href="#st-limits">Limits &amp; accuracy</a></li></ol></li>
+      <ol><li><a href="#st-steps">Step by step</a></li><li><a href="#st-conditions">Supports &amp; loads</a></li><li><a href="#st-contacts">Contacts</a></li><li><a href="#st-settings">Settings</a></li><li><a href="#st-materials">Material data</a></li><li><a href="#st-results">Results</a></li><li><a href="#st-solver">How the solver works</a></li><li><a href="#st-limits">Limits &amp; accuracy</a></li></ol></li>
     <li><a href="#shortcuts">Keyboard &amp; mouse</a></li>
     <li><a href="#settings">Settings &amp; troubleshooting</a></li>
     <li><a href="#files">File formats</a></li>
@@ -983,8 +983,9 @@ python build.py --platform linux --venv</code></pre>
 <ol>
   <li>Import the parts and give every body a material with mechanical data (Young's modulus; the built-in materials have it).</li>
   <li>Choose <b>Solver: Structural</b> and the <b>Analysis</b>: <i>Static</i> or <i>Natural frequencies</i>.</li>
-  <li><b>Face Condition → Fixed / Sliding / Pinned support</b>: pick the faces that hold the parts.</li>
-  <li><b>Face Condition → Force / Pressure / Torque</b>: pick the loaded faces (static only), or switch on gravity or thermal expansion.</li>
+  <li><b>Face Condition → Fixed / Sliding / Pinned support</b> or <b>Prescribed displacement</b>: pick the faces that hold the parts.</li>
+  <li><b>Face Condition → Force / Pressure / Torque / Remote load / Rotation</b>: pick the loaded faces (static only), or switch on gravity or thermal expansion.</li>
+  <li><b>Face Condition → Bolt</b> for bolted joints: pick the holes of the two parts it joins.</li>
   <li><b>Start Simulation</b> (<kbd>F5</kbd>). The view shows the deformed shape (exaggerated) coloured by von Mises stress; the table lists the largest stress, displacement and safety factor of every body.</li>
 </ol>
 
@@ -997,8 +998,23 @@ python build.py --platform linux --venv</code></pre>
 <tr><td>Force</td><td>Fx, Fy, Fz in N (world axes)</td><td>The total force, spread evenly over the picked faces.</td></tr>
 <tr><td>Pressure</td><td>MPa (1 bar = 0.1 MPa)</td><td>Pushes on the faces along their normals; negative values pull.</td></tr>
 <tr><td>Torque</td><td>N·m, optionally the other way round</td><td>Turns the faces about their axis: a round face about its own axis, a flat face about its normal through its centre (right-hand rule).</td></tr>
+<tr><td>Prescribed displacement</td><td>X, Y, Z in mm, each ticked or free</td><td>Moves the faces by the given distance along the ticked world directions; they are free along the unticked ones. Zero holds them like a support. Its reaction is the force it takes, e.g. how hard a part must be pressed to bend it by 0.5 mm. Counts as a support.</td></tr>
+<tr><td>Remote load</td><td>force Fx, Fy, Fz in N, moment Mx, My, Mz in N·m, the point (centre of the faces or X, Y, Z in mm)</td><td>A force and a moment at a point away from the faces, e.g. a load on a lever or an arm. They are spread over the faces so that the total force and moment are exactly these, while the faces stay free to deform (like an RBE3 element). A force at a point beyond the faces also bends them by its lever arm.</td></tr>
+<tr><td>Rotation</td><td>speed in rpm</td><td>The whole parts of the picked faces spin: each part is pulled outwards by its own mass (ρ ω² r). The axis is the axis of the picked faces: pick the bore or shaft face of each turning part; the panel shows the axis it found. Needs the density; static only.</td></tr>
+<tr><td>Bolt</td><td>size M2–M24, grade 4.6–12.9 or A2-70 / A4-80, preload (usual 70 % of the yield load, or your own)</td><td>A bolt between two parts: pick the hole in the part under the head and the hole (or thread) in the part at the nut end. The faces are grouped along the bolt axis; the first group is one end, the last the other. The bolt is tightened to its preload first, then the loads act on top (like a locked pretension). A preload needs a part clamped between the ends; a preload of 0 makes a plain connection.</td></tr>
 </table></div>
+<p>Arrows in the view show the loads, the bolts and the rotation axis; with a static result also the force at every support (<b>R</b>) and the bolt forces. <b>Load and reaction arrows</b> in the results switches them off.</p>
 <p>Faces without a condition are free. Bodies that touch are <b>bonded</b>: the nodes of one body that lie on another body's surface follow that surface. Every body must be held, directly or through bonded neighbours; for a static run the supports must also stop it from turning (e.g. a single sliding support is not enough).</p>
+
+<h3 id="st-contacts">Contacts</h3>
+<p>A contact item between two touching bodies (<b>Contacts → Detect touching parts</b> or <b>Contact between two bodies</b>) sets how they hold together. In a Structural study its panel shows the structural type; the thermal type stays as it is for Conduction runs of the same study.</p>
+<div class="table-wrap"><table>
+<tr><th>Type</th><th>What it does</th></tr>
+<tr><td>Bonded</td><td>Glued where the faces touch (the same as no contact item).</td></tr>
+<tr><td>Separating, sliding freely</td><td>The faces press on each other but may lift off, so a bolted joint can open. Along the faces there is no friction: a bolt, a support or another part must hold the part sideways, otherwise the run stops with "A part comes loose".</td></tr>
+<tr><td>Separating, no sliding</td><td>May lift off as well, but while the faces press they do not slide on each other (as if friction were unlimited).</td></tr>
+</table></div>
+<p>The faces must touch in the model (no gap): only the points that lie on the other part's surface are in contact. Bolts are tightened with the contact in place, so the preload already presses the joint together; under the loads the part of the joint that pulls apart lifts off. A <b>Natural frequencies</b> run takes separating contacts as closed.</p>
 
 <h3 id="st-settings">Settings</h3>
 <div class="table-wrap"><table>
@@ -1019,6 +1035,8 @@ python build.py --platform linux --venv</code></pre>
   <li><b>Deformed ×</b>: the deformed shape, exaggerated so the largest displacement is about 8 % of the model size (<i>auto</i>), or by your own factor; 1 is the true shape. <b>Animate</b> moves between the unloaded and the loaded shape (a mode shape swings both ways). The thin lines show the undeformed edges.</li>
   <li><b>Table</b>: mass, largest displacement, largest von Mises stress and the safety factor per body (orange below 1.5, red below 1).</li>
   <li><b>Messages</b>: the resultant of every load, the reaction force and moment of every support, and the <b>force balance</b> (reactions against loads; about 1e-10 when all is well).</li>
+  <li><b>Bolts</b>: preload and the tightening torque for it (estimated by VDI 2230 for μ 0.12), the bolt force under the loads and how much it changed, shear, bending, the equivalent stress on the stress cross-section and the safety factor against yield (orange below 1.1, red below 1). Messages warn when a bolt loses its preload or when friction would need more clamp force than the bolt gives to stop the parts slipping. The twist from tightening is not in the stress.</li>
+  <li><b>Separating contacts</b>: the share of the touching area that stays closed (and the share under the bolt preload alone), the pressing force, the highest contact pressure, how far the joint opens and, for <i>no sliding</i>, the force along the faces. Pink dots in the view mark the points that have lifted off (also when the arrows are off); the contact's panel shows the same numbers. A message warns when a joint opens under the load or opens fully.</li>
   <li><b>Natural frequencies</b>: choose the mode under <i>Frequency</i>; the mode shape is relative (its largest displacement is 1).</li>
   <li><b>Probes</b> show the von Mises stress (mode shapes: the relative displacement) at their point; the <b>section view</b> colours the cut faces the same way.</li>
   <li><b>Export</b>: CSV (bodies, reactions, loads, probes, or the frequencies), PDF report, image, and VTU for ParaView (quadratic tetrahedra with Displacement, VonMises and the stress tensor, or one array per mode shape; the <i>Warp By Vector</i> filter shows the deformed shape).</li>
@@ -1027,16 +1045,22 @@ python build.py --platform linux --venv</code></pre>
 <h3 id="st-solver">How the solver works</h3>
 <ul>
   <li>Every body is meshed with tetrahedra by gmsh: its surface is re-parametrised and re-meshed at the element size, finer near round faces.</li>
-  <li>Linear elasticity with quadratic tetrahedra; the element matrices are assembled in numpy. Supports remove the constrained directions of their nodes exactly (a pin uses the radial direction from the fitted hole axis).</li>
+  <li>Linear elasticity with quadratic tetrahedra; the element matrices are assembled in numpy. Supports remove the constrained directions of their nodes exactly (a pin uses the radial direction from the fitted hole axis); a prescribed displacement sets their value.</li>
+  <li>Remote loads and bolts couple a point to faces by a weighted average of the face nodes (an RBE3 element): its translation is their mean, its rotation their least-squares rotation. A bolt is a beam between the couplings at its two ends (stiffness of the stress cross-section over the clamped length plus 0.8 d for head and nut). One extra unit solve per bolt finds the pulls that give every bolt exactly its preload; the loads come on top.</li>
+  <li>Rotation: the centrifugal load ρ ω² r of every node through the consistent mass matrix (exact for the linear field r).</li>
+  <li>Separating contact: a stiff spring (penalty, 100 × E × area / element size) at every touching node, along the contact normal (sliding freely) or in all directions (no sliding). The solver repeats the solve until the set of closed points settles: a closed point that pulls opens, an open point that would pass into the other part closes. With bolts, this runs first for the preloads alone, then again with the loads.</li>
   <li>Static: a direct solve for small models, else conjugate gradients with a two-level preconditioner (Gauss–Seidel around an exact solve on the element corners). Stresses are computed at the element corners and averaged per body.</li>
   <li>Natural frequencies: shift-invert Lanczos (direct factorisation up to 50 000 unknowns, else the iterative solver).</li>
-  <li>Checked against theory: cantilever deflection within 0.7 % and bending stress within 0.7 %, first natural frequency within 0.7 %, shaft torsion within 2 % (1.5 % of it from the faceted round shaft), a plate with a hole within 1.3 % of Peterson's stress concentration, thermal expansion exact.</li>
+  <li>Checked against theory: cantilever deflection within 0.7 % and bending stress within 0.7 %, first natural frequency within 0.7 %, shaft torsion within 2 % (1.5 % of it from the faceted round shaft), a plate with a hole within 1.3 % of Peterson's stress concentration, thermal expansion exact. Remote load on a lever arm and remote moment within 0.7 %, prescribed displacement and the force it takes within 0.8 %, a spinning bar's root force exact and its stretch within 0.6 %, bolt preload exact and the share of an external load the bolt takes within 3 % of the bar-spring model. Separating contact: the contact force equals the bolt force minus the load within 0.01 %, a joint loaded beyond its preload opens fully and the bolt carries the whole load, <i>no sliding</i> gives the same bolt force as bonded, and the direct and the iterative solver agree on the same model.</li>
 </ul>
 
 <h3 id="st-limits">Limits and accuracy</h3>
 <ul>
   <li>Linear analysis: small deformations, linear elastic materials. Above the yield strength the part would yield; the result is then only an indication that it fails.</li>
-  <li>Bonded contact only: touching parts never separate or slide on each other; bolts and contact pressure are not modelled.</li>
+  <li>Contact is bonded unless a contact item makes it separating. Separating contact has no friction coefficient: the faces either slide freely or not at all, so a joint cannot slip once friction is used up. A message warns when a <i>no sliding</i> contact carries more force along its faces than friction (μ 0.15) would hold at its pressing force, and when a bolt carries more shear than friction would hold at its clamp force. Faces with a gap between them never come into contact, and contact points stay at their place (small sliding only).</li>
+  <li>A bolt is a beam on its hole faces: the stresses right at the hole show how the bolt pulls on the hole, not the pressure under head and nut.</li>
+  <li>Remote loads are deformable (the faces bend freely); a rigid connection to the point is not offered.</li>
+  <li>Rotation leaves out spin softening and stress stiffening; natural frequencies are those of the standing parts.</li>
   <li>Stresses at sharp inside corners grow with finer meshes (a singularity); judge stresses a little away from such corners, or model the fillet.</li>
   <li>Round faces are as round as the imported mesh: a 48-sided cylinder is about 0.6 % less stiff in torsion than a true one.</li>
   <li>3-D-printed parts are weaker than the moulded values in the material list, especially across the layers.</li>

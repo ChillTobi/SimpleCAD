@@ -7,6 +7,12 @@ of the Thermal window (simplecad_simulation.py loads this file; it has no window
     since linear ones are far too stiff in bending.
   * stiffness and mass matrices of the straight-sided elements are assembled in numpy; isotropic
     linear elastic materials (E, ν, density, thermal expansion α from the material list).
+  * 3D-printed bodies: transversely isotropic about the build direction (E and strength within a
+    layer, the weaker bond across the layers); a solid skin (walls, top and bottom layers) around
+    an infill core whose stiffness, strength and density follow the infill share and pattern,
+    mixed per element by the share of its volume in the skin. The strength check names the
+    failure: layer separation (pull and shear on the layer plane against the bond strength) or
+    breaking within the layers (von Mises against the in-layer strength).
   * bodies that touch are bonded: the nodes of one body on the other's surface follow that
     surface (tied by its quadratic shape functions). A separating contact instead keeps them
     from passing into it only while they press on it: stiff springs (penalty) on the closed
@@ -85,6 +91,205 @@ def mechanical_properties(props):
 
 def _lame(E, nu):
     return E * nu / ((1.0 + nu) * (1.0 - 2.0 * nu)), E / (2.0 * (1.0 + nu))
+
+
+# ── 3D-printed parts ──────────────────────────────────────────────────────────
+# A printed body is transversely isotropic about its build direction (layers: E and strength
+# within a layer, across them the weaker bond), with a solid skin (walls, top and bottom layers)
+# around an infill core whose stiffness and strength follow the infill share and pattern. Each
+# element gets the share of its volume that lies in the skin and mixes the two.
+LAYER_SHEAR_HUBER = True             # G across the layers = √(E_in E_across) / 2(1 + ν)
+INFILL_FLOOR = 1e-4                  # least stiffness share of an empty core (keeps it solvable)
+VERTICAL_FACE = 0.7                  # |n · build| above this: a top or bottom face
+_VOIGT = ((0, 0), (1, 1), (2, 2), (1, 2), (0, 2), (0, 1))
+
+
+def printed_values(props):
+    """(E within a layer MPa, E across the layers MPa, strength within MPa or None, strength
+    across MPa or None, estimated) of a material for a printed body."""
+    estimated = not props.get("print_E")
+    data = th.printed_estimate(props) if estimated else props
+    return (float(data["print_E"]) * 1000.0, float(data["print_E_z"]) * 1000.0,
+            data.get("print_S") or None, data.get("print_S_z") or None, estimated)
+
+
+def _iso_tensor(E, nu):
+    """Elasticity tensors C_ijkl (k, 3, 3, 3, 3) of isotropic materials."""
+    lam, mu = _lame(np.asarray(E, float), np.asarray(nu, float))
+    I = np.eye(3)
+    return (lam[:, None, None, None, None] * np.einsum("ij,kl->ijkl", I, I) +
+            mu[:, None, None, None, None] * (np.einsum("ik,jl->ijkl", I, I) +
+                                             np.einsum("il,jk->ijkl", I, I)))
+
+
+def _layered_tensor(E_in, E_across, nu, build):
+    """Elasticity tensors (k, 3, 3, 3, 3) of transversely isotropic materials whose weak axis
+    (across the layers) is the unit vector `build`."""
+    E_in, E_across = np.asarray(E_in, float), np.asarray(E_across, float)
+    k = len(E_in)
+    G_in = E_in / (2.0 * (1.0 + nu))
+    G_across = np.sqrt(E_in * E_across) / (2.0 * (1.0 + nu))
+    S = np.zeros((k, 6, 6))
+    S[:, 0, 0] = S[:, 1, 1] = 1.0 / E_in
+    S[:, 2, 2] = 1.0 / E_across
+    for i, j in ((0, 1), (0, 2), (1, 2)):
+        S[:, i, j] = S[:, j, i] = -nu / E_in
+    S[:, 3, 3] = S[:, 4, 4] = 1.0 / G_across
+    S[:, 5, 5] = 1.0 / G_in
+    Cv = np.linalg.inv(S)
+    local = np.zeros((k, 3, 3, 3, 3))
+    for I, (i, j) in enumerate(_VOIGT):
+        for J, (p, q) in enumerate(_VOIGT):
+            for a, b in {(i, j), (j, i)}:
+                for c, d in {(p, q), (q, p)}:
+                    local[:, a, b, c, d] = Cv[:, I, J]
+    z = np.asarray(build, float) / max(float(np.linalg.norm(build)), 1e-30)
+    x = np.cross(z, np.eye(3)[int(np.argmin(np.abs(z)))])
+    x /= np.linalg.norm(x)
+    Q = np.stack([x, np.cross(z, x), z])                         # rows: local axes in the world
+    return np.einsum("ai,bj,ck,dl,mabcd->mijkl", Q, Q, Q, Q, local)
+
+
+def infill_factors(settings):
+    """(stiffness within a layer, along the build direction, strength within, along) of the
+    infill core relative to solid printed material."""
+    _title, n_in, n_across, _note = th.INFILL_PATTERNS[settings["pattern"]]
+    share = settings["infill"] / 100.0
+    if share >= 0.999:
+        return 1.0, 1.0, 1.0, 1.0
+    return (max(share ** n_in, INFILL_FLOOR), max(share ** n_across, INFILL_FLOOR),
+            max(share ** ((n_in + 1.0) / 2.0), INFILL_FLOOR),
+            max(share ** ((n_across + 1.0) / 2.0), INFILL_FLOOR))
+
+
+def _skin_share(model, index, build, settings):
+    """Share of each element of body `index` that lies in the solid skin: within the wall
+    thickness (walls × line width) of a side face, or within the top / bottom thickness (layers
+    × layer height) of a face across the build direction. Distances to the two kinds of faces at
+    the corners, linear in between; the share from fixed sample points in each element."""
+    from scipy.spatial import cKDTree
+    elements = np.flatnonzero(model.element_body == index)
+    facets = np.flatnonzero(model.facet_body == index)
+    X = model.mesh.p.T
+    t = model.mesh.t[:, elements].T                              # (k, 4) corner vertices
+    vertices = np.unique(t)
+    levels = 4                                                   # sample points on each facet
+    bary = np.array([(i, j, levels - i - j) for i in range(levels + 1)
+                     for j in range(levels + 1 - i)], float) / levels
+    across = np.abs(model.facet_normal[facets] @ build) > VERTICAL_FACE
+    points = np.random.default_rng(7).dirichlet(np.ones(4), 64)  # uniform in a tetrahedron
+    skin = np.zeros((len(elements), len(points)), bool)
+    wall = settings["walls"] * settings["line_mm"]
+    cap = settings["top_bottom"] * settings["layer_mm"]
+    for kind, thickness in ((~across, wall), (across, cap)):
+        if thickness <= 0 or not kind.any():
+            continue
+        corners = model.facet_nodes[facets[kind]][:, :3]
+        samples = np.einsum("sk,fkd->fsd", bary, X[corners]).reshape(-1, 3)
+        distance, _nearest = cKDTree(samples).query(X[vertices])
+        on_surface = np.zeros(model.nv, bool)
+        on_surface[np.unique(corners)] = True
+        distance[on_surface[vertices]] = 0.0
+        g = np.zeros(model.nv)
+        g[vertices] = distance - thickness                        # < 0: in this skin
+        skin |= (g[t] @ points.T) < 0.0
+    return skin.mean(axis=1), elements, max(wall, cap)
+
+
+def _material_model(model, jobs, mech, size, notes):
+    """Elasticity tensors, densities and strengths per element (printed bodies layered, with skin
+    and infill): {"C" (m, 3, 3, 3, 3), "rho_scale" (m,), "S_in" (m,), "S_across" (m,) MPa (0 = no
+    strength), "build" (m, 3) (0 for unprinted), "skin" (m,) share}."""
+    m = model.mesh.t.shape[1]
+    body = model.element_body
+    E = np.array([d["E"] for d in mech])[body]
+    nu = np.array([d["nu"] for d in mech])[body]
+    C = _iso_tensor(E, nu)
+    out = {"C": C, "rho_scale": np.ones(m), "skin": np.ones(m), "build": np.zeros((m, 3)),
+           "S_in": np.array([d["yield"] or 0.0 for d in mech])[body],
+           "S_across": np.array([d["yield"] or 0.0 for d in mech])[body]}
+    for index, job in enumerate(jobs):
+        settings = job.get("print")
+        if not settings:
+            continue
+        data = mech[index]
+        build = np.asarray(job.get("build_dir", (0.0, 0.0, 1.0)), float)
+        build /= max(float(np.linalg.norm(build)), 1e-30)
+        share, elements, skin_mm = _skin_share(model, index, build, settings)
+        f_in, f_across, s_in, s_across = infill_factors(settings)
+        E_in = data["E_in"] * (share + (1.0 - share) * f_in)
+        E_across = data["E_across"] * (share + (1.0 - share) * f_across)
+        C[elements] = _layered_tensor(E_in, E_across, data["nu"], build)
+        out["rho_scale"][elements] = share + (1.0 - share) * settings["infill"] / 100.0
+        out["skin"][elements] = share
+        out["build"][elements] = build
+        out["S_in"][elements] = (data["S_in"] or 0.0) * (share + (1.0 - share) * s_in)
+        out["S_across"][elements] = (data["S_across"] or 0.0) * (share + (1.0 - share) * s_across)
+        if settings["infill"] < 99.9 and skin_mm > 0 and size > 2.0 * skin_mm:
+            notes.append(f"'{job['name']}': its walls ({skin_mm:.2g} mm) are thinner than the elements "
+                         f"({size:g} mm), so they are spread over the outer elements; that makes "
+                         "the part a little too soft in bending. An element size near the wall "
+                         "thickness gives the walls more accurately.")
+    return out
+
+
+def _vertex_safety(model, mech, material, vm, sigma):
+    """(safety factor, governed by the layer bond) at the corner vertices. Unprinted: strength /
+    von Mises. Printed: the smaller of in-layer strength / von Mises and layer bond strength /
+    √(pull² + shear²) of the stress on the layer plane (pressing across the layers does not
+    separate them). Strengths are the means of the elements at a vertex (skin and infill
+    mixed); inf where nothing is known."""
+    body = model.element_body
+    t = model.mesh.t.T
+    count = np.zeros(model.nv)
+    np.add.at(count, t.ravel(), 1.0)
+    count = np.maximum(count, 1.0)
+
+    def at_vertices(values):
+        total = np.zeros((model.nv,) + values.shape[1:])
+        np.add.at(total, t.ravel(), np.repeat(values, 4, axis=0))
+        return total / count.reshape((-1,) + (1,) * (values.ndim - 1))
+    if material is None:
+        S_in = np.array([d["yield"] or 0.0 for d in mech])[body]
+        S_across, build = np.zeros(len(body)), np.zeros((len(body), 3))
+    else:
+        S_in, S_across, build = material["S_in"], material["S_across"], material["build"]
+    S_in_v, S_across_v, build_v = at_vertices(S_in), at_vertices(S_across), at_vertices(build)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        util_in = np.where(S_in_v > 0, vm / np.where(S_in_v > 0, S_in_v, 1.0), 0.0)
+        length = np.linalg.norm(build_v, axis=1)
+        b = build_v / np.maximum(length, 1e-30)[:, None]
+        s = sigma
+        full = np.stack([np.stack([s[:, 0], s[:, 3], s[:, 5]], 1),
+                         np.stack([s[:, 3], s[:, 1], s[:, 4]], 1),
+                         np.stack([s[:, 5], s[:, 4], s[:, 2]], 1)], 1)
+        traction = np.einsum("vij,vj->vi", full, b)
+        normal = (traction * b).sum(1)
+        shear = np.linalg.norm(traction - normal[:, None] * b, axis=1)
+        across = np.sqrt(np.maximum(normal, 0.0) ** 2 + shear ** 2)
+        util_layer = np.where((length > 0.5) & (S_across_v > 0),
+                              across / np.where(S_across_v > 0, S_across_v, 1.0), 0.0)
+        util = np.maximum(util_in, util_layer)
+        safety = np.where(util > 1e-12, 1.0 / util, np.inf)
+    return safety, util_layer > util_in
+
+
+def _stiffness_tensor(model, C):
+    """Stiffness matrix with a full elasticity tensor C_ijkl per element (m, 3, 3, 3, 3)."""
+    X, t = model.mesh.p.T, model.mesh.t.T
+    G, volume = _tet_geometry(X, t)
+    L, w = _TET_QUAD
+    n = 4 if model.order == 1 else 10
+
+    def block(part):
+        k = len(part)
+        dN = _shape_gradients(G[part], L, model.order)                       # (k, q, n, 3)
+        T1 = np.einsum("kqap,kqbl,q->kabpl", dN, dN, w)                     # ∫ ∂_p N_a ∂_l N_b
+        Cm = C[part].transpose(0, 2, 4, 1, 3).reshape(k, 9, 9)              # (p l) × (i j)
+        Ke = np.matmul(T1.reshape(k, n * n, 9), Cm).reshape(k, n, n, 3, 3)
+        Ke *= volume[part, None, None, None, None]
+        return Ke.transpose(0, 1, 3, 2, 4).reshape(k, 3 * n, 3 * n)
+    return _assemble_elements(model, block)
 
 
 # ── meshing ───────────────────────────────────────────────────────────────────
@@ -413,12 +618,17 @@ def _body_load_weights(model):
 
 
 def _thermal_load(model, k3, delta_vertex):
-    """∫ (3λ + 2μ) α ΔT ∂N_a/∂x_i dV per degree of freedom (ΔT linear in each element)."""
+    """∫ (3λ + 2μ) α ΔT ∂N_a/∂x_i dV per degree of freedom (ΔT linear in each element); with
+    `k3` a tensor per element (m, 3, 3) — α C_ijkk of an anisotropic material — ∫ β_ij ΔT
+    ∂N_a/∂x_j dV."""
     G, volume = _tet_geometry(model.mesh.p.T, model.mesh.t.T)
     L, w = _TET_QUAD
     dN = _shape_gradients(G, L, model.order)                                    # (m, q, n, 3)
     delta_q = delta_vertex[model.mesh.t.T] @ L.T                               # (m, q)
-    nodal = np.einsum("mqai,mq,q->mai", dN, delta_q, w) * (k3 * volume)[:, None, None]
+    if np.ndim(k3) == 3:
+        nodal = np.einsum("mqaj,mij,mq,q->mai", dN, k3, delta_q, w) * volume[:, None, None]
+    else:
+        nodal = np.einsum("mqai,mq,q->mai", dN, delta_q, w) * (k3 * volume)[:, None, None]
     f = np.zeros(3 * model.n_nodes)
     el = model.element_nodes()
     for c in range(3):
@@ -1264,6 +1474,11 @@ def solve_structural(jobs, settings, progress=None, cancelled=None, conditions=(
                                   "mechanical data or add them in Materials.")
         if (modal or settings.get("struct_gravity")) and data["rho"] <= 0:
             raise th.ThermalError(f"'{job['name']}': its material has no density.")
+        if job.get("print"):
+            data["E_in"], data["E_across"], data["S_in"], data["S_across"], estimated = \
+                printed_values(job["props"])
+            data["E"] = data["E_in"]                    # contact springs of the body
+            data["print_estimated"] = estimated
         mech.append(data)
 
     # 1. mesh ---------------------------------------------------------------------------
@@ -1297,8 +1512,14 @@ def solve_structural(jobs, settings, progress=None, cancelled=None, conditions=(
     alpha = np.array([m["alpha"] for m in mech])[model.element_body]
     lam, mu = _lame(E, nu)
     n_dof = 3 * model.n_nodes
+    printed = [index for index, job in enumerate(jobs) if job.get("print")]
+    material = None
+    if printed:
+        step(30, "Layers, walls and infill of the printed parts...")
+        material = _material_model(model, jobs, mech, size, notes)
+        rho = rho * material["rho_scale"]
     step(32, f"Assembling ({len(model.mesh.t.T):,} elements, {n_dof:,} unknowns)...")
-    K = _stiffness(model, lam, mu)
+    K = _stiffness(model, lam, mu) if material is None else _stiffness_tensor(model, material["C"])
     f = np.zeros(n_dof)
     nodes = model.nodes
 
@@ -1495,7 +1716,9 @@ def solve_structural(jobs, settings, progress=None, cancelled=None, conditions=(
         elif temperatures is not None:
             delta_vertex = np.asarray(temperatures(model.mesh.p.T), float) - reference
         if delta_vertex is not None:
-            f += _thermal_load(model, (3.0 * lam + 2.0 * mu) * alpha, delta_vertex)
+            f += _thermal_load(model, (3.0 * lam + 2.0 * mu) * alpha if material is None else
+                               alpha[:, None, None] * np.einsum("mijkk->mij", material["C"]),
+                               delta_vertex)
 
     # 3. bonded and separating contact, the reduced system -------------------------------
     step(40, "Bonding the parts that touch...")
@@ -1743,8 +1966,11 @@ def solve_structural(jobs, settings, progress=None, cancelled=None, conditions=(
         if delta_vertex is not None:
             thermal = (alpha[:, None] * delta_vertex[model.mesh.t.T])[:, :, None, None] * np.eye(3)
             eps = eps - thermal
-        tr = np.trace(eps, axis1=2, axis2=3)
-        sigma = 2.0 * mu[:, None, None, None] * eps + (lam[:, None] * tr)[:, :, None, None] * np.eye(3)
+        if material is None:
+            tr = np.trace(eps, axis1=2, axis2=3)
+            sigma = 2.0 * mu[:, None, None, None] * eps + (lam[:, None] * tr)[:, :, None, None] * np.eye(3)
+        else:
+            sigma = np.einsum("mijkl,mvkl->mvij", material["C"], eps)
         comps = np.stack([sigma[..., 0, 0], sigma[..., 1, 1], sigma[..., 2, 2],
                           sigma[..., 0, 1], sigma[..., 1, 2], sigma[..., 0, 2]], axis=-1)
         total = np.zeros((model.nv, 6))
@@ -1758,6 +1984,8 @@ def solve_structural(jobs, settings, progress=None, cancelled=None, conditions=(
 
     U = u.reshape(-1, 3)
     vm_vertex, sigma_vertex = stresses(u) if not modal else (np.zeros(model.nv), np.zeros((model.nv, 6)))
+    safety_vertex, layer_vertex = _vertex_safety(model, mech, material, vm_vertex, sigma_vertex) \
+        if not modal else (np.full(model.nv, np.inf), np.zeros(model.nv, bool))
     # reactions of the supports and the force balance
     reactions = []
     applied = sum((entry["resultant"] for entry in load_entries), np.zeros(3)) + gravity_force
@@ -1811,7 +2039,7 @@ def solve_structural(jobs, settings, progress=None, cancelled=None, conditions=(
             tris = local
         vertex_value = lambda values: _node_values(model, values, used)
         item = {"vertices": nodes[used], "triangles": tris, "disp": U[used],
-                "vm": vertex_value(vm_vertex), "nodes": used}
+                "vm": vertex_value(vm_vertex), "safety": vertex_value(safety_vertex), "nodes": used}
         if result_modes is not None:
             item["modes"] = np.stack([mode.reshape(-1, 3)[used] for mode in result_modes[1]])
         surface[job["key"]] = item
@@ -1822,18 +2050,41 @@ def solve_structural(jobs, settings, progress=None, cancelled=None, conditions=(
         hot = int(corner[np.argmax(vm_vertex[corner])]) if len(corner) else 0
         disp = np.linalg.norm(U[np.unique(model.element_nodes()[elements])], axis=1)
         P = model.mesh.p.T[model.mesh.t[:, elements].T]
-        volume = float(np.einsum("ij,ij->i", np.cross(P[:, 1] - P[:, 0], P[:, 2] - P[:, 0]),
-                                 P[:, 3] - P[:, 0]).sum() / 6.0)
-        bodies.append({"name": job["name"], "key": job["key"], "material": job.get("material"),
-                       "power": 0.0, "max_c": None,
-                       "vm_max": vm_max, "vm_point": model.mesh.p[:, hot],
-                       "disp_max": float(disp.max()) if len(disp) else 0.0,
-                       "mass_kg": volume * data["rho"] * 1000.0,
-                       "yield": data["yield"], "brittle": data["brittle"],
-                       "safety": (data["yield"] / vm_max) if data["yield"] and vm_max > 1e-12 else None,
-                       "elements": int(elements.sum()),
-                       # the temperature table columns of the Thermal window: min, mean, max
-                       "min": 0.0, "mean": 0.0, "max": vm_max})
+        element_volume_b = np.einsum("ij,ij->i", np.cross(P[:, 1] - P[:, 0], P[:, 2] - P[:, 0]),
+                                     P[:, 3] - P[:, 0]) / 6.0
+        mass_kg = float((element_volume_b * rho[elements]).sum()) * 1000.0
+        weakest = int(corner[np.argmin(safety_vertex[corner])]) if len(corner) else 0
+        lowest = float(safety_vertex[weakest]) if len(corner) else np.inf
+        entry = {"name": job["name"], "key": job["key"], "material": job.get("material"),
+                 "power": 0.0, "max_c": None,
+                 "vm_max": vm_max, "vm_point": model.mesh.p[:, hot],
+                 "disp_max": float(disp.max()) if len(disp) else 0.0,
+                 "mass_kg": mass_kg,
+                 "yield": data["yield"], "brittle": data["brittle"],
+                 "safety": lowest if np.isfinite(lowest) and not modal else None,
+                 "safety_point": model.mesh.p[:, weakest], "failure": None,
+                 "elements": int(elements.sum()), "print": None,
+                 # the temperature table columns of the Thermal window: min, mean, max
+                 "min": 0.0, "mean": 0.0, "max": vm_max}
+        if job.get("print"):
+            skin = material["skin"][elements]
+            entry["yield"] = data["S_in"]
+            entry["brittle"] = False
+            build = np.asarray(job.get("build_dir", (0.0, 0.0, 1.0)), float)
+            entry["print"] = {"settings": job["print"],
+                              "build": build / max(float(np.linalg.norm(build)), 1e-30),
+                              "skin_share": float((skin * element_volume_b).sum() /
+                                                  max(float(element_volume_b.sum()), 1e-30)),
+                              "estimated": data["print_estimated"],
+                              "E_in": data["E_in"], "E_across": data["E_across"],
+                              "S_in": data["S_in"], "S_across": data["S_across"]}
+            if entry["safety"] is not None:
+                around = (model.mesh.t[:, elements] == weakest).any(axis=0)
+                in_skin = float(skin[around].mean()) if around.any() else 1.0
+                entry["failure"] = ("layer separation" if layer_vertex[weakest] else
+                                    "breaking within the layers") + \
+                    (" in the infill" if in_skin < 0.5 else "")
+        bodies.append(entry)
     elapsed = time.perf_counter() - started
     summary = [f"Structural, {'natural frequencies' if modal else 'linear static'}: "
                f"{len(model.mesh.t.T):,} {'quadratic' if order == 2 else 'linear'} tetrahedra, "
@@ -1893,6 +2144,26 @@ def solve_structural(jobs, settings, progress=None, cancelled=None, conditions=(
             messages.append(f"⚠ Contact '{entry['name']}': the joint opens under the load "
                             f"({entry['preload_share'] - entry['closed_share']:.0%} of the touching area "
                             "lifts off; see the deformed shape and the dots in the view).")
+    for body in bodies:
+        printed_body = body["print"]
+        if printed_body is None:
+            continue
+        summary.append(
+            f"'{body['name']}' printed: {th.print_text(printed_body['settings'])}; build direction "
+            f"{_vector_text(printed_body['build'])} in the study; E {printed_body['E_in'] / 1000:.3g} GPa "
+            f"within the layers, {printed_body['E_across'] / 1000:.3g} GPa across them; "
+            f"{printed_body['skin_share']:.0%} of the volume solid skin, mass {body['mass_kg'] * 1000:.4g} g")
+        if printed_body["estimated"]:
+            notes.append(f"'{body['name']}': its material ({body['material']}) has no printed values; "
+                         f"they are estimated from the moulded ones (across the layers "
+                         f"{th.PRINT_ESTIMATE['print_E_z']:.0%} of E and "
+                         f"{th.PRINT_ESTIMATE['print_S_z']:.0%} of the strength). Test bars give "
+                         "your printer's values (Materials, From test bars).")
+    if printed and not modal:
+        messages.append("3D-printed parts: stiffness and deflection come out reasonably well; "
+                        "strength varies a lot with the printer and its settings, and a linear "
+                        "analysis leaves out creep under a lasting load (PLA and PETG, especially "
+                        "when warm).")
     if modal:
         frequencies = result_modes[0]
         summary.append("Natural frequencies: " + ", ".join(
@@ -1954,6 +2225,23 @@ def solve_structural(jobs, settings, progress=None, cancelled=None, conditions=(
         for body in bodies:
             text = f"'{body['name']}' ({body['material']}): max von Mises {body['vm_max']:.4g} MPa, " \
                    f"max displacement {body['disp_max']:.4g} mm"
+            printed_body = body["print"]
+            if printed_body is not None:
+                if body["safety"] is not None:
+                    text += (f", safety factor {body['safety']:.3g} ({body['failure']} first; "
+                             f"strength {printed_body['S_in']:.3g} MPa within the layers, "
+                             f"{printed_body['S_across']:.3g} MPa across them)")
+                summary.append(text)
+                if body["safety"] is not None and body["safety"] < 1.0:
+                    messages.append(f"⚠ '{body['name']}' fails by {body['failure']} (safety factor "
+                                    f"{body['safety']:.2g}; red in the safety factor view)" +
+                                    (": turning the part so the load runs along the layers, or "
+                                     "more walls there, helps most." if "layer" in body["failure"]
+                                     else "."))
+                elif body["safety"] is not None and body["safety"] < 2.0:
+                    messages.append(f"'{body['name']}': safety factor {body['safety']:.2g} against "
+                                    f"{body['failure']} — printed parts vary a lot; aim for 2 or more.")
+                continue
             if body["safety"] is not None:
                 text += f", safety factor {body['safety']:.3g} against " + \
                     ("strength" if body["brittle"] else "yield") + f" ({body['yield']:g} MPa)"
@@ -1987,6 +2275,7 @@ def solve_structural(jobs, settings, progress=None, cancelled=None, conditions=(
               "volume": {"points": nodes, "elements": model.element_nodes(), "order": order,
                          "element_body": model.element_body, "disp": U,
                          "vm": _node_values(model, vm_vertex, np.arange(model.n_nodes)),
+                         "safety": _node_values(model, safety_vertex, np.arange(model.n_nodes)),
                          "sigma": _node_values(model, sigma_vertex, np.arange(model.n_nodes)),
                          "modes": None if result_modes is None else
                          np.stack([m.reshape(-1, 3) for m in result_modes[1]])},

@@ -88,7 +88,7 @@ import ctypes
 import SimpleCAD as cad        # the running application (SimpleCAD.load_addon registers it)
 
 ADDON_TITLE = "Simulation"
-ADDON_VERSION = "2.5"           # add-on release, shown in SimpleCAD's Help → About
+ADDON_VERSION = "2.6"           # add-on release, shown in SimpleCAD's Help → About
 THERMAL_FORMAT = "simplecad-thermal-study"
 THERMAL_EXTENSION = ".thml"
 THERMAL_DEFAULT_NAME = "Untitled"
@@ -792,6 +792,11 @@ def resolve_thermostat(study, thermostat):
 # interface layer of given thickness and conductivity (thermal paste, pad, insulating film).
 CONTACT_KINDS = {"bonded": "Bonded", "resistance": "Contact resistance",
                  "layer": "Interface layer"}
+# In Structural studies a contact item decides whether the touching faces stay glued (bonded) or
+# may lift off (separating): sliding freely along the faces (no friction) or not sliding at all
+STRUCTURAL_CONTACT_KINDS = {"bonded": "Bonded", "separating": "Separating, sliding freely",
+                            "separating_rough": "Separating, no sliding"}
+OPEN_CONTACT_RGB = (1.0, 0.3, 0.95)     # dots where a separating contact has opened
 TIM_PRESETS = (                       # (name, thickness mm, k W/(m·K)), typical datasheet values
     ("Thermal paste", 0.05, 1.0),
     ("Thermal pad", 0.5, 3.0),
@@ -808,12 +813,15 @@ def contact_new(name, a, b):
     return {"name": name, "a": [str(a[0]), int(a[1])], "b": [str(b[0]), int(b[1])],
             "kind": "bonded", "enabled": True,
             "resistance": 1.0,           # K·cm²/W (1 K·cm²/W = 1e-4 m²K/W)
-            "thickness_mm": 0.5, "k": 3.0}
+            "thickness_mm": 0.5, "k": 3.0,
+            "structural": "bonded"}      # Structural studies: STRUCTURAL_CONTACT_KINDS
 
 
 def contact_settings(data):
     contact = contact_new(str(data.get("name", "Contact")), data["a"], data["b"])
     contact["kind"] = data.get("kind") if data.get("kind") in CONTACT_KINDS else "bonded"
+    contact["structural"] = data.get("structural") if data.get("structural") in STRUCTURAL_CONTACT_KINDS \
+        else "bonded"
     contact["enabled"] = bool(data.get("enabled", True))
     for key in ("resistance", "thickness_mm", "k"):
         if key in data:
@@ -1270,7 +1278,8 @@ def probe_world_point(study, probe):
 
 
 def study_contacts(study, jobs):
-    """Enabled contacts between simulated bodies: [{name, kind, pair (job a, job b), R m²K/W}]."""
+    """Enabled contacts between simulated bodies: [{name, kind, pair (job a, job b), R m²K/W,
+    structural (bonded / separating / separating_rough)}]."""
     job_of = {job["key"]: index for index, job in enumerate(jobs)}
     component_index = {c["name"]: i for i, c in enumerate(study["components"])}
     out = []
@@ -1282,7 +1291,8 @@ def study_contacts(study, jobs):
         if a is None or b is None or a == b:
             continue
         out.append({"name": contact["name"], "kind": contact["kind"], "pair": (a, b),
-                    "R": contact_resistance(contact), "text": contact_text(contact)})
+                    "R": contact_resistance(contact), "text": contact_text(contact),
+                    "structural": contact.get("structural", "bonded")})
     return out
 
 
@@ -8790,7 +8800,8 @@ def solve_structural_run(jobs, settings, progress=None, cancelled=None, conditio
         stage = lambda p, t: report(40 + int(0.6 * p), t)
     else:
         stage = report
-    result = structural.solve_structural(jobs, settings, stage, cancelled, loads, temperatures)
+    result = structural.solve_structural(jobs, settings, stage, cancelled, loads, temperatures,
+                                         contacts=contacts)
     result["messages"] = notes + result["messages"]
     if thermal is not None:
         result["thermal_range"] = (thermal["t_min"], thermal["t_max"])
@@ -9840,13 +9851,22 @@ class ThermalView3D(cad.AssemblyView3D):
         """Arrows of structural loads and reactions, bolt lines, rotation arcs, with labels."""
         if not self.load_glyphs:
             return
-        gl.glPushAttrib(gl.GL_ENABLE_BIT | gl.GL_CURRENT_BIT | gl.GL_LINE_BIT)
+        gl.glPushAttrib(gl.GL_ENABLE_BIT | gl.GL_CURRENT_BIT | gl.GL_LINE_BIT | gl.GL_POINT_BIT)
         try:
             gl.glDisable(gl.GL_LIGHTING)
             gl.glDisable(gl.GL_DEPTH_TEST)
             font = QFont("Arial", 9, QFont.Bold)
             for points, color, head, label, label_at in self.load_glyphs:
                 points = np.asarray(points, float)
+                if head < 0:                    # dots (open contact points)
+                    for size, rgb in ((7.0, (0.05, 0.05, 0.07)), (4.5, color)):
+                        gl.glPointSize(size)
+                        gl.glColor3f(*rgb)
+                        gl.glBegin(gl.GL_POINTS)
+                        for p in points:
+                            gl.glVertex3f(float(p[0]), float(p[1]), float(p[2]))
+                        gl.glEnd()
+                    continue
                 if len(points) < 2:
                     continue
                 for width, rgb in ((4.5, (0.05, 0.05, 0.07)), (2.5, color)):   # dark outline
@@ -12138,13 +12158,15 @@ class ThermalDialog(QDialog):
             "Face Condition — fixed temperature, heat flux, own convection, insulation, a coolant "
             "channel or a liquid bath on faces you click in the view", lambda: None)
         self.act_condition.setMenu(self.condition_menu)
+        self._fill_condition_menu()                  # icon and tooltip of the study's solver
         self.contact_menu = QMenu("&Contacts", self)
         self.contact_menu.setIcon(_icon("fit_together.png"))
         self.contact_menu.addAction("Detect touching parts", self._detect_contacts)
         self.contact_menu.addAction("Contact between two bodies", self._add_contact)
         self.act_contact = action(
             "heat_contact.png", "Contacts",
-            "Contacts — touching bodies are bonded", lambda: None)
+            "Contacts — touching bodies are bonded unless a contact gives them a thermal "
+            "resistance or, in Structural studies, lets them separate", lambda: None)
         self.act_contact.setMenu(self.contact_menu)
         self.act_section = action(
             "view_section.png", "Section view",
@@ -12708,7 +12730,19 @@ class ThermalDialog(QDialog):
         self.cb_contact_kind.setFixedWidth(value_width)
         for kind, title in CONTACT_KINDS.items():
             self.cb_contact_kind.addItem(title, kind)
-        put_row(self.cb_contact_kind, "Type:")
+        contact_kind_label = put_row(self.cb_contact_kind, "Type:")
+        self.cb_contact_structural = QComboBox()
+        self.cb_contact_structural.setFixedWidth(value_width)
+        for kind, title in STRUCTURAL_CONTACT_KINDS.items():
+            self.cb_contact_structural.addItem(title, kind)
+        self.cb_contact_structural.setToolTip(
+            "Bonded: glued where the faces touch. Separating: the faces press on each other but "
+            "may lift off (a bolted joint can open); sliding freely has no friction, no sliding "
+            "holds them together along the faces while they press.")
+        # (widgets of the thermal and the structural contact type; one of them shows)
+        self._contact_mode_rows = {
+            "thermal": [self.cb_contact_kind, contact_kind_label],
+            "structural": [self.cb_contact_structural, put_row(self.cb_contact_structural, "Type:")]}
         self.sp_contact_resistance = _spin(0.0, 100000.0, " K·cm²/W", 0.1, decimals=3)
         self.sp_contact_resistance.setToolTip("Thermal contact resistance per area "
                                               "(1 K·cm²/W = 1·10⁻⁴ m²K/W)")
@@ -12730,15 +12764,13 @@ class ThermalDialog(QDialog):
         self.lbl_contact_info = _hint("")
         self.lbl_contact_info.setFixedWidth(span_width)
         put_row(self.lbl_contact_info, span=True)
-        contact_hint = _hint("Bonded: the bodies share their temperature where they touch. "
-                             "Contact resistance: dry joints, typically 1–10 K·cm²/W for metal on "
-                             "metal, 0.1–0.5 with thermal paste. Interface layer: a thin layer "
-                             "between the bodies that is not modelled as a part.")
-        contact_hint.setFixedWidth(span_width)
-        put_row(contact_hint, span=True)
+        self.lbl_contact_hint = _hint("")
+        self.lbl_contact_hint.setFixedWidth(span_width)
+        put_row(self.lbl_contact_hint, span=True)
         finish()
         self.chk_contact_enabled.toggled.connect(self._on_contact_edited)
         self.cb_contact_kind.currentIndexChanged.connect(self._on_contact_edited)
+        self.cb_contact_structural.currentIndexChanged.connect(self._on_contact_edited)
         self.cb_tim_preset.currentIndexChanged.connect(self._on_tim_preset)
         for spin in (self.sp_contact_resistance, self.sp_contact_thickness, self.sp_contact_k):
             spin.valueChanged.connect(self._on_contact_edited)
@@ -13967,7 +13999,12 @@ class ThermalDialog(QDialog):
         return all(not self._body_label(contact[side]).endswith("(missing)") for side in ("a", "b"))
 
     def _contact_item_text(self, contact):
-        return (f"{contact['name']}   [{contact_text(contact)}]   {self._body_label(contact['a'])} ↔ "
+        if self.study["settings"]["mode"] == "structural":
+            kind = STRUCTURAL_CONTACT_KINDS.get(contact.get("structural", "bonded"), "Bonded")
+            text = kind[0].lower() + kind[1:]
+        else:
+            text = contact_text(contact)
+        return (f"{contact['name']}   [{text}]   {self._body_label(contact['a'])} ↔ "
                 f"{self._body_label(contact['b'])}")
 
     @staticmethod
@@ -14725,16 +14762,30 @@ class ThermalDialog(QDialog):
                                             f"{self._body_label(contact['b'])}")
             self.chk_contact_enabled.setChecked(contact.get("enabled", True))
             self.cb_contact_kind.setCurrentIndex(max(0, self.cb_contact_kind.findData(contact["kind"])))
+            self.cb_contact_structural.setCurrentIndex(
+                max(0, self.cb_contact_structural.findData(contact.get("structural", "bonded"))))
             self.sp_contact_resistance.setValue(contact["resistance"])
             self.sp_contact_thickness.setValue(contact["thickness_mm"])
             self.sp_contact_k.setValue(contact["k"])
             preset = next((i + 1 for i, (_n, t, k) in enumerate(TIM_PRESETS)
                            if abs(t - contact["thickness_mm"]) < 1e-9 and abs(k - contact["k"]) < 1e-9), 0)
             self.cb_tim_preset.setCurrentIndex(preset)
+            structural = self.study["settings"]["mode"] == "structural"
+            for mode, widgets in self._contact_mode_rows.items():
+                for widget in widgets:
+                    widget.setVisible((mode == "structural") == structural)
             for kind, widgets in self._contact_rows.items():
                 for widget in widgets:
                     if widget is not None:
-                        widget.setVisible(kind == contact["kind"])
+                        widget.setVisible(kind == contact["kind"] and not structural)
+            if structural:
+                self._show_structural_contact(contact)
+                return
+            self.lbl_contact_hint.setText(
+                "Bonded: the bodies share their temperature where they touch. Contact resistance: "
+                "dry joints, typically 1–10 K·cm²/W for metal on metal, 0.1–0.5 with thermal "
+                "paste. Interface layer: a thin layer between the bodies that is not modelled as a "
+                "part.")
             resistance = contact_resistance(contact)
             area = contact.get("area_mm2")
             result = next((entry for entry in (self._result or {}).get("contacts", [])
@@ -14761,12 +14812,45 @@ class ThermalDialog(QDialog):
             return
         contact["enabled"] = self.chk_contact_enabled.isChecked()
         contact["kind"] = self.cb_contact_kind.currentData()
+        contact["structural"] = self.cb_contact_structural.currentData()
         contact["resistance"] = float(self.sp_contact_resistance.value())
         contact["thickness_mm"] = float(self.sp_contact_thickness.value())
         contact["k"] = max(1e-4, float(self.sp_contact_k.value()))
         self._show_contact()
         self._rebuild_tree()
         self._changed()
+
+    def _show_structural_contact(self, contact):
+        """The contact page of a Structural study: what the type does, and the last result."""
+        kind = contact.get("structural", "bonded")
+        self.lbl_contact_hint.setText(
+            "Bonded: the bodies are glued where they touch. Separating: the touching faces press "
+            "on each other but may lift off, so a bolted joint can open (the faces must touch in "
+            "the model, no gap). Sliding freely has no friction: a bolt or a support must hold the "
+            "part sideways. No sliding holds the faces together along the joint while they "
+            "press. Touching bodies without a contact item stay bonded.")
+        result = self._result if (self._result or {}).get("mode") == "structural" else None
+        entry = next((e for e in (result or {}).get("contact_states") or []
+                      if e["name"] == contact["name"]), None)
+        if not contact.get("enabled", True):
+            info = "Not active: the bodies are bonded."
+        elif kind == "bonded":
+            info = "Glued: the bodies cannot lift off or slide where they touch."
+        else:
+            info = ("The joint may open; " + ("the faces slide without friction." if kind == "separating"
+                                              else "the faces do not slide while they press."))
+        if entry is not None:
+            info += (f"\nLast result: closed on {entry['closed_share']:.0%} of {entry['area_mm2']:.4g} mm²"
+                     + (f" ({entry['preload_share']:.0%} under the bolt preload alone)"
+                        if entry.get("preload_share") is not None else "") +
+                     f", pressing force {entry['force']:.4g} N, highest pressure "
+                     f"{entry['pressure_max']:.3g} MPa")
+            if entry["opening_max"] > 0:
+                info += f", opens up to {entry['opening_max']:.3g} mm"
+            if entry.get("sideways"):
+                info += f", force along the faces {entry['sideways']:.4g} N"
+            info += "."
+        self.lbl_contact_info.setText(info)
 
     def _on_tim_preset(self, _index):
         values = self.cb_tim_preset.currentData()
@@ -15069,6 +15153,23 @@ class ThermalDialog(QDialog):
             if mode == "structural" and kind in ("force", "bolt"):
                 self.condition_menu.addSeparator()
             self.condition_menu.addAction(f"{CONDITION_KINDS[kind][0]}", lambda k=kind: self._add_condition(k))
+        self._update_condition_action(mode)
+
+    def _update_condition_action(self, mode):
+        """Face Condition button: a support icon and the structural kinds in Structural studies,
+        the convection icon and the thermal kinds otherwise."""
+        structural = mode == "structural"
+        icon = _icon("support.png" if structural else "heat_convection.png")
+        self.condition_menu.setIcon(icon)
+        action = getattr(self, "act_condition", None)
+        if action is None:
+            return
+        action.setIcon(icon)
+        action.setToolTip(
+            "Face Condition — a support, prescribed displacement, force, pressure, torque, remote "
+            "load, rotation or bolt on faces you click in the view" if structural else
+            "Face Condition — fixed temperature, heat flux, own convection, insulation, a coolant "
+            "channel or a liquid bath on faces you click in the view")
 
     def _condition(self):
         index = self._selected_condition
@@ -15339,8 +15440,20 @@ class ThermalDialog(QDialog):
         result = getattr(self, "_result", None)
         if not self.view.result_mode or result is None or result.get("mode") != "structural":
             result = None
-        if result is not None and (result["analysis"] == "modal" or not self.chk_struct_arrows.isChecked()):
+        if result is not None and result["analysis"] == "modal":
             return []
+        # dots where a separating contact has opened, on the deformed shape (always shown:
+        # the result messages point to them)
+        dots = []
+        if result is not None:
+            scale = self._structural_scale() * self._struct_phase
+            for entry in result.get("contact_states") or []:
+                points = np.asarray(entry.get("open_points", ()), float).reshape(-1, 3)
+                if len(points):
+                    disp = np.asarray(entry.get("open_disp", np.zeros_like(points)), float).reshape(-1, 3)
+                    dots.append((points + scale * disp, OPEN_CONTACT_RGB, -1.0, "", None))
+        if result is not None and not self.chk_struct_arrows.isChecked():
+            return dots
         length = 0.12 * self._scene_size()
         head = 0.22 * length
         glyphs = []
@@ -15437,7 +15550,7 @@ class ThermalDialog(QDialog):
                 if np.linalg.norm(F) > 1e-9:
                     arrow_to(np.asarray(entry["centre"], float), F, CONDITION_KINDS[entry["kind"]][1],
                              f"R {np.linalg.norm(F):.4g} N")
-        return glyphs
+        return dots + glyphs
 
     def _condition_faces(self, condition):
         """(normals (n, 3), areas (n,), centres (n, 3)) of a condition's world triangles, or None."""
@@ -15922,6 +16035,7 @@ class ThermalDialog(QDialog):
             self._struct_phase = 1.0
             if self._result is not None and self._result.get("mode") == "structural":
                 self._apply_result_colors()
+                self.view.load_glyphs = self._load_glyphs()
                 self._schedule_section()
 
     def _struct_animation_step(self):
@@ -15934,6 +16048,8 @@ class ThermalDialog(QDialog):
         self._struct_phase = wave if self._result["analysis"] == "modal" else 0.5 * (1.0 - math.cos(
             2.0 * math.pi * elapsed / 1.6))
         self._apply_result_colors()
+        if any(len(entry.get("open_points", ())) for entry in self._result.get("contact_states") or []):
+            self.view.load_glyphs = self._load_glyphs()     # the open-contact dots move along
 
     def _check_structural(self, jobs):
         """What a Structural run needs: the packages, elastic data, supports and loads."""
@@ -16283,6 +16399,7 @@ class ThermalDialog(QDialog):
     # ── settings ──────────────────────────────────────────────────────────────
     def _show_settings(self):
         settings = self.study["settings"]
+        self._update_condition_action(settings["mode"])
         self._loading = True
         try:
             airflow = settings["mode"] == "airflow"
@@ -16293,8 +16410,9 @@ class ThermalDialog(QDialog):
                 "fans and vents decide where the heat goes. Takes minutes (transient runs longer)."
                 if airflow else
                 "Structural: stresses and deformation of the parts under supports and loads (Face "
-                "Condition), or their natural frequencies. Touching parts are bonded; parts need "
-                "materials with mechanical data." + structural_missing_text() if structural
+                "Condition), or their natural frequencies. Touching parts are bonded unless a "
+                "contact makes them separating; parts need materials with mechanical data." +
+                structural_missing_text() if structural
                 else "Conduction (FEM): heat conduction in the bodies; air cooling and radiation act "
                      "on their surfaces. Fast.")
             modal = settings["struct_analysis"] == "modal"
@@ -16438,6 +16556,8 @@ class ThermalDialog(QDialog):
             self._rebuild_tree()
             if self._condition() is not None:
                 self._show_condition()
+            if self._contact() is not None:      # thermal or structural contact type
+                self._show_contact()
 
     def _update_estimate(self):
         settings = self.study["settings"]

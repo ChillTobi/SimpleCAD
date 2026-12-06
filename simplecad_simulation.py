@@ -88,7 +88,7 @@ import ctypes
 import SimpleCAD as cad        # the running application (SimpleCAD.load_addon registers it)
 
 ADDON_TITLE = "Simulation"
-ADDON_VERSION = "2.7"           # add-on release, shown in SimpleCAD's Help → About
+ADDON_VERSION = "2.8"           # add-on release, shown in SimpleCAD's Help → About
 THERMAL_FORMAT = "simplecad-thermal-study"
 THERMAL_EXTENSION = ".thml"
 THERMAL_DEFAULT_NAME = "Untitled"
@@ -152,6 +152,15 @@ MATERIAL_THERMAL = {
     "Mould compound": {"k": 0.8, "cp": 880.0, "emissivity": 0.90, "max_c": None, "density": 1900.0,
                        "note": "epoxy mould compound of IC packages (the die is modelled by the "
                                "package's θ values)"},
+    # 3D-printing filaments that SimpleCAD's own material list does not have
+    "ASA": {"k": 0.17, "cp": 1300.0, "emissivity": 0.92, "max_c": 85.0, "density": 1070.0,
+            "note": "UV-stable relative of ABS; softens near 100 °C"},
+    "PA (Nylon)": {"k": 0.25, "cp": 1700.0, "emissivity": 0.90, "max_c": 90.0, "density": 1080.0,
+                   "note": "PA6 / PA12 filament; takes up moisture (softer when wet)"},
+    "PETG-CF": {"k": 0.30, "cp": 1200.0, "emissivity": 0.90, "max_c": 70.0, "density": 1300.0,
+                "note": "PETG with chopped carbon fibre"},
+    "PA-CF": {"k": 0.40, "cp": 1500.0, "emissivity": 0.90, "max_c": 120.0, "density": 1200.0,
+              "note": "nylon with chopped carbon fibre"},
 }
 # Mechanical data for Structural studies (typical handbook values at room temperature):
 #   E        Young's modulus, GPa          nu      Poisson's ratio
@@ -198,10 +207,80 @@ MATERIAL_MECHANICAL = {
                       "mech_note": "along the grain; across it about 1/10 of the stiffness and strength"},
     "Mould compound": {"E": 25.0, "nu": 0.25, "yield": 120.0, "alpha": 10.0, "brittle": True,
                        "mech_note": "epoxy mould compound (flexural strength)"},
+    "ASA": {"E": 2.3, "nu": 0.35, "yield": 45.0, "alpha": 95.0, "mech_note": "moulded"},
+    "PA (Nylon)": {"E": 1.6, "nu": 0.40, "yield": 45.0, "alpha": 100.0,
+                   "mech_note": "moulded, conditioned (dry about 2.5 GPa)"},
+    "PETG-CF": {"E": 4.0, "nu": 0.35, "yield": 55.0, "alpha": 40.0,
+                "mech_note": "values along the extruded lines; the fibres lie along them"},
+    "PA-CF": {"E": 6.5, "nu": 0.35, "yield": 90.0, "alpha": 30.0,
+              "mech_note": "values along the extruded lines, dry; the fibres lie along them"},
+}
+# 3D-printed parts (Structural studies, a body marked as printed): solid printed material within
+# a layer (print_E GPa, print_S MPa, tested along the lines with 100 % infill) and across the
+# layers (print_E_z, print_S_z: the bond between the layers). Typical values, they vary a lot
+# with the printer, temperature and speed; materials without them get estimates from E / yield.
+MATERIAL_PRINTED = {
+    "PLA": {"print_E": 3.2, "print_E_z": 2.9, "print_S": 50.0, "print_S_z": 28.0},
+    "ABS": {"print_E": 2.0, "print_E_z": 1.8, "print_S": 33.0, "print_S_z": 17.0},
+    "PET": {"print_E": 1.9, "print_E_z": 1.7, "print_S": 45.0, "print_S_z": 30.0},
+    "ASA": {"print_E": 2.0, "print_E_z": 1.8, "print_S": 38.0, "print_S_z": 20.0},
+    "PA (Nylon)": {"print_E": 1.4, "print_E_z": 1.2, "print_S": 40.0, "print_S_z": 25.0},
+    "PETG-CF": {"print_E": 3.8, "print_E_z": 2.0, "print_S": 50.0, "print_S_z": 22.0},
+    "PA-CF": {"print_E": 6.0, "print_E_z": 2.6, "print_S": 80.0, "print_S_z": 30.0},
 }
 for _name, _data in MATERIAL_MECHANICAL.items():
     MATERIAL_THERMAL[_name].update(_data)
-MECHANICAL_KEYS = ("E", "nu", "yield", "alpha", "brittle", "mech_note")
+for _name, _data in MATERIAL_PRINTED.items():
+    MATERIAL_THERMAL[_name].update(_data)
+PRINT_KEYS = ("print_E", "print_E_z", "print_S", "print_S_z")
+MECHANICAL_KEYS = ("E", "nu", "yield", "alpha", "brittle", "mech_note") + PRINT_KEYS
+
+# Infill patterns of 3D-printed parts: stiffness of the infill relative to solid printed
+# material ≈ (infill share)^n, n within the layers and along the build direction (strength:
+# exponent (n + 1) / 2, as for cellular solids). Rough values from tests of printed lattices.
+INFILL_PATTERNS = {
+    "gyroid": ("Gyroid", 1.6, 1.6, "nearly the same in every direction"),
+    "grid": ("Grid", 1.4, 1.0, "upright walls: stiff along the build direction"),
+    "lines": ("Lines (rectilinear)", 1.4, 2.0, "layers cross at points: soft along the build direction"),
+    "triangles": ("Triangles", 1.3, 1.0, "upright walls: stiff along the build direction"),
+    "cubic": ("Cubic", 1.5, 1.5, "tilted cubes: nearly the same in every direction"),
+    "honeycomb": ("Honeycomb", 2.5, 1.0, "soft within the layers, stiff along the build direction"),
+}
+PRINT_DEFAULT = {"axis": "Z", "walls": 2, "line_mm": 0.45, "layer_mm": 0.2, "top_bottom": 4,
+                 "infill": 20.0, "pattern": "gyroid"}
+
+
+def print_settings(data):
+    """Validated 3D-print settings of a body, or None for a body that is not printed:
+    build direction (the part's own X, Y or Z), walls × line width, top / bottom layers ×
+    layer height, infill share in % and pattern."""
+    if not isinstance(data, dict):
+        return None
+    out = dict(PRINT_DEFAULT)
+
+    def number(key, low, high):
+        try:
+            value = float(data.get(key, PRINT_DEFAULT[key]))
+        except (TypeError, ValueError):
+            value = PRINT_DEFAULT[key]
+        return min(high, max(low, value)) if math.isfinite(value) else PRINT_DEFAULT[key]
+    out["axis"] = data.get("axis") if data.get("axis") in ("X", "Y", "Z") else "Z"
+    out["walls"] = int(round(number("walls", 0, 50)))
+    out["line_mm"] = number("line_mm", 0.05, 5.0)
+    out["layer_mm"] = number("layer_mm", 0.01, 2.0)
+    out["top_bottom"] = int(round(number("top_bottom", 0, 200)))
+    out["infill"] = number("infill", 0.0, 100.0)
+    out["pattern"] = data.get("pattern") if data.get("pattern") in INFILL_PATTERNS else "gyroid"
+    return out
+
+
+def print_text(settings):
+    """'build Z, 2 walls × 0.45 mm, 4 top / bottom layers × 0.2 mm, 20 % gyroid infill'."""
+    return (f"build direction {settings['axis']} of the part, {settings['walls']} wall"
+            f"{'s' if settings['walls'] != 1 else ''} × {settings['line_mm']:g} mm, "
+            f"{settings['top_bottom']} top / bottom layer{'s' if settings['top_bottom'] != 1 else ''} × "
+            f"{settings['layer_mm']:g} mm, {settings['infill']:g} % "
+            f"{INFILL_PATTERNS[settings['pattern']][0].lower()} infill")
 
 AIR_CONDUCTIVITY = 0.026            # W/(m·K), still air at about 25 °C (air enclosed in a housing)
 AIR_DENSITY = 1.18                  # kg/m³
@@ -285,6 +364,10 @@ def material_settings(data):
     material["alpha"] = number("alpha", 0.0, -100.0, 1000.0)
     material["brittle"] = bool(data.get("brittle", False))
     material["mech_note"] = str(data.get("mech_note", "") or "")
+    # printed (optional, all four or none): GPa within / across the layers, MPa within / across
+    printed = [number(key, 0.0, 0.0) for key in PRINT_KEYS]
+    if all(value > 0 for value in printed):
+        material.update(zip(PRINT_KEYS, printed))
     if material["k_table"]:
         material["k"] = float(table_value(material["k_table"], REFERENCE_C))
     if material["cp_table"]:
@@ -392,7 +475,26 @@ def mechanical_text(props):
         text += f", {'strength' if props.get('brittle') else 'yield'} {props['yield']:g} MPa"
     if props.get("alpha"):
         text += f", α {props['alpha']:g} µm/m·K"
+    if props.get("print_E"):
+        text += (f"; printed: E {props['print_E']:g} / {props['print_E_z']:g} GPa, strength "
+                 f"{props['print_S']:g} / {props['print_S_z']:g} MPa within / across the layers")
     return text
+
+
+PRINT_ESTIMATE = {"print_E": 0.9, "print_E_z": 0.8, "print_S": 0.85, "print_S_z": 0.5}
+
+
+def printed_estimate(props):
+    """Printed values estimated from the moulded E and yield of a material without them
+    (within a layer 90 % of E and 85 % of the strength, across the layers 80 % and 50 %);
+    {} without elastic data."""
+    if not props or not props.get("E"):
+        return {}
+    strength = props.get("yield") or 0.0
+    return {"print_E": PRINT_ESTIMATE["print_E"] * props["E"],
+            "print_E_z": PRINT_ESTIMATE["print_E_z"] * props["E"],
+            "print_S": PRINT_ESTIMATE["print_S"] * strength or None,
+            "print_S_z": PRINT_ESTIMATE["print_S_z"] * strength or None}
 
 
 def material_note(name, materials=None):
@@ -866,7 +968,7 @@ def study_new(name=THERMAL_DEFAULT_NAME):
 
 def thermal_body(name, vertices, triangles, faces, color=cad.DEFAULT_SOLID_COLOR, opacity=1.0,
                  material=None, power_w=0.0, emissivity=None, fused=False, material_auto=False,
-                 profile=None, thermostat=None, materials=None):
+                 profile=None, thermostat=None, materials=None, printed=None):
     body = cad.assembly_body(name, vertices, triangles, faces, color, opacity, fused=fused)
     body["material"] = material if material_known(material, materials) else None
     body["material_auto"] = bool(material_auto) and body["material"] is not None
@@ -874,6 +976,7 @@ def thermal_body(name, vertices, triangles, faces, color=cad.DEFAULT_SOLID_COLOR
     body["emissivity"] = None if emissivity is None else min(1.0, max(0.0, float(emissivity)))
     body["profile"] = profile_settings(profile)
     body["thermostat"] = thermostat_settings(thermostat)
+    body["print"] = print_settings(printed)
     return body
 
 
@@ -972,6 +1075,7 @@ def study_refresh_component(component, objects, window=None):
             body["emissivity"] = old.get("emissivity")
             body["profile"] = copy.deepcopy(old.get("profile"))
             body["thermostat"] = copy.deepcopy(old.get("thermostat"))
+            body["print"] = copy.deepcopy(old.get("print"))
         bodies.append(body)
     component["bodies"] = bodies
 
@@ -1383,7 +1487,8 @@ def primitive_set_shape(component, shape):
     old = component["bodies"][0]
     body = thermal_body(old["name"], vertices, triangles, faces, old["color"], old["opacity"],
                         old.get("material"), old.get("power_w", 0.0), old.get("emissivity"),
-                        material_auto=old.get("material_auto", False), profile=old.get("profile"))
+                        material_auto=old.get("material_auto", False), profile=old.get("profile"),
+                        printed=old.get("print"))
     component["bodies"][0] = body
     component["pivot"] = [0.0, 0.0, 0.0]
     return body
@@ -1684,6 +1789,7 @@ def study_to_data(study):
             "power_w": float(body.get("power_w", 0.0)), "emissivity": body.get("emissivity"),
             "profile": copy.deepcopy(body.get("profile")),
             "thermostat": copy.deepcopy(body.get("thermostat")),
+            "print": copy.deepcopy(body.get("print")),
             "vertices": np.asarray(body["vertices"], float).tolist(),
             "triangles": [list(t) for t in body["triangles"]],
             "faces": [{"planar": bool(face.get("planar", False)),
@@ -1725,7 +1831,7 @@ def study_from_data(data):
                                     body.get("power_w", 0.0), body.get("emissivity"),
                                     body.get("fused", False), body.get("material_auto", False),
                                     body.get("profile"), body.get("thermostat"),
-                                    study["materials"])
+                                    study["materials"], body.get("print"))
                        for body in item.get("bodies", [])]}
         for key in ("source", "source_name", "signature", "path", "file_stamp", "file_root",
                     "shape", "zone", "flow"):
@@ -1844,6 +1950,12 @@ def study_jobs(study):
                              for face in body.get("faces", [])],
                    "primitive": component["kind"] in PRIMITIVE_KINDS,
                    "zone": bool(component.get("zone"))}
+            printed = print_settings(body.get("print"))
+            if printed is not None:
+                # the build direction: the part's own axis, turned with the part
+                rotation = cad._import_rotation_matrix(component["rotation"])
+                job["print"] = printed
+                job["build_dir"] = rotation @ np.eye(3)["XYZ".index(printed["axis"])]
             if component.get("pcb") is not None:
                 job["pcb"] = component["pcb"]
                 job["pcb_frame"] = pcb_frame_of(component)
@@ -9190,6 +9302,8 @@ def structural_values(result, item, field, mode=0):
     if field == "disp" or result["analysis"] == "modal":
         return np.linalg.norm(disp, axis=1)
     if field == "safety":
+        if item.get("safety") is not None:          # from the solver (printed parts: the layers)
+            return item["safety"]
         strength = item.get("yield")
         if not strength:
             return np.full(len(item["vm"]), np.inf)
@@ -10708,6 +10822,81 @@ class PropertyTable(QWidget):
         self.changed.emit()
 
 
+class TestBarDialog(QDialog):
+    """Printed values from two tensile bars, one printed flat (lines along the bar: within a
+    layer) and one upright (pulled across the layers): strength = breaking force / cross
+    section; the moduli only where measured."""
+
+    def __init__(self, parent, E_flat, E_upright):
+        super().__init__(parent)
+        self.setWindowTitle("Printed values from test bars")
+        self.setWindowIcon(_icon("objects.png"))
+        grid = QGridLayout(self)
+        grid.addWidget(_hint("Print both bars with 100 % infill and the settings of your parts. "
+                             "The flat bar lies on the bed with its lines along the bar; the "
+                             "upright bar stands, so it is pulled across the layers."), 0, 0, 1, 5)
+        for column, caption in enumerate(("", "Width", "Thickness", "Breaking force", "E measured")):
+            grid.addWidget(QLabel(caption), 1, column)
+        self._rows = {}
+        for row, (key, caption, E) in enumerate((("flat", "Flat bar:", E_flat),
+                                                ("upright", "Upright bar:", E_upright)), start=2):
+            width = _spin(0.1, 1000.0, " mm", 0.5, decimals=2, width=95)
+            width.setValue(10.0)
+            thickness = _spin(0.1, 1000.0, " mm", 0.5, decimals=2, width=95)
+            thickness.setValue(4.0)
+            force = _spin(0.0, 1e6, " N", 10.0, decimals=1, width=110)
+            check = QCheckBox()
+            check.setToolTip("Tick when you measured the modulus (stress / strain at the start of "
+                             "the test); unticked keeps the value in the material")
+            modulus = _spin(1e-4, 2000.0, " GPa", 0.1, decimals=3, width=105)
+            modulus.setValue(E)
+            modulus.setEnabled(False)
+            check.toggled.connect(modulus.setEnabled)
+            cad._style_checkbox_like_explorer(check)
+            box = QWidget()
+            box_layout = QHBoxLayout(box)
+            box_layout.setContentsMargins(0, 0, 0, 0)
+            box_layout.addWidget(check)
+            box_layout.addWidget(modulus)
+            grid.addWidget(QLabel(caption), row, 0)
+            for column, widget in enumerate((width, thickness, force, box), start=1):
+                grid.addWidget(widget, row, column)
+            self._rows[key] = (width, thickness, force, check, modulus)
+            for spin in (width, thickness, force):
+                spin.valueChanged.connect(self._update)
+        self.lbl_result = _hint("")
+        grid.addWidget(self.lbl_result, 4, 0, 1, 5)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        grid.addWidget(buttons, 5, 0, 1, 5)
+        self._update()
+
+    def values(self):
+        """{print key: value} of what the bars give (strengths with a breaking force, moduli
+        where measured)."""
+        out = {}
+        for key, (E_key, S_key) in (("flat", ("print_E", "print_S")),
+                                    ("upright", ("print_E_z", "print_S_z"))):
+            width, thickness, force, check, modulus = self._rows[key]
+            if force.value() > 0:
+                out[S_key] = force.value() / max(width.value() * thickness.value(), 1e-9)
+            if check.isChecked():
+                out[E_key] = modulus.value()
+        return out
+
+    def _update(self, *_args):
+        values = self.values()
+        if values.get("print_S") and values.get("print_S_z"):
+            text = (f"Strength {values['print_S']:.4g} MPa within a layer, {values['print_S_z']:.4g} "
+                    f"MPa across the layers ({values['print_S_z'] / values['print_S']:.0%}).")
+        elif values.get("print_S") or values.get("print_S_z"):
+            text = "Enter the breaking force of both bars to compare them."
+        else:
+            text = "Enter the breaking forces."
+        self.lbl_result.setText(text)
+
+
 class MaterialsDialog(QDialog):
     """The materials: built-in ones (read only) and the user's own, kept in the user's library
     (thermal_materials.json next to SimpleCAD) and copied into every study that uses them. User
@@ -10802,6 +10991,37 @@ class MaterialsDialog(QDialog):
         self.sp_alpha = _spin(-100.0, 1000.0, " µm/m·K", 0.5, decimals=2, width=170)
         self.sp_alpha.setToolTip("Thermal expansion coefficient")
         form.addRow("α:", self.sp_alpha)
+        self.chk_print = QCheckBox("3D-printed values (bodies marked as printed)")
+        self.btn_bars = QPushButton("From test bars")
+        self.btn_bars.setToolTip("Work the strengths and moduli out from a tensile bar printed flat "
+                                 "and one printed upright")
+        self.btn_bars.clicked.connect(self._from_test_bars)
+        printed = QWidget()
+        printed_layout = QHBoxLayout(printed)
+        printed_layout.setContentsMargins(0, 0, 0, 0)
+        printed_layout.addWidget(self.chk_print)
+        printed_layout.addWidget(self.btn_bars)
+        printed_layout.addStretch(1)
+        form.addRow("", printed)
+        self.sp_print_E = _spin(1e-4, 2000.0, " GPa", 0.1, decimals=3, width=110)
+        self.sp_print_E_z = _spin(1e-4, 2000.0, " GPa", 0.1, decimals=3, width=110)
+        self.sp_print_S = _spin(0.1, 10000.0, " MPa", 1.0, decimals=1, width=110)
+        self.sp_print_S_z = _spin(0.1, 10000.0, " MPa", 1.0, decimals=1, width=110)
+        self.sp_print_E.setToolTip("Young's modulus within a layer (along the lines, 100 % infill)")
+        self.sp_print_E_z.setToolTip("Young's modulus across the layers (along the build direction)")
+        self.sp_print_S.setToolTip("Tensile strength within a layer (along the lines, 100 % infill)")
+        self.sp_print_S_z.setToolTip("Tensile strength across the layers: the bond between them")
+        for caption, first, second in (("E printed:", self.sp_print_E, self.sp_print_E_z),
+                                       ("Strength printed:", self.sp_print_S, self.sp_print_S_z)):
+            pair = QWidget()
+            pair_layout = QHBoxLayout(pair)
+            pair_layout.setContentsMargins(0, 0, 0, 0)
+            pair_layout.addWidget(first)
+            pair_layout.addWidget(QLabel("in layer"))
+            pair_layout.addWidget(second)
+            pair_layout.addWidget(QLabel("across"))
+            pair_layout.addStretch(1)
+            form.addRow(caption, pair)
         right.addLayout(form)
         tables = QHBoxLayout()
         self.tbl_k = PropertyTable("k(T), optional", "k  [W/m·K]")
@@ -10822,9 +11042,10 @@ class MaterialsDialog(QDialog):
         self.btn_duplicate.clicked.connect(self._duplicate)
         self.btn_delete.clicked.connect(self._delete)
         for widget in (self.sp_k, self.sp_k_plane, self.sp_cp, self.sp_density, self.sp_emissivity,
-                       self.sp_max, self.sp_E, self.sp_nu, self.sp_yield, self.sp_alpha):
+                       self.sp_max, self.sp_E, self.sp_nu, self.sp_yield, self.sp_alpha,
+                       self.sp_print_E, self.sp_print_E_z, self.sp_print_S, self.sp_print_S_z):
             widget.valueChanged.connect(self._edited)
-        for widget in (self.chk_plane, self.chk_max, self.chk_mech, self.chk_brittle):
+        for widget in (self.chk_plane, self.chk_max, self.chk_mech, self.chk_brittle, self.chk_print):
             widget.toggled.connect(self._edited)
         self.ed_name.editingFinished.connect(self._rename)
         self.ed_note.textEdited.connect(self._edited)
@@ -10899,6 +11120,11 @@ class MaterialsDialog(QDialog):
             self.sp_yield.setValue(data.get("yield") or 0.0)
             self.chk_brittle.setChecked(bool(data.get("brittle")))
             self.sp_alpha.setValue(data.get("alpha") or 0.0)
+            self.chk_print.setChecked(bool(data.get("print_E")))
+            estimate = printed_estimate(data)
+            for spin, key in zip((self.sp_print_E, self.sp_print_E_z, self.sp_print_S,
+                                  self.sp_print_S_z), PRINT_KEYS):
+                spin.setValue(data.get(key) or estimate.get(key) or 1.0)
             read_only = kind == "builtin"
             for widget in (self.ed_name, self.sp_k, self.chk_plane, self.sp_k_plane, self.sp_cp,
                            self.sp_density, self.sp_emissivity, self.chk_max, self.sp_max,
@@ -10917,8 +11143,13 @@ class MaterialsDialog(QDialog):
             return
         self.sp_k_plane.setEnabled(kind == "user" and self.chk_plane.isChecked())
         self.sp_max.setEnabled(kind == "user" and self.chk_max.isChecked())
-        for widget in (self.sp_E, self.sp_nu, self.sp_yield, self.chk_brittle, self.sp_alpha):
+        for widget in (self.sp_E, self.sp_nu, self.sp_yield, self.chk_brittle, self.sp_alpha,
+                       self.chk_print):
             widget.setEnabled(kind == "user" and self.chk_mech.isChecked())
+        printed = kind == "user" and self.chk_mech.isChecked() and self.chk_print.isChecked()
+        for widget in (self.sp_print_E, self.sp_print_E_z, self.sp_print_S, self.sp_print_S_z,
+                       self.btn_bars):
+            widget.setEnabled(printed)
         has_k_table = bool(self.tbl_k.points())
         has_cp_table = bool(self.tbl_cp.points())
         self.sp_k.setEnabled(kind == "user" and not has_k_table)
@@ -10926,7 +11157,10 @@ class MaterialsDialog(QDialog):
         lines = []
         if kind == "builtin":
             lines.append("Built-in material: read only. Duplicate makes an editable copy (e.g. "
-                         "to add k(T) or cp(T) tables).")
+                         "to add k(T) or cp(T) tables, or the printed values of your printer).")
+        if self.chk_mech.isChecked() and not self.chk_print.isChecked():
+            lines.append("Without 3D-printed values, a printed body of this material gets "
+                         "estimates (shown greyed out).")
         if has_k_table:
             lines.append(f"k follows the table; k at {REFERENCE_C:g} °C = "
                          f"{float(table_value(self.tbl_k.points(), REFERENCE_C)):.4g} W/m·K"
@@ -10954,7 +11188,20 @@ class MaterialsDialog(QDialog):
             "E": self.sp_E.value() if self.chk_mech.isChecked() else None,
             "nu": self.sp_nu.value(), "yield": self.sp_yield.value() or None,
             "alpha": self.sp_alpha.value(), "brittle": self.chk_brittle.isChecked(),
-            "mech_note": (self._user.get(self._current[1], {}) if self._current else {}).get("mech_note", "")})
+            "mech_note": (self._user.get(self._current[1], {}) if self._current else {}).get("mech_note", ""),
+            **({key: spin.value() for key, spin in zip(PRINT_KEYS, (
+                self.sp_print_E, self.sp_print_E_z, self.sp_print_S, self.sp_print_S_z))}
+               if self.chk_mech.isChecked() and self.chk_print.isChecked() else {})})
+
+    def _from_test_bars(self):
+        dialog = TestBarDialog(self, self.sp_print_E.value(), self.sp_print_E_z.value())
+        if dialog.exec_() != QDialog.Accepted:
+            return
+        values = dialog.values()
+        for spin, key in zip((self.sp_print_E, self.sp_print_E_z, self.sp_print_S,
+                              self.sp_print_S_z), PRINT_KEYS):
+            if values.get(key):
+                spin.setValue(values[key])
 
     def _edited(self, *_args):
         if self._loading or self._current is None or self._current[0] != "user":
@@ -12441,6 +12688,63 @@ class ThermalDialog(QDialog):
         self.sp_emissivity = _spin(0.0, 1.0, "", 0.05, decimals=2, prefix="ε ")
         self.sp_emissivity.valueChanged.connect(self._on_emissivity_changed)
         body_add(self.sp_emissivity, span=True)
+        # 3D-printed body (Structural): layers, walls and infill
+        self.w_print = QWidget()
+        print_grid = QGridLayout(self.w_print)
+        print_grid.setContentsMargins(0, 0, 0, 0)
+        print_grid.setColumnMinimumWidth(0, label_width)
+        self.chk_print = QCheckBox("3D-printed (layers, walls and infill)")
+        self.chk_print.setToolTip("Weaker and softer across the layers than within them, a solid "
+                                  "skin around a partly filled core")
+        self.cb_print_axis = QComboBox()
+        for axis in "ZXY":
+            self.cb_print_axis.addItem(f"{axis} of the part", axis)
+        self.cb_print_axis.setFixedWidth(value_width)
+        self.cb_print_axis.setToolTip("The direction the layers stack up in (up on the printer); "
+                                      "it turns with the part")
+        self.sp_print_walls = _spin(0, 50, "", 1, decimals=0, width=55)
+        self.sp_print_walls.setToolTip("Number of walls (perimeters)")
+        self.sp_print_line = _spin(0.05, 5.0, " mm", 0.05, decimals=2, width=105)
+        self.sp_print_line.setToolTip("Line width (extrusion width)")
+        self.sp_print_top = _spin(0, 200, "", 1, decimals=0, width=55)
+        self.sp_print_top.setToolTip("Solid layers at the top and at the bottom")
+        self.sp_print_layer = _spin(0.01, 2.0, " mm", 0.02, decimals=2, width=105)
+        self.sp_print_layer.setToolTip("Layer height")
+        self.sp_print_infill = _spin(0.0, 100.0, " %", 5.0, decimals=0, width=85)
+        self.sp_print_infill.setToolTip("Infill density")
+        self.cb_print_pattern = QComboBox()
+        for key, (title, _n_in, _n_across, _note) in INFILL_PATTERNS.items():
+            self.cb_print_pattern.addItem(title, key)
+        self.cb_print_pattern.setFixedWidth(109)
+        self.cb_print_pattern.setToolTip("Infill pattern")
+        print_grid.addWidget(self.chk_print, 0, 0, 1, 2)
+        self._print_rows = []
+        for r, (caption, *widgets) in enumerate((
+                ("Build:", self.cb_print_axis),
+                ("Walls:", self.sp_print_walls, QLabel("×"), self.sp_print_line),
+                ("Layers:", self.sp_print_top, QLabel("×"), self.sp_print_layer),
+                ("Infill:", self.sp_print_infill, self.cb_print_pattern)), start=1):
+            label = QLabel(caption)
+            label.setFixedWidth(label_width)
+            print_grid.addWidget(label, r, 0)
+            box = QWidget()
+            box_layout = QHBoxLayout(box)
+            box_layout.setContentsMargins(0, 0, 0, 0)
+            for widget in widgets:
+                box_layout.addWidget(widget)
+            box_layout.addStretch(1)
+            print_grid.addWidget(box, r, 1)
+            self._print_rows.append((label, box))
+        self.lbl_print = _hint("")
+        self.lbl_print.setFixedWidth(span_width)
+        print_grid.addWidget(self.lbl_print, 5, 0, 1, 2)
+        self.chk_print.toggled.connect(self._on_print_edited)
+        self.cb_print_axis.currentIndexChanged.connect(self._on_print_edited)
+        self.cb_print_pattern.currentIndexChanged.connect(self._on_print_edited)
+        for spin in (self.sp_print_walls, self.sp_print_line, self.sp_print_top,
+                     self.sp_print_layer, self.sp_print_infill):
+            spin.valueChanged.connect(self._on_print_edited)
+        body_add(self.w_print, span=True)
         add(self.w_body, span=True)
         self.w_flow = self._build_flow_widget(label_width, value_width, span_width)
         add(self.w_flow, span=True)
@@ -14366,6 +14670,7 @@ class ThermalDialog(QDialog):
                 widget.setEnabled(body is not None)
             self.w_package.setVisible(False)
             self.lbl_board.setVisible(False)
+            self._show_print(body if not flow_item else None)
             if body is None or flow_item:
                 self.lbl_body.setText("Select a body of the part" if component is not None else "—")
                 self.cb_material.setCurrentIndex(0)
@@ -14425,6 +14730,61 @@ class ThermalDialog(QDialog):
                                         props["emissivity"] if props else 0.9)
         finally:
             self._loading = False
+
+    def _show_print(self, body):
+        """The 3D-print block of the body page (Structural studies only)."""
+        structural = self.study["settings"]["mode"] == "structural"
+        self.w_print.setVisible(structural and body is not None)
+        if body is None or not structural:
+            return
+        settings = print_settings(body.get("print"))
+        on = settings is not None
+        shown = settings or dict(PRINT_DEFAULT)
+        self.chk_print.setChecked(on)
+        self.cb_print_axis.setCurrentIndex(max(0, self.cb_print_axis.findData(shown["axis"])))
+        self.sp_print_walls.setValue(shown["walls"])
+        self.sp_print_line.setValue(shown["line_mm"])
+        self.sp_print_top.setValue(shown["top_bottom"])
+        self.sp_print_layer.setValue(shown["layer_mm"])
+        self.sp_print_infill.setValue(shown["infill"])
+        self.cb_print_pattern.setCurrentIndex(max(0, self.cb_print_pattern.findData(shown["pattern"])))
+        for label, box in self._print_rows:
+            label.setVisible(on)
+            box.setVisible(on)
+        self.lbl_print.setVisible(on)
+        if not on:
+            return
+        props = material_properties(body.get("material"))
+        lines = [f"Build: the part's axis that points up on the printer. Solid skin "
+                 f"{shown['walls'] * shown['line_mm']:.3g} mm at the sides (walls × line width), "
+                 f"{shown['top_bottom'] * shown['layer_mm']:.3g} mm at the top and bottom (layers × "
+                 f"layer height). {INFILL_PATTERNS[shown['pattern']][0]} infill: "
+                 f"{INFILL_PATTERNS[shown['pattern']][3]}."]
+        if props is None or not props.get("E"):
+            lines.append("Choose a material with mechanical data.")
+        elif props.get("print_E"):
+            lines.append(f"Printed {body['material']}: E {props['print_E']:g} / {props['print_E_z']:g} "
+                         f"GPa, strength {props['print_S']:g} / {props['print_S_z']:g} MPa within / "
+                         "across the layers.")
+        else:
+            estimate = printed_estimate(props)
+            lines.append(f"{body['material']} has no printed values: estimated E "
+                         f"{estimate['print_E']:.3g} / {estimate['print_E_z']:.3g} GPa within / across "
+                         "the layers (Materials: add your own, or from test bars).")
+        self.lbl_print.setText("\n".join(lines))
+
+    def _on_print_edited(self, *_args):
+        body = self._body()
+        if self._loading or body is None:
+            return
+        body["print"] = print_settings({
+            "axis": self.cb_print_axis.currentData(), "walls": self.sp_print_walls.value(),
+            "line_mm": self.sp_print_line.value(), "top_bottom": self.sp_print_top.value(),
+            "layer_mm": self.sp_print_layer.value(), "infill": self.sp_print_infill.value(),
+            "pattern": self.cb_print_pattern.currentData()}) if self.chk_print.isChecked() else None
+        self._show_properties()
+        self._rebuild_tree()
+        self._changed()
 
     def _on_package_edited(self, *_args):
         component = self._selected
@@ -15997,7 +16357,9 @@ class ThermalDialog(QDialog):
             values = np.linalg.norm(disp, axis=1)
         else:
             values = volume["vm"][nearest]
-            if field == "safety":
+            if field == "safety" and volume.get("safety") is not None:
+                values = volume["safety"][nearest]
+            elif field == "safety":
                 owner = next((b for b in result["bodies"] if tuple(b["key"]) == tuple(body_key)), None)
                 strength = owner["yield"] if owner else None
                 values = strength / np.maximum(values, 1e-12) if strength else np.full(len(values), np.inf)
@@ -16022,11 +16384,14 @@ class ThermalDialog(QDialog):
             self.view.hot_marker = (np.asarray(hot["vm_point"], float), f"max {hot['vm_max']:.4g} MPa")
             text = (f"Max von Mises <b>{hot['vm_max']:.4g} MPa</b> in {hot['name']} · max "
                     f"displacement {result['disp_max']:.4g} mm")
-            safety = [b["safety"] for b in result["bodies"] if b["safety"] is not None]
-            if safety:
-                lowest = min(safety)
+            safe = [b for b in result["bodies"] if b["safety"] is not None]
+            if safe:
+                weakest = min(safe, key=lambda b: b["safety"])
+                lowest = weakest["safety"]
                 colour = "#ff6b6b" if lowest < 1.0 else "#ffb454" if lowest < 1.5 else "#9be29b"
                 text += f" · safety factor <span style='color:{colour}'><b>{lowest:.3g}</b></span>"
+                if weakest.get("failure"):
+                    text += f" ({weakest['failure']})"
             lines = [f"{entry['name']}: {np.linalg.norm(entry['force']):.4g} N"
                      for entry in result["reactions"][:4]]
             if lines:

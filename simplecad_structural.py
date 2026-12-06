@@ -9,9 +9,16 @@ of the Thermal window (simplecad_simulation.py loads this file; it has no window
     linear elastic materials (E, ν, density, thermal expansion α from the material list).
   * bodies that touch are bonded: the nodes of one body on the other's surface follow that
     surface (tied by its quadratic shape functions).
-  * supports (fixed, sliding / roller, pinned on a round face) remove the constrained
-    directions of their nodes exactly; loads: force, pressure, torque on faces, gravity,
-    thermal expansion (uniform temperature, or the temperatures of a Conduction run).
+  * supports (fixed, sliding / roller, pinned on a round face, prescribed displacement) remove
+    the constrained directions of their nodes exactly (a prescribed displacement moves them by
+    its value); loads: force, pressure, torque on faces, remote loads (a force and moment at a
+    point, spread over faces by an RBE3-style coupling), rotation (centrifugal load about the
+    axis of the picked faces), gravity, thermal expansion (uniform temperature, or the
+    temperatures of a Conduction run).
+  * bolts: a beam between the couplings of the two ends of the hole (no extra unknowns: the
+    coupling expresses the end displacements by the face nodes); the preload is reached
+    exactly for all bolts together by one unit solve per bolt (linear superposition, like a
+    locked pretension section), then the bolt check (force, shear, bending, stress, safety).
   * static: one linear solve (direct for small models, else conjugate gradients with a two-level
     preconditioner: Gauss–Seidel around an exact solve on the corner nodes); stresses are recovered at the element corners and averaged per body. Every run
     checks the force balance (reactions against applied loads).
@@ -578,6 +585,7 @@ def _ties(model, jobs, size, supported):
                 facet = near[c, best[c]]
                 ss, tt = float(np.clip(s[c, best[c]], 0, 1)), float(np.clip(t[c, best[c]], 0, 1))
                 L = np.array([[max(0.0, 1.0 - ss - tt), ss, tt]])
+                L /= L.sum()                # just outside the facet: back onto it (weights sum to 1)
                 weights = _tri_shape(L, order)[0]
                 masters = model.facet_nodes[facet][:n_local]
                 slaves[node] = [(int(m), float(w)) for m, w in zip(masters, weights) if abs(w) > 1e-12]
@@ -630,6 +638,219 @@ def _reduction(model, constraints, slaves):
     R = sp.csr_matrix((r_vals, (r_rows, r_cols)), shape=(3 * n, column))
     W3 = sp.kron(W, sp.identity(3, format="csr"), format="csr")
     return (W3 @ R).tocsr(), R, W3
+
+
+def _skew(v):
+    """[v]× of vectors (k, 3): (k, 3, 3) with [v]× u = v × u."""
+    v = np.asarray(v, float).reshape(-1, 3)
+    out = np.zeros((len(v), 3, 3))
+    out[:, 0, 1], out[:, 0, 2] = -v[:, 2], v[:, 1]
+    out[:, 1, 0], out[:, 1, 2] = v[:, 2], -v[:, 0]
+    out[:, 2, 0], out[:, 2, 1] = -v[:, 1], v[:, 0]
+    return out
+
+
+def _coupling(model, facets, consistent=True):
+    """RBE3-style coupling of a point to the nodes of boundary facets: {"nodes", "w" (weights
+    ∫N dA), "W", "centre" (weighted centroid), "r" (node − centre), "Qinv"}. `consistent`: the
+    weights of the element's own shape functions (loads); else the corners with a third of
+    each facet's area (stiff connections: fewer nodes)."""
+    areas = model.facet_area[facets]
+    if consistent and model.order == 2:
+        fn = model.facet_nodes[facets]
+        L_q, w_q = _TRI_QUAD
+        wn = areas[:, None] * (w_q @ _tri_shape(L_q, 2))[None, :]
+    else:
+        fn = model.facets[facets]
+        wn = np.repeat(areas[:, None] / 3.0, 3, axis=1)
+    nodes, inverse = np.unique(fn.ravel(), return_inverse=True)
+    w = np.zeros(len(nodes))
+    np.add.at(w, inverse.ravel(), wn.ravel())
+    keep = w > 1e-12 * max(float(w.max()), 1e-300)
+    nodes, w = nodes[keep], w[keep]
+    x = model.nodes[nodes]
+    W = float(w.sum())
+    centre = (w[:, None] * x).sum(0) / max(W, 1e-300)
+    r = x - centre
+    Q = (w[:, None, None] * ((r * r).sum(1)[:, None, None] * np.eye(3) -
+                             r[:, :, None] * r[:, None, :])).sum(0)
+    return {"nodes": nodes, "w": w, "W": W, "centre": centre, "r": r, "Qinv": np.linalg.pinv(Q)}
+
+
+def _coupling_matrix(cp, point):
+    """(6, 3k) dense: the translation of `point` and the rotation of the coupling from the
+    displacements of its k nodes (weighted mean translation, least-squares rotation)."""
+    d = np.asarray(point, float) - cp["centre"]
+    k = len(cp["nodes"])
+    G_rot = np.einsum("ab,kbc->kac", cp["Qinv"], cp["w"][:, None, None] * _skew(cp["r"]))
+    G_tr = (cp["w"] / cp["W"])[:, None, None] * np.eye(3) - np.einsum("ab,kbc->kac", _skew(d)[0], G_rot)
+    G = np.empty((6, 3 * k))
+    G[:3] = G_tr.transpose(1, 0, 2).reshape(3, 3 * k)
+    G[3:] = G_rot.transpose(1, 0, 2).reshape(3, 3 * k)
+    return G
+
+
+def _frame(axis):
+    """3×3 rows: the unit axis and two unit directions normal to it."""
+    axis = np.asarray(axis, float)
+    axis = axis / max(float(np.linalg.norm(axis)), 1e-300)
+    e1 = np.cross(axis, np.eye(3)[int(np.argmin(np.abs(axis)))])
+    e1 /= np.linalg.norm(e1)
+    return np.stack([axis, e1, np.cross(axis, e1)])
+
+
+def _beam_stiffness(E, G, A, I, J, length, axis):
+    """12×12 stiffness of a straight Euler–Bernoulli beam (two nodes with three translations and
+    three rotations each) along `axis`, in world directions."""
+    L = float(length)
+    k = np.zeros((12, 12))
+    ea, gj = E * A / L, G * J / L
+    a, b, c, d = 12.0 * E * I / L ** 3, 6.0 * E * I / L ** 2, 4.0 * E * I / L, 2.0 * E * I / L
+    for (i, j), value in (((0, 0), ea), ((6, 6), ea), ((0, 6), -ea),
+                          ((3, 3), gj), ((9, 9), gj), ((3, 9), -gj)):
+        k[i, j] = k[j, i] = value
+    # bending in the local xy plane (v, θz) and xz plane (w, θy)
+    for (v1, t1, v2, t2), s in (((1, 5, 7, 11), 1.0), ((2, 4, 8, 10), -1.0)):
+        block = np.array([[a, s * b, -a, s * b], [s * b, c, -s * b, d],
+                          [-a, -s * b, a, -s * b], [s * b, d, -s * b, c]])
+        index = np.array([v1, t1, v2, t2])
+        k[np.ix_(index, index)] = block
+    R = _frame(axis)
+    T = np.kron(np.eye(4), R)
+    return T.T @ k @ T
+
+
+BOLT_FRICTION = 0.12                 # thread and head friction for the tightening-torque estimate
+BOLT_PRELOAD_SHARE = 0.7             # usual preload: 70 % of the yield load (VDI 2230 ballpark)
+BOLT_SLIP_FRICTION = 0.15            # between the clamped parts, for the slip hint
+
+
+def bolt_data(size, grade):
+    """{"d", "pitch", "As", "Rp", "Rm", "E"} of a metric bolt (mm, mm², MPa)."""
+    d, pitch, As = th.BOLT_SIZES.get(size, th.BOLT_SIZES["M6"])
+    Rp, Rm, E = th.BOLT_GRADES.get(grade, th.BOLT_GRADES["8.8"])
+    return {"d": d, "pitch": pitch, "As": As, "Rp": Rp, "Rm": Rm, "E": E}
+
+
+def bolt_preload(condition):
+    """Preload in N of a bolt condition: its own value or the usual share of the yield load."""
+    data = bolt_data(condition.get("bolt_size", "M6"), condition.get("bolt_grade", "8.8"))
+    if condition.get("preload_auto", True):
+        return BOLT_PRELOAD_SHARE * data["Rp"] * data["As"]
+    return max(0.0, float(condition.get("preload_n", 0.0)))
+
+
+def bolt_torque(data, preload):
+    """Tightening torque in N·m for a preload (VDI 2230 form, μ 0.12, head bearing ≈ 1.35 d)."""
+    d2 = data["d"] - 0.6495 * data["pitch"]
+    return preload * (0.16 * data["pitch"] + 0.58 * d2 * BOLT_FRICTION +
+                      BOLT_FRICTION * 1.35 * data["d"] / 2.0) / 1000.0
+
+
+def _bolt_ends(model, facets):
+    """(axis, [facets of the head end], [facets of the nut end], clamp length mm) of a bolt from
+    the picked faces: the faces are grouped along the fitted axis; the first and last group
+    are the two ends. None when all faces lie at one place along the axis."""
+    normals, areas = model.facet_normal[facets], model.facet_area[facets]
+    axis, _centre, _planar = _fit_axis(normals, areas, model.facet_centre[facets])
+    along = model.facet_centre[facets] @ axis
+    keys = model.facet_body[facets] * 1_000_000 + model.facet_face[facets]
+    groups = []
+    for key in np.unique(keys):
+        mine = keys == key
+        groups.append([float(along[mine].min()), float(along[mine].max()), facets[mine]])
+    groups.sort(key=lambda g: 0.5 * (g[0] + g[1]))
+    clusters = []
+    for low, high, members in groups:
+        if clusters and low <= clusters[-1][1] + 1e-6:
+            clusters[-1][1] = max(clusters[-1][1], high)
+            clusters[-1][2] = np.concatenate([clusters[-1][2], members])
+        else:
+            clusters.append([low, high, members])
+    if len(clusters) < 2:
+        return None
+    nodes = model.nodes[model.facet_nodes[facets].ravel()] @ axis
+    return axis, clusters[0][2], clusters[-1][2], float(nodes.max() - nodes.min())
+
+
+def _bolt_setup(model, facets, condition, messages):
+    """A bolt between the two ends of its picked faces: {"K" (its stiffness, full sparse), "Gb"
+    (12 × dofs: end displacements and rotations), "Kb", "pair" (the unit pull), "k" (axial
+    stiffness N/mm), ...}, or None (with a message)."""
+    import scipy.sparse as sp
+    name = condition["name"]
+    ends = _bolt_ends(model, facets)
+    if ends is None:
+        messages.append(f"⚠ Bolt '{name}': its faces lie at one place along the bolt axis. Pick "
+                        "the hole (or the faces under head and nut) in two parts: left out.")
+        return None
+    _axis, head, nut, clamp = ends
+    size, grade = condition.get("bolt_size", "M6"), condition.get("bolt_grade", "8.8")
+    data = bolt_data(size, grade)
+    couplings = [_coupling(model, head, consistent=False), _coupling(model, nut, consistent=False)]
+    a, b = couplings[0]["centre"], couplings[1]["centre"]
+    length = float(np.linalg.norm(b - a))
+    if length < 1e-6:
+        messages.append(f"⚠ Bolt '{name}': both ends are at the same point: left out.")
+        return None
+    axis = (b - a) / length
+    n_dof = 3 * model.n_nodes
+    rows, cols, vals = [], [], []
+    for end, cp in enumerate(couplings):
+        G = _coupling_matrix(cp, cp["centre"])
+        dofs = (3 * cp["nodes"][:, None] + np.arange(3)).ravel()
+        for r in range(6):
+            rows.append(np.full(len(dofs), 6 * end + r)); cols.append(dofs); vals.append(G[r])
+    Gb = sp.csr_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))),
+                       shape=(12, n_dof))
+    # the bolt stretches over the clamped length plus about 0.4 d in head and nut each
+    # (VDI 2230); its shank as a round bar of the stress cross-section
+    stretch_length = clamp + 0.8 * data["d"]
+    area = data["As"] * length / stretch_length         # axial stiffness E As / stretch length
+    d_eq = math.sqrt(4.0 * data["As"] / math.pi)
+    I = math.pi * d_eq ** 4 / 64.0
+    Kb = _beam_stiffness(data["E"], data["E"] / 2.6, area, I, 2.0 * I, length, axis)
+    pair = np.zeros(12)
+    pair[0:3], pair[6:9] = axis, -axis                  # 1 N pulls the ends together
+    bodies = [np.unique(model.facet_body[head]), np.unique(model.facet_body[nut])]
+    return {"name": name, "size": size, "grade": grade, "data": data, "axis": axis, "a": a, "b": b,
+            "length": length, "clamp": clamp, "k": data["E"] * area / length,
+            "K": (Gb.T @ sp.csr_matrix(Kb) @ Gb).tocsr(), "Gb": Gb, "Kb": Kb,
+            "pair": np.asarray(Gb.T @ pair).ravel(), "preload": bolt_preload(condition),
+            "links": [(int(x), int(y)) for x in bodies[0] for y in bodies[1] if x != y],
+            "pull": 0.0}
+
+
+def _bolt_stretch(bolt, u):
+    """Lengthening (mm) of a bolt between its two ends for the displacements u."""
+    z = bolt["Gb"] @ u
+    return float((z[6:9] - z[0:3]) @ bolt["axis"])
+
+
+def _bolt_check(bolt, u):
+    """Forces in the bolt and its check against the yield strength."""
+    data = bolt["data"]
+    z = bolt["Gb"] @ u
+    end_forces = bolt["Kb"] @ z                    # on the beam's ends from the parts
+    frame = _frame(bolt["axis"])
+    force_b, moment_a, moment_b = end_forces[6:9], end_forces[3:6], end_forces[9:12]
+    tension = float(bolt["k"] * _bolt_stretch(bolt, u) + bolt["pull"])
+    shear = float(np.linalg.norm(frame[1:] @ force_b))
+    torsion = float(abs(frame[0] @ moment_b))                                  # N·mm
+    bending = float(max(np.linalg.norm(frame[1:] @ moment_a), np.linalg.norm(frame[1:] @ moment_b)))
+    d_eq = math.sqrt(4.0 * data["As"] / math.pi)
+    W_b = math.pi * d_eq ** 3 / 32.0
+    sigma = abs(tension) / data["As"] + bending / W_b
+    tau = shear / data["As"] + torsion / (2.0 * W_b)
+    stress = math.sqrt(sigma ** 2 + 3.0 * tau ** 2)
+    return {"name": bolt["name"], "size": bolt["size"], "grade": bolt["grade"],
+            "preload": bolt["preload"], "force": tension, "change": tension - bolt["preload"],
+            "shear": shear, "bending": bending / 1000.0, "torsion": torsion / 1000.0,
+            "stress": stress, "yield": data["Rp"],
+            "safety": data["Rp"] / stress if stress > 1e-9 else None,
+            "preload_share": bolt["preload"] / (data["Rp"] * data["As"]),
+            "torque": bolt_torque(data, bolt["preload"]), "a": bolt["a"], "b": bolt["b"],
+            "clamp": bolt["clamp"]}
 
 
 def _rigid_modes(points):
@@ -708,6 +929,26 @@ def _solve(A, b, P=None, B=None, cancelled=None):
     return x, f"conjugate gradients, {iterations} iterations"
 
 
+def _solve_many(A, rhs, P=None, B=None, cancelled=None):
+    """X (n, k) of A X = rhs (n, k) with one factorisation / preconditioner for all columns."""
+    import scipy.sparse.linalg as spla
+    if rhs.shape[1] == 1:
+        x, how = _solve(A, rhs[:, 0], P, B, cancelled)
+        return x[:, None], how
+    n = A.shape[0]
+    if n <= DIRECT_LIMIT or P is None:
+        factor = spla.splu(A.tocsc(), permc_spec="COLAMD")
+        return np.column_stack([factor.solve(np.ascontiguousarray(rhs[:, j]))
+                                for j in range(rhs.shape[1])]), f"direct, {rhs.shape[1]} load cases"
+    pre = _TwoLevel(A, P, B)
+    columns, most = [], 0
+    for j in range(rhs.shape[1]):
+        x, iterations = _pcg(A, np.ascontiguousarray(rhs[:, j]), pre, 1e-10, 2000, cancelled)
+        columns.append(x)
+        most = max(most, iterations)
+    return np.column_stack(columns), f"conjugate gradients, {rhs.shape[1]} load cases, up to {most} iterations"
+
+
 def _eigen(K, M, shift, wanted, P=None, B=None, cancelled=None):
     """(ω² values, vectors, method) of the `wanted` lowest modes of K φ = ω² M φ by shift-invert
     Lanczos: (K + shift·M)⁻¹ by a direct factorisation up to EIGEN_DIRECT_LIMIT unknowns (far
@@ -755,8 +996,9 @@ def _pcg(A, b, pre, tolerance, limit, cancelled=None):
 
 
 # ── the run ───────────────────────────────────────────────────────────────────
-STRUCTURAL_LOADS = ("force", "pressure", "torque")
-STRUCTURAL_SUPPORTS = ("support_fixed", "support_roller", "support_pin")
+STRUCTURAL_LOADS = ("force", "pressure", "torque", "remote", "rotation")
+STRUCTURAL_SUPPORTS = ("support_fixed", "support_roller", "support_pin", "displacement")
+STRUCTURAL_CONNECTORS = ("bolt",)
 
 
 def solve_structural(jobs, settings, progress=None, cancelled=None, conditions=(),
@@ -831,13 +1073,15 @@ def solve_structural(jobs, settings, progress=None, cancelled=None, conditions=(
         return np.flatnonzero(chosen)
 
     constraints, supported, support_entries = {}, set(), []
-    load_entries = []
+    constraint_values = {}                  # node → value along each of its constraint vectors
+    load_entries, bolts = [], []
     n_local = 3 if order == 1 else 6
     L_q, w_q = _TRI_QUAD
     N_q = _tri_shape(L_q, order)                                  # (q, n_local)
+    element_volume = None
     for condition in conditions:
         kind = condition["kind"]
-        if kind not in STRUCTURAL_SUPPORTS + STRUCTURAL_LOADS:
+        if kind not in STRUCTURAL_SUPPORTS + STRUCTURAL_LOADS + STRUCTURAL_CONNECTORS:
             continue
         facets = facets_of(condition)
         entry = {"name": condition["name"], "kind": kind, "facets": facets,
@@ -846,6 +1090,21 @@ def solve_structural(jobs, settings, progress=None, cancelled=None, conditions=(
             messages.append(f"Condition '{condition['name']}' has no faces on the simulated bodies.")
             continue
         normals, areas = model.facet_normal[facets], model.facet_area[facets]
+        if kind == "bolt":
+            bolt = _bolt_setup(model, facets, condition, messages)
+            if bolt is not None:
+                K = K + bolt.pop("K")
+                bolts.append(bolt)
+            continue
+        if kind == "displacement":
+            axes = [(np.eye(3)[a], float(condition.get(key, 0.0)))
+                    for a, key in enumerate(("ux", "uy", "uz")) if condition.get(key + "_on", True)]
+            if not axes:
+                messages.append(f"Prescribed displacement '{condition['name']}' sets no direction "
+                                "(tick X, Y or Z): left out.")
+                continue
+            entry["value"] = np.array([float(condition.get(key, 0.0)) if condition.get(key + "_on", True)
+                                       else 0.0 for key in ("ux", "uy", "uz")])
         if kind in STRUCTURAL_SUPPORTS:
             fn = model.facet_nodes[facets][:, :n_local]
             node_normal = np.zeros((model.n_nodes, 3))
@@ -864,8 +1123,12 @@ def solve_structural(jobs, settings, progress=None, cancelled=None, conditions=(
                 node = int(node)
                 n = node_normal[node]
                 n = n / max(float(np.linalg.norm(n)), 1e-30)
+                values = None
                 if kind == "support_fixed":
                     new = list(np.eye(3))
+                elif kind == "displacement":
+                    new = [vector for vector, _value in axes]
+                    values = [value for _vector, value in axes]
                 elif kind == "support_roller" or axis is None:
                     new = [n]
                 else:
@@ -878,8 +1141,51 @@ def solve_structural(jobs, settings, progress=None, cancelled=None, conditions=(
                     if not condition.get("pin_axial_free", False):
                         new.append(axis)
                 constraints.setdefault(node, []).extend(new)
+                constraint_values.setdefault(node, []).extend(values or [0.0] * len(new))
                 supported.add(node)
             support_entries.append(entry)
+            continue
+        if kind == "remote":
+            # a force and moment at a point, spread over the faces like an RBE3 element: the
+            # faces stay free to deform; the nodal forces have exactly this resultant and moment
+            coupling = _coupling(model, facets, consistent=True)
+            point = coupling["centre"] if condition.get("remote_at_centre", True) else \
+                np.asarray(condition.get("remote_point", (0.0, 0.0, 0.0)), float)
+            F = np.asarray(condition.get("remote_f", (0.0, 0.0, 0.0)), float)
+            M = np.asarray(condition.get("remote_m", (0.0, 0.0, 0.0)), float) * 1000.0   # N·mm
+            nodal = (_coupling_matrix(coupling, point).T @ np.concatenate([F, M])).reshape(-1, 3)
+            for c in range(3):
+                np.add.at(f, 3 * coupling["nodes"] + c, nodal[:, c])
+            entry.update(resultant=nodal.sum(0), point=point, moment=M / 1000.0,
+                         centre=coupling["centre"])
+            load_entries.append(entry)
+            continue
+        if kind == "rotation":
+            # centrifugal load ρ ω² r⊥ of the whole bodies of the picked faces about their axis
+            axis, centre, _planar = _fit_axis(normals, areas, model.facet_centre[facets])
+            spinning = np.unique(model.facet_body[facets])
+            if modal:
+                messages.append(f"Rotation '{condition['name']}' is left out of natural "
+                                "frequencies (no spin softening or stress stiffening).")
+                continue
+            mask = np.isin(model.element_body, spinning)
+            if (rho[mask] <= 0).any():
+                raise th.ThermalError(f"Rotation '{condition['name']}': the material of a turning "
+                                      "part has no density.")
+            omega = 2.0 * math.pi * float(condition.get("rpm", 0.0)) / 60.0
+            offset = nodes - centre
+            acceleration = omega ** 2 * (offset - (offset @ axis)[:, None] * axis)     # mm/s²
+            if element_volume is None:
+                element_volume = _tet_geometry(model.mesh.p.T, model.mesh.t.T)[1]
+            el = model.element_nodes()[mask]
+            nodal = np.einsum("ab,mbd->mad", _reference_mass(order), acceleration[el]) * \
+                (rho[mask] * element_volume[mask])[:, None, None]
+            for c in range(3):
+                np.add.at(f, 3 * el.ravel() + c, nodal[:, :, c].ravel())
+            entry.update(resultant=nodal.reshape(-1, 3).sum(0), axis=axis, centre=centre,
+                         rpm=float(condition.get("rpm", 0.0)),
+                         bodies=[jobs[int(b)]["name"] for b in spinning])
+            load_entries.append(entry)
             continue
         # loads: consistent nodal forces from the traction t(x) on the facets
         P = nodes[model.facets[facets]]                           # corners (k, 3, 3)
@@ -910,11 +1216,30 @@ def solve_structural(jobs, settings, progress=None, cancelled=None, conditions=(
         load_entries.append(entry)
     if not support_entries and not modal:
         raise th.ThermalError("Nothing holds the parts: add a support (Face Condition → Fixed "
-                              "support, Sliding support or Pinned support).")
+                              "support, Sliding support, Pinned support or Prescribed "
+                              "displacement).")
+    # prescribed displacements: the displacement u0 of the supported nodes (the smallest one
+    # meeting all their constraints; plain supports ask for zero along theirs)
+    u0 = np.zeros(n_dof)
+    conflict = False
+    if not modal:
+        for node, values in constraint_values.items():
+            if not any(abs(v) > 0.0 for v in values):
+                continue
+            A = np.asarray(constraints[node], float)
+            b = np.asarray(values, float)
+            solution = np.linalg.lstsq(A, b, rcond=None)[0]
+            conflict |= bool(np.linalg.norm(A @ solution - b) > 1e-9 * max(float(np.abs(b).max()), 1e-12))
+            u0[3 * node:3 * node + 3] = solution
+    if conflict:
+        messages.append("⚠ A prescribed displacement shares faces with another support that holds "
+                        "the same direction: the faces get a compromise between both.")
+    preloaded = any(bolt["preload"] > 0 for bolt in bolts)
     if not modal and not load_entries and not settings.get("struct_gravity") and \
-            settings.get("struct_thermal", "none") == "none":
-        raise th.ThermalError("There is no load: add a force, pressure or torque on faces, or "
-                              "switch on gravity or thermal expansion.")
+            settings.get("struct_thermal", "none") == "none" and not u0.any() and not preloaded:
+        raise th.ThermalError("There is no load: add a force, pressure, torque, remote load, "
+                              "rotation, a prescribed displacement other than zero or a bolt "
+                              "preload, or switch on gravity or thermal expansion.")
 
     # gravity and thermal expansion (body loads)
     gravity_force = np.zeros(3)
@@ -939,7 +1264,7 @@ def solve_structural(jobs, settings, progress=None, cancelled=None, conditions=(
     step(40, "Bonding the parts that touch...")
     slaves = _ties(model, jobs, size, supported) if len(jobs) > 1 else {}
     T_red, R_support, W_ties = _reduction(model, constraints, slaves)
-    groups = _groups(model, jobs, slaves)
+    groups = _groups(model, jobs, slaves, [link for bolt in bolts for link in bolt["links"]])
     held = {model.vertex_body[n] if n < model.nv else None for n in supported}
     loose = [g for g in groups if not any(b in held for b in g)]
     if loose and not modal:
@@ -947,7 +1272,8 @@ def solve_structural(jobs, settings, progress=None, cancelled=None, conditions=(
         raise th.ThermalError(f"Nothing holds {names}: it touches no supported part. Add a "
                               "support or move it so it touches a held part.")
     K_red = (T_red.T @ K @ T_red).tocsr()
-    f_red = T_red.T @ f
+    u0_full = W_ties @ u0                       # tied nodes follow prescribed masters too
+    f_red = T_red.T @ (f - K @ u0_full) if u0.any() else T_red.T @ f
     B_red = T_red.T @ _rigid_modes(nodes)
     n_red = K_red.shape[0]
     tie_count = len(slaves)
@@ -983,10 +1309,40 @@ def solve_structural(jobs, settings, progress=None, cancelled=None, conditions=(
         u = np.zeros(n_dof)
         solve_text = how
     else:
-        step(55, f"Solving ({n_red:,} unknowns)...")
-        q, solve_text = _solve(K_red, f_red, _coarse_prolongation(model, R_support), B_red, cancelled)
-        u = T_red @ q
-        residual = np.linalg.norm(K_red @ q - f_red) / max(np.linalg.norm(f_red), 1e-30)
+        step(55, f"Solving ({n_red:,} unknowns" + (f", {len(bolts)} bolt preload"
+                                                   f"{'s' if len(bolts) > 1 else ''}" if bolts else "") + ")...")
+        # load case 0: the loads; then one unit pull per bolt (its two ends drawn together by 1 N)
+        rhs = np.column_stack([f_red] + [T_red.T @ bolt["pair"] for bolt in bolts])
+        Q, solve_text = _solve_many(K_red, rhs, _coarse_prolongation(model, R_support), B_red, cancelled)
+        q = Q[:, 0]
+        sizes = np.linalg.norm(rhs, axis=0)
+        residual = max([float(np.linalg.norm(K_red @ Q[:, j] - rhs[:, j]) / sizes[j])
+                        for j in range(rhs.shape[1]) if sizes[j] > 0] or [0.0])
+        if bolts:
+            # bolt forces N_j = k_j e_j + s_j (stretch e, pull s): the pulls s that give every
+            # preloaded bolt its preload with the loads off (a locked pretension), then the
+            # loads on top; a bolt without preload is a plain connector (s = 0)
+            units = [T_red @ Q[:, 1 + i] for i in range(len(bolts))]
+            C = np.array([[bolt["k"] * _bolt_stretch(bolt, u_unit) + (i == j)
+                           for i, u_unit in enumerate(units)] for j, bolt in enumerate(bolts)])
+            tight = [j for j, bolt in enumerate(bolts) if bolt["preload"] > 0]
+            pulls = np.zeros(len(bolts))
+            if tight:
+                C_t = C[np.ix_(tight, tight)]
+                # a bolt clamps something when its own unit pull leaves a tension in it: with
+                # nothing between its ends they just move together and the tension stays ~0
+                loose = [bolts[j]["name"] for k, j in enumerate(tight) if C_t[k, k] < 1e-3]
+                if loose:
+                    raise th.ThermalError(
+                        f"Bolt '{loose[0]}' clamps nothing: its ends can move together freely, so "
+                        "no preload builds up. A preload needs a part held between its ends (or "
+                        "set the preload to 0 for a plain connection).")
+                pulls[tight] = np.linalg.solve(C_t, [bolts[j]["preload"] for j in tight])
+            for bolt, pull in zip(bolts, pulls):
+                bolt["pull"] = float(pull)
+            q = q + Q[:, 1:] @ pulls
+            f = f + sum(pull * bolt["pair"] for bolt, pull in zip(bolts, pulls))
+        u = T_red @ q + u0_full
         if not np.all(np.isfinite(u)) or residual > 1e-4:
             raise th.ThermalError("The supports do not hold the parts in place (a part can still "
                                   "slide or turn). Add a fixed support or more supports.")
@@ -1050,11 +1406,16 @@ def solve_structural(jobs, settings, progress=None, cancelled=None, conditions=(
             reactions.append({"name": entry["name"], "kind": entry["kind"], "force": force,
                               "moment": moment, "area_mm2": entry["area_mm2"], "centre": centre,
                               "points": nodes[nodes_r], "nodal": r[nodes_r]})
-        scale = max(float(np.linalg.norm(applied)), float(np.abs(f).sum()) / max(len(f), 1), 1e-12)
-        balance = float(np.linalg.norm(held_total + applied)) / max(float(np.linalg.norm(applied)), 1e-12) \
-            if np.linalg.norm(applied) > 1e-12 else float(np.linalg.norm(held_total)) / scale
+        # relative to the applied load, or to the largest reaction (prescribed displacements push
+        # the parts against their supports), or to the nodal loads (a pure moment, bolt preloads
+        # and loads that cancel out have little or no resultant)
+        scale = max([float(np.linalg.norm(applied)),
+                     float(np.linalg.norm(f.reshape(-1, 3), axis=1).sum()) / 3.0] +
+                    [float(np.linalg.norm(entry["force"])) for entry in reactions] + [1e-12])
+        balance = float(np.linalg.norm(held_total + applied)) / scale
     else:
         balance = 0.0
+    bolt_results = [_bolt_check(bolt, u) for bolt in bolts] if not modal else []
 
     # surfaces for the 3-D view: the boundary facets of every body, quadratic facets split in four
     surface, bodies = {}, []
@@ -1108,8 +1469,44 @@ def solve_structural(jobs, settings, progress=None, cancelled=None, conditions=(
     else:
         for entry in load_entries:
             F = entry["resultant"]
+            if entry["kind"] == "rotation":
+                summary.append(f"Rotation '{entry['name']}': {entry['rpm']:g} rpm about the axis "
+                               f"{_vector_text(entry['axis'])} through {_vector_text(entry['centre'])} mm "
+                               f"({', '.join(entry['bodies'])}); net centrifugal force "
+                               f"{_vector_text(F)} N (0 for a balanced part)")
+                continue
             summary.append(f"Load '{entry['name']}' ({_KIND_TITLES[entry['kind']]}, "
-                           f"{entry['area_mm2']:.4g} mm²): resultant {_vector_text(F)} N")
+                           f"{entry['area_mm2']:.4g} mm²): resultant {_vector_text(F)} N" +
+                           (f", moment {_vector_text(entry['moment'])} N·m at "
+                            f"{_vector_text(entry['point'])} mm" if entry["kind"] == "remote" else ""))
+        for bolt in bolt_results:
+            summary.append(f"Bolt '{bolt['name']}' ({bolt['size']} {bolt['grade']}, clamped "
+                           f"{bolt['clamp']:.3g} mm): preload {bolt['preload']:.4g} N "
+                           f"({bolt['preload_share']:.0%} of the yield load, tighten to ≈ "
+                           f"{bolt['torque']:.3g} N·m), under the loads {bolt['force']:.4g} N "
+                           f"({bolt['change']:+.4g} N), shear {bolt['shear']:.4g} N, bending "
+                           f"{bolt['bending']:.3g} N·m; stress {bolt['stress']:.4g} MPa" +
+                           (f", safety factor {bolt['safety']:.3g} against yield ({bolt['yield']:g} MPa)"
+                            if bolt["safety"] is not None else ""))
+            if bolt["safety"] is not None and bolt["safety"] < 1.0:
+                messages.append(f"⚠ Bolt '{bolt['name']}' is stressed beyond its yield strength "
+                                f"({bolt['stress']:.4g} > {bolt['yield']:g} MPa): choose a larger "
+                                "size, a higher grade or less preload.")
+            elif bolt["safety"] is not None and bolt["safety"] < 1.1:
+                messages.append(f"Bolt '{bolt['name']}': safety factor {bolt['safety']:.2g} — little "
+                                "reserve (tightening also twists the bolt, which this check leaves out).")
+            if bolt["force"] < 0.0:
+                messages.append(f"⚠ Bolt '{bolt['name']}' is pushed together ({bolt['force']:.4g} N): "
+                                "its preload is gone; the joint would open (a bonded joint cannot "
+                                "open in this analysis).")
+            if bolt["shear"] > BOLT_SLIP_FRICTION * max(bolt["force"], 0.0) and bolt["shear"] > 1e-6:
+                messages.append(f"Bolt '{bolt['name']}' carries {bolt['shear']:.4g} N across its axis: "
+                                f"friction would hold that only with about "
+                                f"{bolt['shear'] / BOLT_SLIP_FRICTION:.4g} N clamp force (μ "
+                                f"{BOLT_SLIP_FRICTION:g}); with less the parts slip onto the bolt.")
+        if bolts:
+            messages.append("Bolts: the parts are bonded where they touch, so a joint cannot open or "
+                            "slip here; the bolt force follows the stiffness of the joint.")
         if settings.get("struct_gravity"):
             summary.append(f"Gravity: weight {abs(gravity_force[2]):.4g} N")
         if delta_vertex is not None:
@@ -1146,6 +1543,7 @@ def solve_structural(jobs, settings, progress=None, cancelled=None, conditions=(
               "reactions": reactions, "loads": [{"name": e["name"], "kind": e["kind"],
                                                  "resultant": e["resultant"], "area_mm2": e["area_mm2"]}
                                                 for e in load_entries],
+              "bolts": bolt_results,
               "gravity": gravity_force, "balance_error": balance, "ties": tie_count,
               "vm_max": float(vm_vertex.max()) if len(vm_vertex) else 0.0,
               "disp_max": float(disp_all.max()) if len(disp_all) else 0.0,
@@ -1168,8 +1566,9 @@ def solve_structural(jobs, settings, progress=None, cancelled=None, conditions=(
 
 
 _KIND_TITLES = {"force": "Force", "pressure": "Pressure", "torque": "Torque",
+                "remote": "Remote load", "rotation": "Rotation",
                 "support_fixed": "Fixed support", "support_roller": "Sliding support",
-                "support_pin": "Pinned support"}
+                "support_pin": "Pinned support", "displacement": "Prescribed displacement"}
 
 
 def _vector_text(v):
@@ -1190,8 +1589,8 @@ def _node_values(model, vertex_values, nodes):
     return out
 
 
-def _groups(model, jobs, slaves):
-    """Bodies joined by bonded contact: [[body indices]]."""
+def _groups(model, jobs, slaves, links=()):
+    """Bodies joined by bonded contact or by bolts (`links`: body index pairs): [[body indices]]."""
     parent = list(range(len(jobs)))
 
     def find(a):
@@ -1206,6 +1605,8 @@ def _groups(model, jobs, slaves):
             b = int(model.vertex_body[master]) if master < model.nv else \
                 int(model.vertex_body[model.mesh.edges[0, master - model.nv]])
             parent[find(a)] = find(b)
+    for a, b in links:
+        parent[find(int(a))] = find(int(b))
     groups = {}
     for index in range(len(jobs)):
         groups.setdefault(find(index), []).append(index)

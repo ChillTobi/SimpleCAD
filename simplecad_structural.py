@@ -10,8 +10,11 @@ of the Thermal window (simplecad_simulation.py loads this file; it has no window
   * bodies that touch are bonded: the nodes of one body on the other's surface follow that
     surface (tied by its quadratic shape functions). A separating contact instead keeps them
     from passing into it only while they press on it: stiff springs (penalty) on the closed
-    points, along the normal (sliding freely) or in all directions (no sliding); the points
-    open and close in rounds of linear solves until the state settles.
+    points, along the normal (sliding freely) or in all directions (no sliding, or stuck by
+    friction); the points open and close in rounds of linear solves until the state settles.
+    With Coulomb friction a point slips once its spring force along the faces passes μ × its
+    pressing force; slipping points carry μN against the slip (Newton steps with the turning
+    stiffness of that force) until the stick / slip pattern and the slip forces settle.
   * supports (fixed, sliding / roller, pinned on a round face, prescribed displacement) remove
     the constrained directions of their nodes exactly (a prescribed displacement moves them by
     its value); loads: force, pressure, torque on faces, remote loads (a force and moment at a
@@ -790,15 +793,22 @@ def _bolt_ends(model, facets):
 
 CONTACT_PENALTY = 100.0              # contact spring: this × E × node area / element size
 CONTACT_ITERATIONS = 40              # most open / close rounds of the contact state
+FRICTION_ITERATIONS = 120            # most rounds with friction (stick / slip and the slip forces)
+FRICTION_TOLERANCE = 1e-5            # slip forces settled: change below this × the largest one
+FLIP_LIMIT = 4                       # stick ⇄ slip changes of a point before it stays slipping
+# contact point states
+OPEN, CLOSED, SLIPPING = 0, 1, 2     # closed: stuck where friction (or no sliding) holds it
 
 
 def _node_areas(model, slaves, normals):
     """Surface area (mm²) each contact point (boundary node `slaves[i]`, contact normal
-    `normals[i]` of the other part) stands for: its share of the facets that face the other part
-    (quadratic facets: corners 1/12, edge midpoints 1/4 of the facet; linear: a third). Facets
-    at the rim that face sideways do not count."""
+    `normals[i]` of the other part) stands for: its share of the facets that face the other part,
+    as an even pressure loads them (quadratic facets: the edge midpoints a third each, the
+    corners nothing; linear: a third each). Facets at the rim that face sideways do not count.
+    (Springs in proportion to the even-pressure loads keep the contact pressure smooth; with
+    lumped shares the corners of quadratic facets would carry little or pull.)"""
     if model.order == 2:
-        shares = np.array([1 / 12, 1 / 12, 1 / 12, 0.25, 0.25, 0.25])
+        shares = np.array([0.0, 0.0, 0.0, 1 / 3, 1 / 3, 1 / 3])
     else:
         shares = np.full(3, 1 / 3)
     point_of = np.full(model.n_nodes, -1, np.int64)
@@ -815,13 +825,20 @@ def _node_areas(model, slaves, normals):
 
 def _contact_set(model, points, names, E_body, size):
     """The contact points of separating contacts from `points` [(slave, masters, normal, pair,
-    mode)]: sparse operators (rows = points) of the normal gap and the relative displacement
-    along X, Y, Z, penalty stiffness, mode and the contact each point belongs to."""
+    mode, μ)]: sparse operators (rows = points) of the normal gap and the relative displacement
+    along X, Y, Z, penalty stiffness, friction coefficient (0: sliding freely, inf: no sliding)
+    and the contact each point belongs to."""
     import scipy.sparse as sp
     n_dof = 3 * model.n_nodes
+    # points without a share of the facing area (corners of quadratic facets) are left free
+    area = _node_areas(model, np.array([p[0] for p in points], np.int64),
+                       np.array([p[2] for p in points]).reshape(-1, 3))
+    points = [p for p, a in zip(points, area) if a > 0.0]
+    if not points:
+        return None
     k = len(points)
     rows, cols, weights = [], [], []
-    for i, (slave, masters, _normal, _pair, _mode) in enumerate(points):
+    for i, (slave, masters, _normal, _pair, _mode, _mu) in enumerate(points):
         rows.append(i); cols.append(slave); weights.append(1.0)
         for master, w in masters:
             rows.append(i); cols.append(master); weights.append(-w)
@@ -834,66 +851,144 @@ def _contact_set(model, points, names, E_body, size):
     slaves = np.array([p[0] for p in points], np.int64)
     pairs = [p[3] for p in points]
     E = np.array([min(E_body[a], E_body[b]) for a, b in pairs])
-    node_area = np.maximum(_node_areas(model, slaves, normals), 1e-12)
+    node_area = area[area > 0.0]
+    mu = np.array([math.inf if p[4] == "separating_rough" else
+                   max(0.0, float(p[5])) if p[4] == "separating_friction" else 0.0 for p in points])
     return {"gap": gap.tocsr(), "relative": relative, "normal": normals,
             "k": CONTACT_PENALTY * E * node_area / max(size, 1e-9), "area": node_area,
-            "rough": np.array([p[4] == "separating_rough" for p in points]),
+            "mu": mu, "rough": np.isinf(mu), "friction": np.isfinite(mu) & (mu > 0.0),
             "contact": np.array([names[frozenset(p[3])] for p in points], np.int64),
             "slaves": slaves, "points": model.nodes[slaves]}
 
 
-def _contact_stiffness(contact, closed):
+def _contact_stiffness(contact, state, turn=None):
     """Penalty stiffness (full sparse) of the closed contact points: along the normal only
-    (sliding freely), or in all directions (no sliding)."""
+    (sliding freely, or slipping), or in all directions (stuck by friction, no sliding). `turn`
+    (k × 3 × 3): for slipping points the stiffness of the friction force's direction, μN/|t|
+    across the slip within the faces (the tangent of Coulomb's law; without it the slip
+    directions swing from round to round)."""
     import scipy.sparse as sp
     k = contact["k"]
-    sliding = sp.diags(k * (closed & ~contact["rough"]))
-    K = contact["gap"].T @ sliding @ contact["gap"]
-    rough = closed & contact["rough"]
-    if rough.any():
-        stick = sp.diags(k * rough)
-        for R in contact["relative"]:
-            K = K + R.T @ stick @ R
+    held = (state == CLOSED) & (contact["mu"] > 0.0)
+    along_normal = (state > OPEN) & ~held
+    K = contact["gap"].T @ sp.diags(k * along_normal) @ contact["gap"]
+    R = contact["relative"]
+    if held.any():
+        stick = sp.diags(k * held)
+        for Rd in R:
+            K = K + Rd.T @ stick @ Rd
+    if turn is not None and (state == SLIPPING).any():
+        for d in range(3):
+            for e in range(3):
+                K = K + R[d].T @ sp.diags(turn[:, d, e] * (state == SLIPPING)) @ R[e]
     return K.tocsr()
 
 
-def _contact_update(contact, closed, u):
+def _friction_load(contact, slip_force):
+    """Nodal forces (full vector) of the slip forces (k × 3, the force on the slave point; its
+    master points get the opposite, spread by their weights)."""
+    return sum((R.T @ slip_force[:, d] for d, R in enumerate(contact["relative"])),
+               np.zeros(contact["relative"][0].shape[1]))
+
+
+def _tangential(contact, u):
+    """Relative displacement of every contact point along the faces (k × 3)."""
+    relative = np.stack([R @ u for R in contact["relative"]], axis=1)
+    n = contact["normal"]
+    return relative - (relative * n).sum(1)[:, None] * n
+
+
+def _contact_update(contact, state, u, slip_dir=None, allow_slip=False, flips=None):
     """The contact state for the displacements u: a closed point that pulls opens, an open
-    point that passes into the other part closes. (new state, gaps, normal forces N)."""
+    point that passes into the other part closes (stuck). With friction (allow_slip), Coulomb's
+    law with the contact spring as its elastic part: a point sticks while the spring force
+    along the faces, k |t|, stays within μ × its pressing force, else it slips along t with the
+    force μ N against it. `flips` counts the stick ⇄ slip changes of every point (updated in
+    place); a point that keeps changing (at the edge of the slipping zone) stays slipping at
+    the friction limit. (new state, gaps, normal forces N (pressing > 0), slip directions
+    (k × 3), slip forces on the slave points (k × 3), the turning stiffness of the slipping
+    points (k × 3 × 3, see _contact_stiffness))."""
     gap = contact["gap"] @ u
-    force = np.where(closed, -contact["k"] * gap, 0.0)             # pressing > 0
+    closed = state > OPEN
+    force = np.where(closed, -contact["k"] * gap, 0.0)
     scale = max(float(np.abs(force).max()), 1e-12)
     reach = max(float(np.abs(gap).max()), 1e-12)
-    new = closed.copy()
-    new[closed & (force < -1e-9 * scale)] = False
-    new[~closed & (gap < -1e-9 * reach)] = True
-    return new, gap, force
+    new = state.copy()
+    new[closed & (force < -1e-9 * scale)] = OPEN
+    new[~closed & (gap < -1e-9 * reach)] = CLOSED
+    n_points = len(state)
+    direction = np.zeros((n_points, 3)) if slip_dir is None else slip_dir.copy()
+    slip_force = np.zeros((n_points, 3))
+    turn = np.zeros((n_points, 3, 3))
+    friction = contact["friction"]
+    if not allow_slip or not friction.any():
+        new[new == SLIPPING] = CLOSED
+        return new, gap, force, direction, slip_force, turn
+    t = _tangential(contact, u)
+    length = np.linalg.norm(t, axis=1)
+    tiny = 1e-12 * max(float(length.max()), 1e-30)
+    capacity = contact["mu"] * np.maximum(force, 0.0)
+    capacity[~friction] = 0.0
+    trial = contact["k"] * length                     # the force along the faces if it stuck
+    stays = friction & closed & (new > OPEN)
+    beyond = trial > capacity * (1.0 + 1e-6) + 1e-12 * scale
+    within = trial < capacity * (1.0 - 1e-6)
+    new[stays & beyond] = SLIPPING
+    new[stays & within & (state == SLIPPING)] = CLOSED
+    if flips is not None:
+        flips[stays & ((new == SLIPPING) != (state == SLIPPING))] += 1
+        new[stays & (flips >= FLIP_LIMIT)] = SLIPPING
+    # a slipping point moves along t; one that stays within its elastic reach keeps its direction
+    moving = (new == SLIPPING) & ~within & (length > tiny)
+    direction[moving] = t[moving] / length[moving, None]
+    sliding = new == SLIPPING
+    slip_force[sliding] = -capacity[sliding, None] * direction[sliding]
+    # Coulomb's law T = −μN t/|t| turns with t: linearised, T ≈ −μN t̂ − (μN/|t|)(P − t̂ t̂ᵀ) t
+    # (P: the plane of the faces); the second part is a spring across the slip (at most k)
+    n = contact["normal"]
+    plane = np.eye(3)[None, :, :] - n[:, :, None] * n[:, None, :]
+    across = plane - direction[:, :, None] * direction[:, None, :]
+    spring = np.minimum(capacity / np.maximum(length, tiny), contact["k"])
+    turn[sliding] = spring[sliding, None, None] * across[sliding]
+    return new, gap, force, direction, slip_force, turn
 
 
-def _contact_report(contact, names, closed, gap, force, u, preload_closed=None):
-    """Per separating contact: share of the touching area that is closed, the pressing force,
-    the highest pressure, the widest opening, the force along the surface (no sliding)."""
+def _contact_report(contact, names, state, gap, force, u, preload_state=None, slip_force=None):
+    """Per separating contact: share of the touching area that is closed (and slipping), the
+    pressing force, the highest pressure, the widest opening, the force along the faces, how
+    far it slips; the open and the slipping points for the view."""
     out = []
+    closed = state > OPEN
+    t = _tangential(contact, u)
+    along = -contact["k"][:, None] * t                      # stuck: the spring along the faces
+    along[~closed | (contact["mu"] <= 0.0) | (state == SLIPPING)] = 0.0
+    if slip_force is not None:
+        along = along + slip_force
+    disp = u.reshape(-1, 3)
     for name, index in names.items():
         mine = contact["contact"] == index
         if not mine.any():
             continue
         area = contact["area"][mine]
-        share = float(area[closed[mine]].sum() / max(area.sum(), 1e-30))
-        sideways = 0.0
-        rough = mine & contact["rough"] & closed
-        if rough.any():
-            relative = np.stack([R @ u for R in contact["relative"]], axis=1)[rough]
-            along = relative - (relative * contact["normal"][rough]).sum(1)[:, None] * contact["normal"][rough]
-            sideways = float(np.linalg.norm((contact["k"][rough, None] * along).sum(0)))
+        total = max(area.sum(), 1e-30)
+        share = float(area[closed[mine]].sum() / total)
+        slipping = mine & (state == SLIPPING)
+        mu = contact["mu"][mine]
         out.append({"name": name, "area_mm2": float(area.sum()), "closed_share": share,
-                    "preload_share": None if preload_closed is None else
-                    float(area[preload_closed[mine]].sum() / max(area.sum(), 1e-30)),
+                    "preload_share": None if preload_state is None else
+                    float(area[preload_state[mine] > OPEN].sum() / total),
                     "force": float(force[mine].sum()),
                     "pressure_max": float((force[mine] / area).max()) if mine.any() else 0.0,
-                    "opening_max": float(max(gap[mine].max(), 0.0)), "sideways": sideways,
+                    "opening_max": float(max(gap[mine].max(), 0.0)),
+                    "sideways": float(np.linalg.norm(along[mine].sum(0))),
+                    "mu": float(mu[0]) if np.isfinite(mu[0]) else None,
+                    "rough": bool(np.isinf(mu[0])),
+                    "slip_share": float(area[(state[mine] == SLIPPING)].sum() / total),
+                    "slip_max": float(np.linalg.norm(t[slipping], axis=1).max()) if slipping.any() else 0.0,
                     "points": int(mine.sum()), "open_points": contact["points"][mine & ~closed],
-                    "open_disp": u.reshape(-1, 3)[contact["slaves"][mine & ~closed]]})
+                    "open_disp": disp[contact["slaves"][mine & ~closed]],
+                    "slip_points": contact["points"][slipping],
+                    "slip_disp": disp[contact["slaves"][slipping]]})
     return out
 
 
@@ -1051,7 +1146,10 @@ class _LinearSolver:
         self.solves, self.most = 0, 0
         if A.shape[0] <= DIRECT_LIMIT or P is None:
             try:
-                self.factor = spla.splu(A.tocsc(), permc_spec="COLAMD")
+                # symmetric positive definite: a symmetric ordering without pivoting fills in
+                # about half as much as COLAMD and factorises about twice as fast
+                self.factor = spla.splu(A.tocsc(), permc_spec="MMD_AT_PLUS_A", diag_pivot_thresh=0.0,
+                                        options={"SymmetricMode": True})
             except RuntimeError:                          # exactly singular
                 raise th.ThermalError(LOOSE_TEXT)
             self.pre = None
@@ -1076,6 +1174,9 @@ class _LinearSolver:
 
 LOOSE_TEXT = ("The supports do not hold the parts in place (a part can still slide or turn). Add a "
               "fixed support or more supports.")
+SLIDES_AWAY_TEXT = ("A part slides away: the force along a contact with friction is more than "
+                    "friction holds (μ × the pressing force), and nothing else holds the part. Add "
+                    "a support or a bolt, more preload or a higher friction coefficient.")
 
 
 def _eigen(K, M, shift, wanted, P=None, B=None, cancelled=None):
@@ -1131,6 +1232,7 @@ def _pcg(A, b, pre, tolerance, limit, cancelled=None):
 STRUCTURAL_LOADS = ("force", "pressure", "torque", "remote", "rotation")
 STRUCTURAL_SUPPORTS = ("support_fixed", "support_roller", "support_pin", "displacement")
 STRUCTURAL_CONNECTORS = ("bolt",)
+SEPARATING_KINDS = ("separating", "separating_friction", "separating_rough")
 
 
 def solve_structural(jobs, settings, progress=None, cancelled=None, conditions=(),
@@ -1138,7 +1240,8 @@ def solve_structural(jobs, settings, progress=None, cancelled=None, conditions=(
     """Linear static stresses or natural frequencies of the bodies (`jobs` of study_jobs).
     `temperatures`: callable world points (n, 3) → °C for thermal expansion, or None.
     `contacts`: [{"name", "pair" (job indices), "structural": "bonded" | "separating" |
-    "separating_rough"}]; touching bodies without a separating contact are bonded."""
+    "separating_friction" | "separating_rough", "friction" (μ for separating_friction)}];
+    touching bodies without a separating contact are bonded."""
     _require()
     import scipy.sparse as sp
     started = time.perf_counter()
@@ -1397,23 +1500,24 @@ def solve_structural(jobs, settings, progress=None, cancelled=None, conditions=(
     # 3. bonded and separating contact, the reduced system -------------------------------
     step(40, "Bonding the parts that touch...")
     touching = _ties(model, jobs, size, supported) if len(jobs) > 1 else {}
-    separating = {}                             # body pair → (mode, contact name)
+    separating = {}                             # body pair → (mode, contact name, μ)
     for entry in contacts:
         mode = entry.get("structural", "bonded")
-        if mode in ("separating", "separating_rough"):
-            separating[frozenset(entry["pair"])] = (mode, entry["name"])
+        if mode in SEPARATING_KINDS:
+            separating[frozenset(entry["pair"])] = (mode, entry["name"],
+                                                    float(entry.get("friction", 0.0) or 0.0))
     slaves, contact_points = {}, []
     for node, (masters, normal, pair) in touching.items():
         found = separating.get(frozenset(pair))
         if found is None:
             slaves[node] = masters
         else:
-            contact_points.append((node, masters, normal, pair, found[0]))
+            contact_points.append((node, masters, normal, pair, found[0], found[2]))
     contact_names = {}
-    for _node, _masters, _normal, pair, _mode in contact_points:
-        name = separating[frozenset(pair)][1]
+    for point in contact_points:
+        name = separating[frozenset(point[3])][1]
         contact_names.setdefault(name, len(contact_names))
-    for _mode, name in separating.values():
+    for _mode, name, _mu in separating.values():
         if name not in contact_names:
             messages.append(f"Contact '{name}' (separating): its bodies do not touch here (no "
                             "touching surfaces found at this element size).")
@@ -1437,9 +1541,13 @@ def solve_structural(jobs, settings, progress=None, cancelled=None, conditions=(
     n_red = T_red.shape[1]
     tie_count = len(slaves)
     contact_state = None
+    slip_dir = slip_force = None
     if contact is not None:
-        # separating contact starts closed: the parts touch
-        contact_state = np.ones(len(contact_points), bool)
+        # separating contact starts closed (and stuck where friction holds): the parts touch
+        n_points = len(contact["k"])
+        contact_state = np.full(n_points, CLOSED, np.int8)
+        slip_dir, slip_force = np.zeros((n_points, 3)), np.zeros((n_points, 3))
+        flips = np.zeros(n_points, np.int64)     # stick ⇄ slip changes of every point
         K = K + _contact_stiffness(contact, contact_state) if modal else K
     K_red = (T_red.T @ K @ T_red).tocsr() if modal else None
 
@@ -1476,15 +1584,16 @@ def solve_structural(jobs, settings, progress=None, cancelled=None, conditions=(
     else:
         step(55, f"Solving ({n_red:,} unknowns" + (f", {len(bolts)} bolt preload"
                                                    f"{'s' if len(bolts) > 1 else ''}" if bolts else "") +
-             (f", {len(contact_points):,} contact points" if contact is not None else "") + ")...")
+             (f", {len(contact['k']):,} contact points" if contact is not None else "") + ")...")
         coarse = _coarse_prolongation(model, R_support)
         K_base = K
         solver_box = {}
         extent = float(np.linalg.norm(np.ptp(model.nodes, axis=0)))
 
-        def prepare(state):
+        def prepare(state, turn=None):
             """The stiffness with the contact springs of `state` and its prepared solver."""
-            K_now = K_base if contact is None else K_base + _contact_stiffness(contact, state)
+            K_now = K_base if contact is None else K_base + _contact_stiffness(contact, state, turn)
+            solver_box["turn"] = None if turn is None else turn * (state == SLIPPING)[:, None, None]
             solver_box["K"] = K_now
             solver_box["K_red"] = (T_red.T @ K_now @ T_red).tocsr()
             solver_box["solver"] = _LinearSolver(solver_box["K_red"], coarse, B_red, cancelled)
@@ -1501,23 +1610,40 @@ def solve_structural(jobs, settings, progress=None, cancelled=None, conditions=(
             if not np.all(np.isfinite(x)) or residual > 1e-4 or floating:
                 raise th.ThermalError(LOOSE_TEXT if contact is None else
                                       "A part comes loose: with separating contact it lifts off "
-                                      "or slides away and nothing else holds it. Add a support or "
-                                      "a bolt, or use 'Separating, no sliding' where it must not "
-                                      "slide.")
+                                      "or slides away (sliding freely, or more force along the "
+                                      "faces than friction holds) and nothing else holds it. Add "
+                                      "a support or a bolt, more preload or friction, or use "
+                                      "'Separating, no sliding' where it must not slide.")
             return x
 
-        def next_state(state, u_now, rounds):
-            """The updated contact state (None: unchanged) or an error when it keeps changing."""
+        def next_state(state, u_now, rounds, allow_slip=False):
+            """(new state, slip directions, slip forces, turning stiffness, stiffness changed),
+            or None when the contact has settled (or a message when it keeps changing)."""
             if contact is None:
                 return None
-            new, _gap, _force = _contact_update(contact, state, u_now)
-            if (new == state).all():
+            new, _gap, _force, direction, forces, turn = _contact_update(
+                contact, state, u_now, slip_dir, allow_slip, flips if allow_slip else None)
+            switched = bool((new != state).any())
+            largest = float(np.linalg.norm(forces, axis=1).max(initial=0.0))
+            moved = float(np.linalg.norm(forces - slip_force, axis=1).max(initial=0.0))
+            if not switched and moved <= FRICTION_TOLERANCE * max(largest, 1e-12):
                 return None
-            if rounds >= CONTACT_ITERATIONS:
-                messages.append(f"⚠ The contact did not settle in {CONTACT_ITERATIONS} rounds "
-                                f"({int((new != state).sum())} points still change): check the result.")
+            limit = FRICTION_ITERATIONS if allow_slip and contact["friction"].any() else CONTACT_ITERATIONS
+            if rounds >= limit:
+                if allow_slip and moved > 0.01 * max(largest, 1e-12):
+                    # the slip keeps growing: friction cannot hold the load and nothing else does
+                    raise th.ThermalError(SLIDES_AWAY_TEXT)
+                messages.append(f"⚠ The contact did not settle in {limit} rounds ("
+                                + (f"{int((new != state).sum())} points still change"
+                                   if switched else "the slip forces still change by "
+                                   f"{moved / max(largest, 1e-12):.1%}") + "): check the result.")
                 return None
-            return new
+            # a new factorisation when the state changes, or when the slip forces settle slowly;
+            # else the last one serves (its turning stiffness is close enough: the loads make
+            # up for the difference)
+            slow = moved > 0.3 * solver_box.get("moved", math.inf)
+            solver_box["moved"] = moved
+            return new, direction, forces, turn, switched or (slow and bool((new == SLIPPING).any()))
 
         prepare(contact_state)
         rounds = 0
@@ -1545,26 +1671,44 @@ def solve_structural(jobs, settings, progress=None, cancelled=None, conditions=(
                         "set the preload to 0 for a plain connection).")
                 pulls[tight] = np.linalg.solve(C_t, [bolts[j]["preload"] for j in tight])
                 u_pre = sum(s * unit for s, unit in zip(pulls[tight], units))
-                new = next_state(contact_state, u_pre, rounds)
-                if new is None:
+                # while tightening, friction holds (the joint faces stick)
+                update = next_state(contact_state, u_pre, rounds)
+                if update is None:
                     break
-                contact_state = new
+                contact_state = update[0]
                 prepare(contact_state)
             preload_state = None if contact_state is None else contact_state.copy()
         for bolt, pull in zip(bolts, pulls):
             bolt["pull"] = float(pull)
         f = f + sum((pull * bolt["pair"] for bolt, pull in zip(bolts, pulls)), np.zeros(n_dof))
-        # stage 2: the loads on top (the pulls stay: the bolts are locked at their length)
+        # stage 2: the loads on top (the pulls stay: the bolts are locked at their length);
+        # with friction, slipping points carry μ × their pressing force against the slip as a
+        # pair of loads, found again until the stick / slip state and those forces settle
+        f_loads = f
+        t_now = None
         while True:
             rounds += 1
             K_now = solver_box["K"]
+            if contact is None or not slip_force.any():
+                f = f_loads
+            else:
+                # the slip forces of the last displacements; the turning springs in the matrix
+                # act on the change from there only (T ≈ T(t) − S (t' − t)), so the settled
+                # result follows Coulomb's law whichever factorisation was used
+                acting = slip_force
+                if solver_box.get("turn") is not None and t_now is not None:
+                    acting = slip_force + np.einsum("kij,kj->ki", solver_box["turn"], t_now)
+                f = f_loads + _friction_load(contact, acting)
             f_red = T_red.T @ (f - K_now @ u0_full) if u0.any() else T_red.T @ f
             u = T_red @ solve(f_red) + u0_full
-            new = next_state(contact_state, u, rounds)
-            if new is None:
+            if contact is not None:
+                t_now = _tangential(contact, u)
+            update = next_state(contact_state, u, rounds, allow_slip=True)
+            if update is None:
                 break
-            contact_state = new
-            prepare(contact_state)
+            contact_state, slip_dir, slip_force, turn, changed = update
+            if changed:
+                prepare(contact_state, turn)
         K = solver_box["K"]
         solver = solver_box["solver"]
         solve_text = solver.text() + (f", {solver_box['count']} factorisations, {rounds} contact "
@@ -1643,9 +1787,14 @@ def solve_structural(jobs, settings, progress=None, cancelled=None, conditions=(
     bolt_results = [_bolt_check(bolt, u) for bolt in bolts] if not modal else []
     contact_results = []
     if contact is not None and not modal:
-        _new, gap, force = _contact_update(contact, contact_state, u)
+        gap, force = _contact_update(contact, contact_state, u)[1:3]
         contact_results = _contact_report(contact, contact_names, contact_state, gap, force, u,
-                                          preload_state)
+                                          preload_state, slip_force)
+        undecided = int(((flips >= FLIP_LIMIT) & (contact_state == SLIPPING)).sum())
+        if undecided:
+            notes.append(f"Friction: {undecided} contact point{'s' if undecided > 1 else ''} at the "
+                         "edge of a slipping zone kept switching between sticking and slipping; "
+                         "they are taken as slipping at the friction limit.")
 
     # surfaces for the 3-D view: the boundary facets of every body, quadratic facets split in four
     surface, bodies = {}, []
@@ -1694,9 +1843,13 @@ def solve_structural(jobs, settings, progress=None, cancelled=None, conditions=(
         summary.append(f"Bonded contact: {tie_count:,} nodes follow the surface of a touching part.")
     if contact is not None and modal:
         notes.append("Separating contact: natural frequencies take the touching parts as closed "
-                     "(pressed together; sliding freely along the surface where allowed).")
+                     "(pressed together and stuck where friction acts; sliding freely along the "
+                     "faces where set so).")
+    friction_any = contact is not None and bool(contact["friction"].any())
     for entry in contact_results:
-        text = (f"Contact '{entry['name']}' (separating): closed on {entry['closed_share']:.0%} of "
+        mu = entry["mu"]
+        kind = "no sliding" if entry["rough"] else f"friction μ {mu:g}" if mu else "sliding freely"
+        text = (f"Contact '{entry['name']}' (separating, {kind}): closed on {entry['closed_share']:.0%} of "
                 f"{entry['area_mm2']:.4g} mm² touching area")
         if entry["preload_share"] is not None:
             text += f" ({entry['preload_share']:.0%} with the bolt preload alone)"
@@ -1705,15 +1858,32 @@ def solve_structural(jobs, settings, progress=None, cancelled=None, conditions=(
         if entry["opening_max"] > 0.0:
             text += f", opens up to {entry['opening_max']:.3g} mm"
         if entry["sideways"] > 0.0:
-            text += f", force along the surface {entry['sideways']:.4g} N"
+            text += f", force along the faces {entry['sideways']:.4g} N"
+            if mu:
+                text += f" (friction holds up to {mu * max(entry['force'], 0.0):.4g} N)"
+        if entry["slip_share"] > 0.0:
+            text += (f", slips on {entry['slip_share']:.0%} of the area by up to "
+                     f"{entry['slip_max']:.3g} mm")
         summary.append(text)
-        if modal:
-            continue
-        if entry["sideways"] > 1e-6 and entry["sideways"] > BOLT_SLIP_FRICTION * max(entry["force"], 0.0):
+        if entry["rough"] and entry["sideways"] > 1e-6 and \
+                entry["sideways"] > BOLT_SLIP_FRICTION * max(entry["force"], 0.0):
             messages.append(f"⚠ Contact '{entry['name']}' (no sliding) carries {entry['sideways']:.4g} N "
                             f"along the faces, but friction (μ {BOLT_SLIP_FRICTION:g}) holds only about "
                             f"{BOLT_SLIP_FRICTION * max(entry['force'], 0.0):.4g} N at its pressing "
-                            f"force: the real joint would slip.")
+                            f"force: the real joint would slip (choose 'Separating, with friction' to "
+                            f"see where).")
+        if mu and entry["closed_share"] >= 0.005:
+            if entry["slip_share"] >= entry["closed_share"] - 0.005:
+                messages.append(
+                    f"⚠ Contact '{entry['name']}' slips as a whole: friction holds only "
+                    f"{mu * max(entry['force'], 0.0):.4g} N along the faces (μ {mu:g} × "
+                    f"{max(entry['force'], 0.0):.4g} N pressing force); the rest goes through " +
+                    ("the bolts, taken as fitting their holes — a real joint slips until the bolts "
+                     "bear on their holes" if bolts else "the supports") + ".")
+            elif entry["slip_share"] > 0.005:
+                messages.append(f"Contact '{entry['name']}' slips on {entry['slip_share']:.0%} of its "
+                                f"area (by up to {entry['slip_max']:.3g} mm; orange dots in the view); "
+                                "the rest sticks.")
         if entry["closed_share"] < 0.005:
             messages.append(f"⚠ Contact '{entry['name']}' opens fully: the parts no longer press on "
                             "each other there" + ("; the bolts carry the whole load" if bolts else "") +
@@ -1761,7 +1931,8 @@ def solve_structural(jobs, settings, progress=None, cancelled=None, conditions=(
                                 "its preload is gone" + ("." if contact is not None else
                                                          "; the joint would open (a bonded joint "
                                                          "cannot open: give the contact 'Separating')."))
-            if bolt["shear"] > BOLT_SLIP_FRICTION * max(bolt["force"], 0.0) and bolt["shear"] > 1e-6:
+            if not friction_any and bolt["shear"] > BOLT_SLIP_FRICTION * max(bolt["force"], 0.0) and \
+                    bolt["shear"] > 1e-6:
                 messages.append(f"Bolt '{bolt['name']}' carries {bolt['shear']:.4g} N across its axis: "
                                 f"friction would hold that only with about "
                                 f"{bolt['shear'] / BOLT_SLIP_FRICTION:.4g} N clamp force (μ "

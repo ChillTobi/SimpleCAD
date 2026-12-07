@@ -89,7 +89,7 @@ import ctypes
 import SimpleCAD as cad        # the running application (SimpleCAD.load_addon registers it)
 
 ADDON_TITLE = "Simulation"
-ADDON_VERSION = "2.9"           # add-on release, shown in SimpleCAD's Help → About
+ADDON_VERSION = "2.10"          # add-on release, shown in SimpleCAD's Help → About
 THERMAL_FORMAT = "simplecad-thermal-study"
 THERMAL_EXTENSION = ".thml"
 THERMAL_DEFAULT_NAME = "Untitled"
@@ -1119,10 +1119,82 @@ BOLT_SIZES = {"M2": (2.0, 0.4, 2.07), "M2.5": (2.5, 0.45, 3.39), "M3": (3.0, 0.5
               "M14": (14.0, 2.0, 115.0), "M16": (16.0, 2.0, 157.0), "M20": (20.0, 2.5, 245.0),
               "M24": (24.0, 3.0, 353.0)}
 # property classes: yield Rp0.2, tensile strength Rm (MPa), Young's modulus (MPa)
-BOLT_GRADES = {"4.6": (240.0, 400.0, 210000.0), "5.6": (300.0, 500.0, 210000.0),
+BOLT_GRADES = {"4.6": (240.0, 400.0, 210000.0), "4.8": (340.0, 420.0, 210000.0),
+               "5.6": (300.0, 500.0, 210000.0),
                "8.8": (640.0, 800.0, 210000.0), "10.9": (940.0, 1040.0, 210000.0),
                "12.9": (1100.0, 1220.0, 210000.0), "A2-70": (450.0, 700.0, 200000.0),
                "A4-80": (600.0, 800.0, 200000.0)}
+
+
+def study_bolts_from_screws(study, objects):
+    """Bolt conditions for the screws of the study made with SimpleCAD's Fastener tool
+    (Phase 7c-3). A screw is not meshed as a body: it becomes a Bolt (size and property class of
+    the screw, preload from its joint check) on the hole faces of the parts around it, and the
+    screw, its nut and washers are hidden so the solver leaves them out. Screws that already
+    have their Bolt are skipped. Returns (new conditions, names of the hidden parts, messages)."""
+    fasteners = []
+    for component in study["components"]:
+        found = cad.assembly_fastener(component, objects) if component.get("kind") == "project" else None
+        if found is not None:
+            fasteners.append((component, found))
+    names = {condition["name"] for condition in study["conditions"]}
+    added, hidden, messages = [], [], []
+    for component, (data, joint, seat, axis) in fasteners:
+        if data["kind"] not in cad.FASTENER_SCREWS:
+            continue
+        name = f"Bolt {component['name']}"
+        if name in names:
+            continue
+        if not component.get("visible", True):
+            continue
+        d, length = float(data["d"]), float(data["length"])
+        refs = []
+        for other in study["components"]:
+            if other is component or not other.get("visible", True) or \
+                    any(other is item[0] for item in fasteners):
+                continue
+            for body_index, body in enumerate(other["bodies"]):
+                if body.get("fused") or not len(body["triangles"]):
+                    continue
+                world = cad.assembly_world_vertices(other, body["vertices"])
+                rel = world - seat
+                along = rel @ axis
+                rho = np.linalg.norm(rel - np.outer(along, axis), axis=1)
+                T = np.asarray(body["triangles"], np.int64).reshape(-1, 3)
+                for face_index, face in enumerate(body["faces"]):
+                    tris = np.asarray(list(face.get("tris", ())), np.int64)
+                    if face.get("planar") or len(tris) < 6:
+                        continue
+                    ids = np.unique(T[tris])
+                    # a bore around the screw: it overlaps the shank and ends below the head
+                    if float(rho[ids].max()) <= 0.85 * d + 0.05 and float(rho[ids].min()) >= 0.3 * d \
+                            and float(along[ids].max()) > -length + 1e-6 and \
+                            float(along[ids].max()) < 0.6 * d:
+                        refs.append((other, body_index, face_index))
+        if len({id(other) for other, _b, _f in refs}) < 2:
+            messages.append(f"{component['name']}: no holes of two parts found around it "
+                            "(the screw must sit in the parts it holds): left as it is.")
+            continue
+        size = f"M{d:g}"
+        condition = condition_new("bolt", name)
+        if size in BOLT_SIZES:
+            condition["bolt_size"] = size
+        if data.get("grade") in BOLT_GRADES:
+            condition["bolt_grade"] = data["grade"]
+        condition["preload_auto"] = False
+        condition["preload_n"] = float(cad.joint_check(data, joint)["preload"])
+        for other, body_index, face_index in refs:
+            condition_toggle_face(condition, other, body_index, face_index)
+        study["conditions"].append(condition)
+        names.add(name)
+        added.append(condition)
+    if added or any(c["name"].startswith("Bolt ") for c in study["conditions"]):
+        for component, _found in fasteners:                 # screws, nuts, washers, inserts
+            if component.get("visible", True) and \
+                    (f"Bolt {component['name']}" in names or _found[0]["kind"] not in cad.FASTENER_SCREWS):
+                component["visible"] = False
+                hidden.append(component["name"])
+    return added, hidden, messages
 
 
 def condition_kinds(mode):
@@ -15892,7 +15964,32 @@ class ThermalDialog(QDialog):
             if mode == "structural" and kind in ("force", "bolt"):
                 self.condition_menu.addSeparator()
             self.condition_menu.addAction(f"{CONDITION_KINDS[kind][0]}", lambda k=kind: self._add_condition(k))
+        if mode == "structural":
+            action = self.condition_menu.addAction("Bolts from the screws", self._bolts_from_screws)
+            action.setToolTip("Every screw made with the Fastener tool becomes a Bolt with its size, "
+                              "class and the preload of its joint check; the screw itself is hidden "
+                              "and left out of the mesh")
+            self.condition_menu.setToolTipsVisible(True)
         self._update_condition_action(mode)
+
+    def _bolts_from_screws(self):
+        if self._worker is not None:
+            return
+        added, hidden, messages = study_bolts_from_screws(self.study, self._window.state["objects"])
+        if not added and not hidden:
+            self._set_status(" ".join(messages) or
+                             "No screws found: add parts made with the Fastener tool (placed in their "
+                             "holes) to the study, or add a Bolt and pick the hole faces yourself.")
+            return
+        self._rebuild_scene()
+        self._rebuild_tree()
+        if added:
+            self._select_condition(len(self.study["conditions"]) - 1)
+        self._changed()
+        text = f"{len(added)} bolt(s) from screws" if added else "No new bolts"
+        if hidden:
+            text += f"; hidden and left out of the mesh: {', '.join(hidden)}"
+        self._set_status(" · ".join([text] + messages))
 
     def _update_condition_action(self, mode):
         """Face Condition button: a support icon and the structural kinds in Structural studies,

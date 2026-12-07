@@ -84,7 +84,7 @@ ol.steps li{margin-bottom:6px}
 <div class="layout">
 
 <nav>
-  <div class="brand"><img src="../icons/cad_app_dark.png" alt=""><div><b>SimpleCAD</b><span>User documentation · v2.1b · Simulation 2.9</span></div></div>
+  <div class="brand"><img src="../icons/cad_app_dark.png" alt=""><div><b>SimpleCAD</b><span>User documentation · v2.1b · Simulation 2.10</span></div></div>
   <ol>
     <li><a href="#intro">Introduction</a></li>
     <li><a href="#install">Installation &amp; start</a></li>
@@ -94,7 +94,7 @@ ol.steps li{margin-bottom:6px}
     <li><a href="#sketcher">Sketcher</a>
       <ol><li><a href="#sk-plane">Starting a sketch</a></li><li><a href="#sk-modes">Modes</a></li><li><a href="#sk-draw">Drawing tools</a></li><li><a href="#sk-edit">Editing geometry</a></li><li><a href="#sk-group">Groups &amp; arrays</a></li><li><a href="#sk-constraints">Constraints</a></li><li><a href="#sk-references">References &amp; Sketch Explorer</a></li><li><a href="#sk-finish">Accepting a sketch</a></li></ol></li>
     <li><a href="#features">3-D features</a>
-      <ol><li><a href="#f-surface">Surface</a></li><li><a href="#f-cutsurface">Cut Surface</a></li><li><a href="#f-extrude">Extrusion</a></li><li><a href="#f-ring">Ring Extrusion</a></li><li><a href="#f-draft">Angle Extrusion</a></li><li><a href="#f-bridge">Bridge / Merge</a></li><li><a href="#f-chamfer">Chamfer &amp; Fillet</a></li><li><a href="#f-gear">Gear generator</a></li><li><a href="#f-thread">Thread generator</a></li><li><a href="#f-spring">Spring generator</a></li><li><a href="#f-pump">Water pump</a></li><li><a href="#f-measure">Measure</a></li></ol></li>
+      <ol><li><a href="#f-surface">Surface</a></li><li><a href="#f-cutsurface">Cut Surface</a></li><li><a href="#f-extrude">Extrusion</a></li><li><a href="#f-ring">Ring Extrusion</a></li><li><a href="#f-draft">Angle Extrusion</a></li><li><a href="#f-bridge">Bridge / Merge</a></li><li><a href="#f-chamfer">Chamfer &amp; Fillet</a></li><li><a href="#f-gear">Gear generator</a></li><li><a href="#f-thread">Thread generator</a></li><li><a href="#f-spring">Spring generator</a></li><li><a href="#f-fastener">Fasteners &amp; joint check</a></li><li><a href="#f-pump">Water pump</a></li><li><a href="#f-measure">Measure</a></li></ol></li>
     <li><a href="#manage">Managing objects</a></li>
     <li><a href="#io">Import &amp; export</a></li>
     <li><a href="#drawing">Technical Drawing</a></li>
@@ -405,6 +405,36 @@ python build.py --platform linux --venv</code></pre>
   <li>The part keeps its spring data in the project file. In the assembly's <a href="#mo-springs">Motion mode</a>, a spring can take over its rate, free length and shortest length (<i>Values of</i>).</li>
 </ul>
 
+<h3 id="f-fastener"><img src="../icons/fastener.png" alt="" width="24"> Fasteners &amp; joint check</h3>
+<p>The <b>Fastener</b> tool makes screws, nuts, washers and heat-set inserts in standard sizes from M2 to M24 (inserts to M10), as parts of their own. Screws carry a real thread with the pitch of the Thread tool (coarse or fine).</p>
+<div class="table-wrap"><table>
+<tr><th>Part</th><th>Standard</th><th>Notes</th></tr>
+<tr><td>Socket head cap screw</td><td>ISO 4762</td><td>thread length 2 d + 12 mm, to the head when shorter</td></tr>
+<tr><td>Hex head screw</td><td>ISO 4017</td><td>threaded to the head</td></tr>
+<tr><td>Countersunk screw</td><td>ISO 10642 (90°)</td><td>the length includes the head; M2, M2.5 and M24 follow its proportions</td></tr>
+<tr><td>Hex nut / washer</td><td>ISO 4032 / ISO 7089</td><td>the nut has a plain bore of the thread's core diameter</td></tr>
+<tr><td>Heat-set insert</td><td>typical sizes</td><td>the dialog names the hole it needs; check it against your inserts</td></tr>
+</table></div>
+<ol>
+  <li><b>Click the face of a hole</b> (or select the hole's Thread feature), then start the tool. Without a hole the part is made at the origin.</li>
+  <li><b>A threaded hole</b> sets size and pitch. The screw goes in from the open end; parts lying on top of the hole (their bores on the same axis) count as clamped, and the <b>length</b> is suggested from their thickness plus the thread engagement (1 × d in steel, 1.5 × d in aluminium, 2.5 × d in plastic), rounded up to a standard length and limited by the hole depth.</li>
+  <li><b>A plain through hole</b> takes the largest screw that passes it, with a <b>nut on the far side</b>; <i>Head on the other side</i> turns the joint round. <b>Washer</b> adds one under the head (and under the nut).</li>
+  <li>Property classes 4.8, 8.8, 10.9, 12.9 and A2-70; the dialog shows the proof and breaking load and warns when size, length or engagement do not fit the hole.</li>
+</ol>
+<p>Fasteners are normal solids: they appear in drawings and exports. Added to an <a href="#assembly">assembly</a> together with the part whose hole they sit in, they are put in their hole and aligned to it automatically.</p>
+<h4 id="f-joint">Joint check</h4>
+<p>Right-click a screw → <b>Joint check…</b> (or <i>Edit</i>; in the Assembly: <i>Fits and clearances → Screw joints</i>). It answers three questions: is the screw strong enough, does the joint stay tight, and what do the tightening torque and temperature do to it. Clamped thickness, engagement and materials are taken from the placement and can be changed; the settings are saved with the screw.</p>
+<ul>
+  <li><b>Torque and preload</b>: torque = K · d · preload, with the nut factor K (0.2 for dry steel; lower when oiled). Set a share of the proof load, a torque or a preload. The preload is shown as a range (±25 % by default), because friction makes it that uncertain; the torque at which the screw starts to yield is shown too.</li>
+  <li><b>Strength</b>: tension and the twist from tightening together against the yield strength, at the highest preload plus the screw's share of the outside load.</li>
+  <li><b>Thread stripping</b>: the force the engaged thread holds in the part's material (or the nut, or the plastic around an insert), and the engagement needed so the screw breaks before the thread strips. In plastic a heat-set insert is suggested when it is too short.</li>
+  <li><b>Tightness</b>: stiffness of the screw and of the clamped parts (pressure cone of 30°) gives the share of an outside load that goes into the screw, the clamp force left after settling, the load at which the joint opens, and the safety against slipping under a load across the screw.</li>
+  <li><b>Pressure under the head</b> against what the clamped material takes (a washer helps).</li>
+  <li><b>Temperature</b>: the preload change per kelvin from the different expansion of screw and parts, at the coldest and hottest temperature in use, with warnings for a joint that comes loose or a screw that overloads.</li>
+  <li><b>Report (PDF)</b>: one section per screw; the Assembly writes all screws into one report.</li>
+</ul>
+<div class="note">A simplified check after VDI 2230. Not included: fatigue under changing loads, creep of plastics (a warning reminds you), bending of the screw and loads off the screw axis. The strength of threads in printed parts depends strongly on the printer and the build direction; the values are typical ones. Checked against hand calculations and the textbook formula for the stiffness of clamped parts (Shigley, within 0.02 %).</div>
+
 <h3 id="f-pump"><img src="../icons/pump.png" alt="" width="24"> Water pump</h3>
 <p>The <b>Pump</b> tool builds a working centrifugal pump as separate bodies: housing, lid, impeller and, with a motor, a motor mount (plus a magnet rotor for a magnetic drive) or, with bearings, a bearing housing. They are placed side by side for printing, or assembled. The panel shows a live preview and a rough performance estimate. To change a generated pump later, use <i>Edit</i> on any of its parts.</p>
 <div class="table-wrap"><table>
@@ -508,6 +538,8 @@ python build.py --platform linux --venv</code></pre>
   <li><b>Update Selected / Update All</b> <img src="../icons/update_all.png" alt="" width="18">: re-reads parts whose source changed (marked <i>outdated</i>). Placement, colour and transparency are kept; bodies added to the source since (e.g. a new extrusion) take the colour and transparency set for the part.</li>
   <li><b>Cut Surface</b>: cuts the whole assembly at a movable plane. <i>Apply</i> makes the cut permanent, optionally splitting each object into <i>part 1 / part 2</i>.</li>
   <li><b>Measure</b> is available here as well.</li>
+  <li><b>Fits and clearances</b> <img src="../icons/fit_check.png" alt="" width="18">: fits of shafts in bores, the smallest gaps between parts, and <b>Screw joints</b> — every screw made with the <a href="#f-fastener">Fastener tool</a> with its preload, torque and safety factors; a double-click opens its <a href="#f-joint">joint check</a>, <i>Report (PDF)</i> writes all of them.</li>
+  <li><b>Fasteners</b> placed in a hole follow their part: when both are added, screw, nut and washers are put in the hole and aligned to it.</li>
   <li><b>Export</b>: the ticked parts as one STEP or STL file.</li>
   <li><b>Saving</b>: assemblies of project parts are stored inside the project as an "Assembly N" entry. <i>Save As</i> writes a <code>.asby</code> file.</li>
 </ul>
@@ -1032,7 +1064,7 @@ python build.py --platform linux --venv</code></pre>
 <tr><td>Prescribed displacement</td><td>X, Y, Z in mm, each ticked or free</td><td>Moves the faces by the given distance along the ticked world directions; they are free along the unticked ones. Zero holds them like a support. Its reaction is the force it takes, e.g. how hard a part must be pressed to bend it by 0.5 mm. Counts as a support.</td></tr>
 <tr><td>Remote load</td><td>force Fx, Fy, Fz in N, moment Mx, My, Mz in N·m, the point (centre of the faces or X, Y, Z in mm)</td><td>A force and a moment at a point away from the faces, e.g. a load on a lever or an arm. They are spread over the faces so that the total force and moment are exactly these, while the faces stay free to deform (like an RBE3 element). A force at a point beyond the faces also bends them by its lever arm. With <b>Rigid connection</b> the faces keep their shape and move and turn with the point, as if a stiff bracket or a welded-on arm carried the load; the messages then give how far the point moves and turns.</td></tr>
 <tr><td>Rotation</td><td>speed in rpm</td><td>The whole parts of the picked faces spin: each part is pulled outwards by its own mass (ρ ω² r). The axis is the axis of the picked faces: pick the bore or shaft face of each turning part; the panel shows the axis it found. Needs the density; static only.</td></tr>
-<tr><td>Bolt</td><td>size M2–M24, grade 4.6–12.9 or A2-70 / A4-80, preload (usual 70 % of the yield load, or your own)</td><td>A bolt between two parts: pick the hole in the part under the head and the hole (or thread) in the part at the nut end. The faces are grouped along the bolt axis; the first group is one end, the last the other. The bolt is tightened to its preload first, then the loads act on top (like a locked pretension). A preload needs a part clamped between the ends; a preload of 0 makes a plain connection.</td></tr>
+<tr><td>Bolt</td><td>size M2–M24, grade 4.6, 4.8, 5.6–12.9 or A2-70 / A4-80, preload (usual 70 % of the yield load, or your own)</td><td>A bolt between two parts: pick the hole in the part under the head and the hole (or thread) in the part at the nut end. The faces are grouped along the bolt axis; the first group is one end, the last the other. The bolt is tightened to its preload first, then the loads act on top (like a locked pretension). A preload needs a part clamped between the ends; a preload of 0 makes a plain connection. <b>Face Condition → Bolts from the screws</b> does this for every screw made with the <a href="#f-fastener">Fastener tool</a>: a Bolt with the screw's size and class and the preload of its joint check on the holes around it; the screw, its nut and washers are hidden, so they are not meshed.</td></tr>
 </table></div>
 <p>Arrows in the view show the loads, the bolts and the rotation axis; with a static result also the force at every support (<b>R</b>) and the bolt forces. <b>Load and reaction arrows</b> in the results switches them off.</p>
 <p>Faces without a condition are free. Bodies that touch are <b>bonded</b>: the nodes of one body that lie on another body's surface follow that surface. Every body must be held, directly or through bonded neighbours; for a static run the supports must also stop it from turning (e.g. a single sliding support is not enough).</p>

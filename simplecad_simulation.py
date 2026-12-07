@@ -21,8 +21,10 @@ Solver "Conduction (FEM)":
     the through-plane axis is the thinnest extent of the body.
   * exposed faces lose heat by convection (natural-convection correlations for vertical,
     upward- and downward-facing surfaces with gravity along -Z, or a fixed h; moving air
-    from a fan belongs to the Airflow solver) and by radiation to the ambient. Air enclosed in a housing conducts heat as
-    still air. Face conditions: fixed temperature, heat flux, own convection, insulated.
+    from a fan belongs to the Airflow solver) and by radiation: to the ambient by the share
+    of it a face sees, and between the faces that see each other (also inside a closed
+    housing). The natural convection of air enclosed in a housing is estimated as a higher
+    conductivity. Face conditions: fixed temperature, heat flux, own convection, insulated.
   * steady state by Picard iteration over the non-linear surface terms, transient by implicit
     Euler; each linear system is solved by conjugate gradients with a two-level preconditioner.
 
@@ -4506,6 +4508,25 @@ def _voxel_owner(bodies, settings, step, messages):
 
 SKY_RINGS, SKY_SPOKES = 3, 8     # rays per face: rings of equal radiated share × directions around
 RADIATION_PATCHES = 150000       # Conduction: above so many radiating faces they go in patches
+# Conduction: natural convection of the air enclosed in a housing, as a better conductivity
+# k · (1 + CAVITY_MIXING · x² / (x + CAVITY_ONSET)) with x = l² · √(g·β·G) / a: l is the distance
+# to the nearest wall, G the temperature gradient that drives the air (see solve_thermal), a the
+# thermal diffusivity (x² is the Rayleigh number of the air up to the wall, times Pr). 0 = still
+# air. The onset keeps the air in a gap of a few millimetres nearly still, as it really is
+# (at most 0.15 above pure conduction up to Ra 10³ across the gap). The constant is fitted to
+# closed housings with a heated board solved by the Airflow solver (hot spot within 4 K, as
+# far as those results move with their grid; the board 3 K warmer). Heat then spreads from a
+# small hot part about as it should; between a warm and a cold wall that face each other
+# across an empty cavity the air carries about a third less than it really does (Nu 1.5 /
+# 2.7 / 5.5 at Ra 10⁴ / 10⁵ / 10⁶ instead of 2.1 / 4.3 / 8.6; more would cool a small part
+# in a housing too well).
+# Below CAVITY_CALM K/m the effect fades out in proportion to the gradient. Of a newly found
+# conductivity the surface iteration takes over the share CAVITY_RELAX (it would overshoot
+# otherwise: more conductivity → less gradient → less conductivity)
+CAVITY_MIXING = 1.5
+CAVITY_ONSET = 10.0
+CAVITY_CALM = 1.0
+CAVITY_RELAX = 0.75
 
 
 def _cast_rays(blocked, edges, cells, direction, step):
@@ -4831,8 +4852,9 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                 bodies.append(bath)
             air_index = new_air
     if cavity_cells:
-        messages.append(f"Air enclosed in a housing ({cavity_cells * h_mm ** 3 / 1000.0:.4g} cm³) "
-                        "conducts heat as still air (no airflow in Conduction mode).")
+        messages.append(f"Air enclosed in a housing ({cavity_cells * h_mm ** 3 / 1000.0:.4g} cm³): "
+                        "its natural convection is estimated from the temperatures (no air flow "
+                        "is solved in Conduction mode).")
     I, J, K = np.nonzero(owner >= 0)
     element_body = owner[I, J, K].astype(np.int64)
     n_elements = len(I)
@@ -5017,24 +5039,49 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
     # re-assembled with the conductivity at their mean temperature (the rest stays as it is)
     k_tabled = [index for index, body in enumerate(bodies) if body["k_curve"] is not None and
                 body["cells"]]
-    dynamic = bool(k_tabled) or bool(film_groups)     # elements re-assembled during the run
+    # enclosed air: where it is warmer below or beside than above, it moves and carries heat.
+    # No flow is solved here; the air conducts better instead, by a mixing length (see
+    # CAVITY_MIXING): k_eff = k · (1 + c · x² / (x + x₀)), x = l² · √(g·β·G) / a with the
+    # distance l to the nearest wall. G = D² / (D + S + CAVITY_CALM): D is the gradient that
+    # drives the air (sideways, and upwards where it is warmer below), S the one that holds it
+    # still (warmer above)
+    cavity_air = np.nonzero(element_body == air_index)[0] if CAVITY_MIXING > 0 else np.zeros(0, np.int64)
+    dynamic = bool(k_tabled) or bool(film_groups) or bool(len(cavity_air))   # re-assembled in the run
     if dynamic:
         film_elements = [np.concatenate([np.r_[a, b] for a, b, _axis in parts])
                          for parts in film_groups.values()]
         tab_elements = np.unique(np.concatenate([np.nonzero(np.isin(element_body, k_tabled))[0]]
-                                                + film_elements))
+                                                + film_elements + [cavity_air]))
         tab_body = element_body[tab_elements]
         tab_corners = np.ascontiguousarray(conn[tab_elements].T)
         data_static = data_k - matrix_data(nodal_values(tab_elements, k_element[tab_elements],
                                                         corners=tab_corners))
+        tab_air = np.nonzero(tab_body == air_index)[0] if len(cavity_air) else np.zeros(0, np.int64)
+        if len(tab_air):
+            air_corners = tab_corners[:, tab_air]
+            elements = tab_elements[tab_air]
+            wall = (ndi.distance_transform_edt(owner == air_index)[I[elements], J[elements], K[elements]]
+                    - 0.5) * h
+            air_reach = wall ** 2 * AIR_DENSITY * AIR_HEAT_CAPACITY / AIR_CONDUCTIVITY   # l² / a
+            high = [np.nonzero(_CORNERS[:, axis] == 1)[0] for axis in range(3)]
+            low = [np.nonzero(_CORNERS[:, axis] == 0)[0] for axis in range(3)]
+            del elements, wall
 
     def tabled_ratio(T):
-        """k / k(20 °C) of the elements with a k(T) table at the nodal temperatures T."""
+        """k / k(20 °C) of the re-assembled elements at the nodal temperatures T: those with a
+        k(T) table, and the enclosed air."""
         t_element = T[tab_corners].mean(0)
         ratio = np.ones(len(tab_elements))
         for index in k_tabled:
             mask = tab_body == index
             ratio[mask] = _curve_factor(bodies[index]["k_curve"], t_element[mask])
+        if len(tab_air):
+            t = T[air_corners]
+            slope = [(t[high[axis]].mean(0) - t[low[axis]].mean(0)) / h for axis in range(3)]
+            driving = np.sqrt(slope[0] ** 2 + slope[1] ** 2 + np.minimum(slope[2], 0.0) ** 2)
+            driving = driving ** 2 / (driving + np.maximum(slope[2], 0.0) + CAVITY_CALM)
+            moved = air_reach * np.sqrt(GRAVITY * driving / (t.mean(0) + 273.15))
+            ratio[tab_air] = 1.0 + CAVITY_MIXING * moved ** 2 / (moved + CAVITY_ONSET)
         return ratio
 
     def assemble_k(ratio):
@@ -5717,7 +5764,7 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
 
     liquids_present = bool(liquid_records) or bool(film_groups)
     nonlinear = settings["convection"] != "fixed" or settings["radiation"] or bool(k_tabled) or \
-        liquids_present
+        liquids_present or bool(len(cavity_air))
     cg_total, solver_short, q_stored = 0, False, 0.0
     flux_now = flux_steady
     factors = None
@@ -5761,7 +5808,12 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                 radiation_c = (1.0 - relaxation) * radiation_c + relaxation * radiation
             if dynamic:
                 ratio = tabled_ratio(T)
-                ratio_c = ratio if ratio_c is None else (1.0 - relaxation) * ratio_c + relaxation * ratio
+                if ratio_c is None:
+                    ratio_c = ratio
+                else:
+                    weight = np.full(len(ratio), relaxation)
+                    weight[tab_air] *= CAVITY_RELAX
+                    ratio_c = ratio_c ** (1.0 - weight) * ratio ** weight     # all ratios > 0
                 assemble_k(ratio_c)
             data, rhs = constrain(*system(convection_c * face_area, radiation_c * face_area,
                                           base_load))
@@ -6426,7 +6478,7 @@ FLOW_MASS_TOLERANCE = 1e-4    # converged: mass residual, temperature change and
 FLOW_DT_TOLERANCE = 2e-5      # temperature change per iteration, share of the temperature span
 FLOW_VELOCITY_TOLERANCE = 2e-4    # velocity change per iteration, share of the top speed
 FLOW_BALANCE_TOLERANCE = 0.005
-FLOW_STEADY_PARTS = 0.003     # with a fan or inlet: change of the parts over 50 iterations, share of the span
+FLOW_STEADY_PARTS = 0.003     # fan, inlet or closed housing: change of the parts over 50 iterations, share of the span
 MIXING_KAPPA = 0.41
 
 
@@ -8622,9 +8674,10 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
                 converged = True
                 break
             # a fan or an inlet: the wake behind the parts keeps moving a little and the
-            # residuals never drop all the way. Settled as well once the parts have changed by
-            # less than FLOW_STEADY_PARTS of the temperature span over 50 iterations
-            if forced and iteration % 25 == 0:
+            # residuals never drop all the way; so does the air that circulates in a closed
+            # housing. Settled as well once the parts have changed by less than
+            # FLOW_STEADY_PARTS of the temperature span over 50 iterations
+            if (forced or cavities) and iteration % 25 == 0:
                 snapshots.append(T[watched].copy())
                 del snapshots[:-3]
                 if len(snapshots) == 3 and iteration >= 100 and settled and \
@@ -13950,7 +14003,7 @@ class ThermalDialog(QDialog):
         self._conduction_rows += [self.cb_convection, put(self.cb_convection, "Convection:")]
         self.sp_h = _spin(0.0, 100000.0, " W/m²K", 1.0, decimals=2)
         self._h_rows = [self.sp_h, put(self.sp_h, "h:")]
-        self.chk_radiation = QCheckBox("Radiation to the surroundings")
+        self.chk_radiation = QCheckBox("Radiation to the surroundings and between parts")
         put(self.chk_radiation, span=True)
         self.lbl_environment_hint = _hint("")
         put(self.lbl_environment_hint, span=True)
@@ -17490,9 +17543,10 @@ class ThermalDialog(QDialog):
             show(self._wall_rows, airflow and "wall_fixed" in sides)
             self.lbl_environment_hint.setText(
                 "Gravity points along −Z. The air is simulated in a box around the parts (Air "
-                "domain); radiation goes from the outer surfaces to the ambient." if airflow else
+                "domain); the surfaces radiate to the ambient and to each other." if airflow else
                 "Gravity points along −Z. Surfaces that do not touch another body exchange heat "
-                "with the ambient air; air enclosed in a housing conducts as still air.")
+                "with the ambient air and radiate to the ambient and to each other; the air "
+                "movement inside a closed housing is estimated.")
         finally:
             self._loading = False
 
@@ -18860,7 +18914,8 @@ class ThermalDialog(QDialog):
         else:
             rows.append(("Convection", {"natural": "Natural convection (correlations)",
                                         "fixed": f"Fixed h = {settings['h']:g} W/m²K"}[settings["convection"]]))
-        rows.append(("Radiation", "to the surroundings" if settings["radiation"] else "off"))
+        rows.append(("Radiation", "to the surroundings and between parts" if settings["radiation"]
+                     else "off"))
         if result is not None:
             rows.append(("Mesh", result["summary"][0].split(": ", 1)[-1]))
         out.append(table(["Item", "Value"], rows, numeric_from=9, widths=[24, 76]))

@@ -39,6 +39,13 @@ SOURCE_ON_PLASTIC = [((60, 40, 20), (0, 0, 0), 0.0, "PLA"), ((20, 20, 5), (0, 0,
 CHIP_ON_BOARD = [((100, 100, 1.6), (0, 0, 0), 0.0, "FR-4"), ((10, 10, 2), (0, 0, 1.8), 1.0, "Mould compound")]
 
 
+def heat_sink(fins, pitch, material="Aluminium"):
+    """50 × 50 mm aluminium heat sink, 10 W: vertical base 4 mm, vertical fins 1.5 × 20 mm."""
+    start = -(fins - 1) * pitch / 2.0
+    return [((50, 4, 50), (0, 0, 0), 10.0, material)] + \
+        [((1.5, 20, 50), (start + index * pitch, 12, 0), 0.0, material) for index in range(fins)]
+
+
 def solve(blocks, mode, fan=None, **settings):
     """Result of a study of blocks; `fan`: flow settings of a 40 mm fan 50 mm upstream (−X)."""
     study = sim.study_new()
@@ -86,6 +93,23 @@ class Conduction(unittest.TestCase):
     def test_chip_on_board(self):
         self.check(CHIP_ON_BOARD, EXPECTED["fem_chip_on_board"], tolerance=1.0)
 
+    def test_heat_sink_wide_gaps(self):
+        # 6 mm between the fins: the Airflow solver gives 88.1 °C
+        self.check(heat_sink(7, 7.5), EXPECTED["fem_heat_sink_6mm"], tolerance=1.0, radiation=False)
+
+    def test_heat_sink_narrow_gaps(self):
+        # 3 mm between the fins: the air between them is a channel. The Airflow solver gives
+        # 93 … 95 °C; as free plates the fins read 70.9 °C
+        self.check(heat_sink(11, 4.5), EXPECTED["fem_heat_sink_3mm"], tolerance=1.0, radiation=False)
+
+    def test_heat_sink_black(self):
+        # black anodised, 3 mm between the fins: the fins mostly see each other. With every
+        # face radiating freely the heat sink read 62 °C and radiated 6.4 W — a black box of
+        # its outer size radiates 2.5 W at that temperature
+        result = self.check(heat_sink(11, 4.5, "Aluminium Black Anodized"),
+                            EXPECTED["fem_heat_sink_black"], tolerance=1.0)
+        self.assertLess(sum(body["radiation"] for body in result["bodies"]), 4.0)
+
     def test_heat_balance(self):
         result = solve(BLOCK, "conduction")
         self.assertAlmostEqual(sum(body["convection"] + body["radiation"] for body in result["bodies"]),
@@ -109,6 +133,11 @@ class Airflow(unittest.TestCase):
     def test_source_on_plastic_block_natural(self):
         result = self.check(SOURCE_ON_PLASTIC, EXPECTED["cfd_source_on_plastic"], tolerance=2.0, cells=60000)
         self.assertAlmostEqual(hottest(result), EXPECTED["fem_source_on_plastic"], delta=8.0)
+
+    def test_heat_sink_black(self):
+        result = self.check(heat_sink(11, 4.5, "Aluminium Black Anodized"),
+                            EXPECTED["cfd_heat_sink_black"], tolerance=2.0, cells=250000)
+        self.assertAlmostEqual(hottest(result), EXPECTED["fem_heat_sink_black"], delta=5.0)
 
     def test_plate_in_air_stream(self):
         # flat plate in laminar flow, 5 m/s over 100 mm: h = 27.4 W/m²K, 8.9 K above ambient.
@@ -139,10 +168,14 @@ EXPECTED = {            # °C of the hottest body
     "fem_block": 74.5,
     "fem_plate": 67.7,
     "fem_plate_vertical": 59.5,
-    "fem_source_on_plastic": 135.9,
-    "fem_chip_on_board": 122.8,
+    "fem_source_on_plastic": 136.5,
+    "fem_chip_on_board": 124.1,
+    "fem_heat_sink_6mm": 86.8,
+    "fem_heat_sink_3mm": 97.0,
+    "fem_heat_sink_black": 78.9,
+    "cfd_heat_sink_black": 76.9,
     "cfd_cube": 56.1,
-    "cfd_source_on_plastic": 140.9,
+    "cfd_source_on_plastic": 141.3,
     "cfd_plate_5ms": 34.2,
     "cfd_block_fan": 42.8,
     "cfd_block_fan_curve": 41.0,

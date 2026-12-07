@@ -4505,19 +4505,24 @@ def _voxel_owner(bodies, settings, step, messages):
 
 
 SKY_RINGS, SKY_SPOKES = 3, 8     # rays per face: rings of equal radiated share × directions around
-SKY_FREE = 0.8                    # view of the surroundings from which a face counts as free
+RADIATION_PATCHES = 150000       # Conduction: above so many radiating faces they go in patches
 
 
-def _sky_view(blocked, edges, cells, direction, step):
-    """Share of the radiation of exposed cell faces that reaches the surroundings (0 … 1): rays
-    over the half space in front of every face, marched in steps of `step` through the grid
-    (`blocked`: solid cells, `edges`: cell faces per axis, `cells`: (I, J, K) of the solid cell
-    behind every face, `direction`: 2 · axis + (1 for the + side)). A ray that leaves the box
-    around the solid cells has reached the surroundings."""
+def _cast_rays(blocked, edges, cells, direction, step):
+    """Rays over the half space in front of cell faces, marched in steps of `step` through the
+    grid (`blocked`: solid cells, `edges`: cell faces per axis, `cells`: (I, J, K) of the solid
+    cell behind every face, `direction`: 2 · axis + (1 for the + side)); SKY_RINGS × SKY_SPOKES
+    rays per face, each with the same share of the radiation of a diffuse emitter. A ray that
+    leaves the box around the solid cells has reached the surroundings. Returns the share of
+    the rays of every face that get there and, for the rays that end on a solid cell: the face
+    they come from, the flat index of that cell and the sides (direction codes) through which
+    the ray may have entered it, the most likely first."""
     solid_index = np.nonzero(blocked)
     view = np.ones(len(direction))
+    source, target, sides = [], [], []
+    none = (view, np.zeros(0, np.int64), np.zeros(0, np.int64), np.zeros((0, 3), np.int64))
     if not len(direction) or not len(solid_index[0]):
-        return view
+        return none
     low = np.array([edges[a][solid_index[a].min()] for a in range(3)])
     high = np.array([edges[a][solid_index[a].max() + 1] for a in range(3)])
     centre = [0.5 * (np.asarray(edges[a])[1:] + np.asarray(edges[a])[:-1]) for a in range(3)]
@@ -4539,6 +4544,8 @@ def _sky_view(blocked, edges, cells, direction, step):
                 angle = 2.0 * math.pi * (spoke + 0.5 * (ring % 2)) / SKY_SPOKES
                 ray = np.zeros(3)
                 ray[axis], ray[t1], ray[t2] = sign * cosine, sine * math.cos(angle), sine * math.sin(angle)
+                entered = np.array([2 * a + (0 if ray[a] > 0 else 1)
+                                    for a in np.argsort(-np.abs(ray), kind="stable")])
                 alive = np.arange(len(members))
                 position = origin.copy()
                 for _ in range(limit):
@@ -4550,18 +4557,98 @@ def _sky_view(blocked, edges, cells, direction, step):
                         break
                     index = tuple(np.searchsorted(edges[a], position[:, a], "right") - 1 for a in range(3))
                     open_cell = ~blocked[index]
+                    if not open_cell.all():
+                        met = ~open_cell
+                        source.append(members[alive[met]])
+                        target.append(np.ravel_multi_index(tuple(i[met] for i in index), blocked.shape))
+                        sides.append(np.broadcast_to(entered, (int(met.sum()), 3)))
                     alive, position = alive[open_cell], position[open_cell]
         view[members] = free / (SKY_RINGS * SKY_SPOKES)
-    return view
+    if not source:
+        return none
+    return view, np.concatenate(source), np.concatenate(target), np.concatenate(sides)
 
 
 def _cavity_emissivity(emissivity, view):
     """Emissivity of a face towards the surroundings when only the share `view` of its
     radiation gets there and the rest meets surfaces about as warm (the fins of a heat sink):
-    ε·F / (1 − (1 − ε)·(1 − F)), a grey cavity. A view above SKY_FREE counts as free — the
-    steps of a slanted or curved voxel surface hide a little of the sky from each other."""
-    view = np.minimum(view / SKY_FREE, 1.0)
+    ε·F / (1 − (1 − ε)·(1 − F)), a grey cavity."""
     return emissivity * view / np.maximum(1.0 - (1.0 - emissivity) * (1.0 - view), 1e-12)
+
+
+def _radiation_exchange(blocked, edges, cells, direction, area, emissivity, body, step,
+                        stairs=None, block=1):
+    """Radiation of the cell faces of the parts: to the surroundings by the share of them a
+    face sees, and between the faces that see each other. Rays (see _cast_rays) find both; a
+    ray that ends on another face makes the two exchange σ·g·(T₁⁴ − T₂⁴) with
+    g = ½ · area / rays / (1/ε₁ + 1/ε₂ − 1) — the half because the rays of the other face find
+    the same pair again, the emissivities as between two facing plates (exact there, and with
+    the grey cavity towards the surroundings also for two plates with open sides) — and never
+    more than the emissivity leaves for what goes to the surroundings.
+    `stairs`: area of the real surface over that of the cell faces (≤ 1, per face) where the
+    areas given are already scaled to the real surface — the steps of a slanted or curved
+    surface hide that share of the view from each other. With `block` > 1 the faces of a body
+    that look the same way are taken together in patches of block × block cells (one set of
+    rays from the middle of each patch). Returns (emissivity towards the surroundings per
+    face, patch of every face, (patch a, patch b, g in m²))."""
+    n = len(direction)
+    shape = blocked.shape
+    key = np.ravel_multi_index(cells, shape) * 6 + direction
+    if block > 1:
+        coarse_shape = tuple(-(-size // block) for size in shape)
+        coarse = np.ravel_multi_index(tuple(c // block for c in cells), coarse_shape)
+        _unique, patch = np.unique((coarse * 6 + direction) * (int(body.max()) + 1) + body,
+                                   return_inverse=True)
+        count = np.bincount(patch)
+        distance = sum((cells[a] - (np.bincount(patch, cells[a]) / count)[patch]) ** 2
+                       for a in range(3))
+        middle = np.lexsort((distance, patch))[np.r_[0, np.cumsum(count)[:-1]]]
+    else:
+        patch = middle = np.arange(n)
+    patches = len(middle)
+    view, source, target, sides = _cast_rays(blocked, edges, tuple(c[middle] for c in cells),
+                                             direction[middle], step)
+    patch_area = np.bincount(patch, area, patches)
+    weight = area / np.maximum(patch_area, 1e-30)[patch]
+    stairs = np.ones(patches) if stairs is None else np.bincount(patch, weight * stairs, patches)
+    patch_emissivity = np.bincount(patch, weight * emissivity, patches)
+    seen = np.minimum(view / stairs, 1.0)          # view of the surroundings of the real surface
+    sky = _cavity_emissivity(emissivity, seen[patch])
+    none = (sky, patch, (np.zeros(0, np.int64), np.zeros(0, np.int64), np.zeros(0)))
+    if not len(source):
+        return none
+    # the face a ray ends on: that of the cell it met, on the side it came in through
+    order = np.argsort(key)
+    sorted_key = key[order]
+    face = np.full(len(source), -1, np.int64)
+    for column in range(3):
+        todo = np.nonzero(face < 0)[0]
+        wanted = target[todo] * 6 + sides[todo, column]
+        slot = np.minimum(np.searchsorted(sorted_key, wanted), n - 1)
+        found = sorted_key[slot] == wanted
+        face[todo[found]] = order[slot[found]]
+    met = face >= 0
+    a, b = source[met], patch[face[met]]
+    both = (patch_emissivity[a] > 0) & (patch_emissivity[b] > 0)
+    a, b = a[both], b[both]
+    if not len(a):
+        return none
+    rays = SKY_RINGS * SKY_SPOKES
+    # a few rays end on a cell edge with no face behind it: the others stand in for them
+    found = (np.bincount(source, minlength=patches) /
+             np.maximum(np.bincount(source[met], minlength=patches), 1))[a]
+    pair = found / (1.0 / patch_emissivity[a] + 1.0 / patch_emissivity[b] - 1.0)
+    # what does not go to the surroundings is left for the other faces; of the rays that end
+    # on a face, the share 1 − stairs only met the next step of the own surface
+    left = stairs * (patch_emissivity - _cavity_emissivity(patch_emissivity, seen))
+    others = np.bincount(a, pair, patches) / rays * np.maximum(stairs - view, 0.0) / \
+        np.maximum(1.0 - view, 1e-12)
+    share = np.where(left > 1e-12, np.minimum(1.0, left / np.maximum(others, 1e-30)), 0.0)
+    g = 0.5 * (patch_area / stairs)[a] / rays * pair * share[a]
+    keep = (a != b) & (g > 0)
+    low, high, g = np.minimum(a, b)[keep], np.maximum(a, b)[keep], g[keep]
+    pairs, where = np.unique(low * patches + high, return_inverse=True)
+    return sky, patch, (pairs // patches, pairs % patches, np.bincount(where, g, len(pairs)))
 
 
 def _facing_gaps(owner, cells, direction, h):
@@ -5032,6 +5119,7 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
     # exposed faces (towards outside air)
     padded = np.pad(owner, 1, constant_values=-1)
     face_element, face_dir = [], []
+    inner_element, inner_dir = [], []          # faces towards enclosed air: they only radiate
     stair_area = np.zeros(air_index + 1)
     for direction in range(6):
         axis, side = divmod(direction, 2)
@@ -5040,7 +5128,10 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
         stair_area += np.bincount(element_body[neighbour != element_body], minlength=air_index + 1)
         exposed = np.nonzero(neighbour == -1)[0]
         face_element.append(exposed); face_dir.append(np.full(len(exposed), direction))
+        inner = np.nonzero((neighbour == air_index) & (element_body != air_index))[0]
+        inner_element.append(inner); inner_dir.append(np.full(len(inner), direction))
     del padded
+    inner_element, inner_dir = np.concatenate(inner_element), np.concatenate(inner_dir)
     face_element = np.concatenate(face_element)
     face_dir = np.concatenate(face_dir)
     # vertical faces that look at another surface (the fins of a heat sink, a board next to a
@@ -5095,12 +5186,6 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                                  for e in group_extent] + [1.0])
     air_length = np.where(orientation == 0, group_vertical[face_body], group_horizontal[face_body])
     face_emissivity = np.array([body["emissivity"] for body in bodies] + [0.0])[face_body]
-    if settings["radiation"]:
-        # faces that mostly see other parts (between fins, inside a housing with openings)
-        # radiate less to the surroundings
-        face_emissivity = _cavity_emissivity(face_emissivity, _sky_view(
-            owner >= 0, [np.arange(n + 1, dtype=float) for n in owner.shape],
-            (I[face_element], J[face_element], K[face_element]), face_dir, 1.0))
     exposed_area = np.bincount(face_body, face_area, air_index + 1)
     if exposed_area.sum() <= 0:
         raise ThermalError("No surface is exposed to the air.")
@@ -5320,6 +5405,67 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
 
     evaporation_h = np.zeros(n_faces)
 
+    # radiation: every face radiates to the surroundings by the share of them it sees (less
+    # between fins, next to a wall); the rest of its view meets other faces, and the two
+    # exchange heat — also the faces inside a closed housing (the board and the housing
+    # walls), which see nothing else. The exchange joins nodes far apart, so it stays beside
+    # the sparse matrix as Mᵀ·L·M: M averages the nodes of every patch of faces, L holds the
+    # linearised radiation between the patches
+    exchange = None
+    if settings["radiation"]:
+        rad_element = np.r_[face_element, inner_element]
+        rad_dir = np.r_[face_dir, inner_dir]
+        rad_body = element_body[rad_element]
+        rad_area = np.r_[face_area, h * h * correction[element_body[inner_element]]]
+        rad_emissivity = np.array([body["emissivity"] for body in bodies] + [0.0])[rad_body]
+        rad_emissivity[:n_faces][no_exchange | liquid_faces] = 0.0
+        block = max(1, int(math.ceil(math.sqrt(len(rad_element) / RADIATION_PATCHES))))
+        sky, patch, (pair_a, pair_b, pair_g) = _radiation_exchange(
+            (owner >= 0) & (owner != air_index), [np.arange(n + 1, dtype=float) for n in owner.shape],
+            (I[rad_element], J[rad_element], K[rad_element]), rad_dir, rad_area, rad_emissivity,
+            rad_body, 1.0, stairs=np.minimum(correction[rad_body], 1.0), block=block)
+        face_emissivity = sky[:n_faces]
+        if len(pair_g):
+            patches = int(patch.max()) + 1
+            share = rad_area / np.bincount(patch, rad_area, patches)[patch]
+            rad_nodes = conn[rad_element[:, None], face_corners[rad_dir]]
+            mean = sp.csr_matrix((np.repeat(share / 4.0, 4), (np.repeat(patch, 4), rad_nodes.ravel())),
+                                 shape=(patches, n_nodes))
+            mean.sum_duplicates()
+            free = mean.copy()
+            free.data[np.isin(free.indices, fixed_nodes)] = 0.0       # held nodes take no part
+            between = sp.csr_matrix((np.arange(1.0, 2 * len(pair_g) + 1.0),
+                                     (np.r_[pair_a, pair_b], np.r_[pair_b, pair_a])),
+                                    shape=(patches, patches))
+            patch_body = np.zeros(patches, np.int64)
+            patch_body[patch] = rad_body
+            exchange = {"mean": mean, "free": free, "square": free.multiply(free).T.tocsr(),
+                        "a": pair_a, "b": pair_b, "g": pair_g, "between": between,
+                        "slots": between.data.astype(np.int64) - 1, "G": None,
+                        "diagonal": np.zeros(patches), "nodal": np.zeros(n_nodes),
+                        "body": patch_body, "coarse": None}
+        del rad_element, rad_dir, rad_body, rad_area, rad_emissivity, sky, patch
+
+    def update_exchange(T, relax=1.0):
+        """The radiation between the patches, linearised at the nodal temperatures T."""
+        if exchange is None:
+            return
+        tk = exchange["mean"] @ T + 273.15
+        a, b = exchange["a"], exchange["b"]
+        new = STEFAN_BOLTZMANN * exchange["g"] * (tk[a] ** 2 + tk[b] ** 2) * (tk[a] + tk[b])
+        if exchange["G"] is not None and relax < 1.0:
+            new = (1.0 - relax) * exchange["G"] + relax * new
+        exchange["G"] = new
+        exchange["between"].data[:] = -np.r_[new, new][exchange["slots"]]
+        exchange["diagonal"] = np.bincount(a, new, len(tk)) + np.bincount(b, new, len(tk))
+        exchange["nodal"] = exchange["square"] @ exchange["diagonal"]
+
+    def exchange_product(v, free=True):
+        """The radiation between the parts, Mᵀ·L·M, applied to the nodal vector v."""
+        mean = exchange["free" if free else "mean"]
+        t = mean @ v
+        return mean.T @ (exchange["diagonal"] * t + exchange["between"] @ t)
+
     def face_coefficients(T):
         """(convection h, radiation h) per exposed face for the nodal temperatures T."""
         face_t = T[face_nodes].mean(1)
@@ -5508,6 +5654,8 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
         rhs = rhs - matrix @ fixed_vector
         if junctions:
             rhs = rhs + junction_free @ (junction_G * (junction_U.T @ fixed_vector))
+        if exchange is not None:
+            rhs = rhs - exchange_product(fixed_vector, free=False)
         rhs[fixed_nodes] = fixed_vector[fixed_nodes]
         data = data.copy()
         data[fixed_entries] = 0.0
@@ -5521,23 +5669,36 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
     coarse = {"lu": None, "calls": 0}
 
     def solve(data, rhs, start, tolerance, refresh=True):
-        matrix = sp.csr_matrix((data, indices, indptr), shape=(n_nodes, n_nodes))
+        sparse_matrix = matrix = sp.csr_matrix((data, indices, indptr), shape=(n_nodes, n_nodes))
         diagonal = data[diagonal_slots]
         if junctions:                         # the matrix plus the junction couplings
-            sparse_matrix = matrix
             diagonal = diagonal + junction_diag
+        if exchange is not None:              # … plus the radiation between the parts
+            diagonal = diagonal + exchange["nodal"]
+        if junctions and exchange is not None:
+            matrix = spla.LinearOperator(sparse_matrix.shape, dtype=float, matvec=lambda v: (
+                sparse_matrix @ v + junction_product(v) + exchange_product(v)))
+        elif junctions:
             matrix = spla.LinearOperator(sparse_matrix.shape, dtype=float,
                                          matvec=lambda v: sparse_matrix @ v + junction_product(v))
+        elif exchange is not None:
+            matrix = spla.LinearOperator(sparse_matrix.shape, dtype=float,
+                                         matvec=lambda v: sparse_matrix @ v + exchange_product(v))
         inverse_diagonal = 1.0 / diagonal
         if prolongation is not None:
             if refresh or coarse["lu"] is None:
+                coarse_matrix = prolongation.T @ sparse_matrix @ prolongation
                 if junctions:
                     PU = prolongation.T @ junction_free
-                    coarse_matrix = (prolongation.T @ sparse_matrix @ prolongation -
-                                     PU @ sp.diags(junction_G) @ PU.T).tocsc()
-                else:
-                    coarse_matrix = (prolongation.T @ matrix @ prolongation).tocsc()
-                coarse["lu"] = spla.splu(coarse_matrix)
+                    coarse_matrix = coarse_matrix - PU @ sp.diags(junction_G) @ PU.T
+                if exchange is not None:
+                    # the coarse blocks only take the radiation as a loss of each patch: the
+                    # exchange itself would join every block with all the blocks it sees
+                    if exchange["coarse"] is None:
+                        exchange["coarse"] = (exchange["free"] @ prolongation).tocsr()
+                    coarse_matrix = coarse_matrix + exchange["coarse"].T @ \
+                        sp.diags(exchange["diagonal"]) @ exchange["coarse"]
+                coarse["lu"] = spla.splu(coarse_matrix.tocsc())
             lu = coarse["lu"]
 
             def apply(v):
@@ -5592,6 +5753,7 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
             if film_groups:
                 update_film(T, relaxation if iteration else 1.0)
             convection, radiation = face_coefficients(T)
+            update_exchange(T, relaxation if iteration else 1.0)
             if convection_c is None:
                 convection_c, radiation_c = convection, radiation
             else:
@@ -5751,6 +5913,7 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
             if liquid_records:
                 update_liquids(T)
             convection, radiation = face_coefficients(T)
+            update_exchange(T)
             load, total_power, flux_now = heat_input((step_index - 1) * dt, step_index * dt,
                                                      factors)
             power_series[step_index] = total_power + float(flux_now.sum())
@@ -5809,7 +5972,9 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
     if len(fixed_nodes):
         full = sp.csr_matrix((last_system[0], indices, indptr), shape=(n_nodes, n_nodes))
         reaction[fixed_nodes] = (full @ T - last_system[1] +
-                                 (junction_product(T, free=False) if junctions else 0.0))[fixed_nodes]
+                                 (junction_product(T, free=False) if junctions else 0.0) +
+                                 (exchange_product(T, free=False) if exchange is not None else 0.0)
+                                 )[fixed_nodes]
     q_fixed = -float(reaction.sum())                    # leaving through fixed-temperature faces
     q_out = q_convection + q_radiation + q_fixed + q_liquid
     scale = max(total_in, abs(q_convection) + abs(q_radiation) + abs(q_liquid) +
@@ -5853,13 +6018,27 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
             messages.append(f"⚠ Contact '{contact['name']}': the two bodies do not touch (no "
                             "common cell faces), so it has no effect.")
     final = body_stats(T)
+    # radiation between the parts: what each body hands to the others, and the total
+    between_body = np.zeros(air_index + 1)
+    q_between = 0.0
+    if exchange is not None and exchange["G"] is not None:
+        t_patch = exchange["mean"] @ T
+        flow = exchange["G"] * (t_patch[exchange["a"]] - t_patch[exchange["b"]])
+        body_a, body_b = exchange["body"][exchange["a"]], exchange["body"][exchange["b"]]
+        between_body = np.bincount(body_a, flow, air_index + 1) - np.bincount(body_b, flow, air_index + 1)
+        apart = body_a != body_b
+        if apart.any():
+            pair = (np.minimum(body_a, body_b) * (air_index + 1) + np.maximum(body_a, body_b))[apart]
+            _pairs, where = np.unique(pair, return_inverse=True)
+            q_between = float(np.abs(np.bincount(where, np.where(body_a < body_b, flow, -flow)[apart])).sum())
     body_results = []
     for index, body in enumerate(bodies):
         entry = {"key": body["job"]["key"], "name": body["name"], "material": body["material"],
                  "power": body["power"], "cells": body["cells"], "max_c": body["props"].get("max_c"),
                  "volume_error": body.get("volume_error"), "min": None, "mean": None, "max": None,
                  "convection": float(convection_flow[face_body == index].sum()),
-                 "radiation": float(radiation_flow[face_body == index].sum())}
+                 "radiation": float(radiation_flow[face_body == index].sum()),
+                 "radiation_between": float(between_body[index])}
         if body_nodes[index] is not None:
             entry.update(min=float(final[0, index]), mean=float(final[1, index]),
                          max=float(final[2, index]))
@@ -5986,6 +6165,8 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                     f"radiation {q_radiation:.4g} W{fixed_text} (difference {balance_error:+.2%})"]
         peak = np.array([entry["max"] if entry["max"] is not None else np.nan
                          for entry in body_results])
+    if q_between > 0.005 * max(total_in, 1e-12):
+        summary.append(f"Radiation from part to part: {q_between:.3g} W")
     for entry in condition_results:
         if entry["kind"] in LIQUID_KINDS:              # reported in their own lines below
             continue
@@ -7886,8 +8067,14 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
                 values[face_condition[c] == index] = condition["temperature_c"]
         face_fixed_value.append(values)
     emissivity = np.array([body["emissivity"] for body in bodies] + [0.0])[owner_index]
+    # radiation: every face between a part and the air radiates — to the surroundings by the
+    # share of them it sees, and to the faces of the parts the rest of its view meets (the
+    # board in a housing to the housing walls)
     radiating = np.zeros(shape)
+    exchange = None                     # (cell a, cell b, g in m²): σ·g·(T_a⁴ − T_b⁴) from a to b
     if settings["radiation"]:
+        gas = air_cells | outer_air
+        cells_r, direction_r, area_r = [], [], []
         for c in range(3):
             area = np.broadcast_to(face_area[c], active[c].shape)
             insulated = np.zeros(active[c].shape, bool)
@@ -7895,21 +8082,32 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
                 if condition["kind"] in ("insulated", "fixed"):
                     insulated |= face_condition[c] == index
             insulated |= closed_faces[c]
-            lo = solid[sl(c, 0, -1)] & outer_air[sl(c, 1, None)] & ~insulated[sl(c, 1, -1)]
-            hi = outer_air[sl(c, 0, -1)] & solid[sl(c, 1, None)] & ~insulated[sl(c, 1, -1)]
-            # faces that mostly see other parts radiate less to the surroundings
-            for side, faces_side, body_side in ((1, lo, sl(c, 0, -1)), (0, hi, sl(c, 1, None))):
+            lo = solid[sl(c, 0, -1)] & gas[sl(c, 1, None)] & ~insulated[sl(c, 1, -1)]
+            hi = gas[sl(c, 0, -1)] & solid[sl(c, 1, None)] & ~insulated[sl(c, 1, -1)]
+            for side, faces_side in ((1, lo), (0, hi)):
                 cells_side = np.nonzero(faces_side)
                 if not len(cells_side[0]):
                     continue
                 cells_solid = list(cells_side)
                 if side == 0:
                     cells_solid[c] = cells_solid[c] + 1
-                view = _sky_view(solid, [np.asarray(f, float) for f in faces_mm], tuple(cells_solid),
-                                 np.full(len(cells_side[0]), 2 * c + side), h_mm)
-                share = np.zeros(faces_side.shape)
-                share[cells_side] = _cavity_emissivity(emissivity[tuple(cells_solid)], view)
-                radiating[body_side] += area[sl(c, 1, -1)] * share
+                cells_r.append(np.stack(cells_solid))
+                direction_r.append(np.full(len(cells_side[0]), 2 * c + side))
+                area_r.append(area[sl(c, 1, -1)][cells_side])
+        if cells_r:
+            cells_r = tuple(np.concatenate(cells_r, axis=1))
+            area_r = np.concatenate(area_r)
+            sky, _patch, (face_a, face_b, g) = _radiation_exchange(
+                solid, [np.asarray(f, float) for f in faces_mm], cells_r, np.concatenate(direction_r),
+                area_r, emissivity[cells_r], owner_index[cells_r], h_mm)
+            flat_r = np.ravel_multi_index(cells_r, shape)
+            radiating = np.bincount(flat_r, area_r * sky, N).reshape(shape)
+            cell_a, cell_b = flat_r[face_a], flat_r[face_b]
+            keep = cell_a != cell_b
+            if keep.any():
+                low, high = np.minimum(cell_a, cell_b)[keep], np.maximum(cell_a, cell_b)[keep]
+                pairs, where = np.unique(low * N + high, return_inverse=True)
+                exchange = (pairs // N, pairs % N, np.bincount(where, g[keep], len(pairs)))
 
     energy_parts = {}
     total_in = total_power + float(flux_power.sum())
@@ -8032,6 +8230,15 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
             aP += h_rad
             b += h_rad * ambient
             energy_parts["radiation"] = h_rad
+        between = None
+        if exchange is not None:                    # radiation between the parts, also linearised
+            cell_a, cell_b, g = exchange
+            tk = T.ravel() + 273.15
+            g_pair = STEFAN_BOLTZMANN * g * (tk[cell_a] ** 2 + tk[cell_b] ** 2) * (tk[cell_a] + tk[cell_b])
+            aP += (np.bincount(cell_a, g_pair, N) + np.bincount(cell_b, g_pair, N)).reshape(shape)
+            between = sp.csr_matrix((np.r_[-g_pair, -g_pair], (np.r_[cell_a, cell_b],
+                                                               np.r_[cell_b, cell_a])), shape=(N, N))
+            energy_parts["between"] = g_pair
         if unsteady["dt"] is not None:              # time step: ρc·V/Δt · (T − T_old)
             stored = capacity / unsteady["dt"]
             aP = aP + stored
@@ -8099,6 +8306,14 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
                 coarse["channels_size"] = size
                 coarse["channels_P"] = sp.block_diag((prolongation, sp.identity(size - N))).tocsr()
                 coarse[key] = None
+        # the radiation between the parts joins cells far apart: the coarse part of the
+        # preconditioner keeps to the neighbours (with the diagonal of the radiation)
+        nearby = matrix
+        if between is not None:
+            if matrix.shape[0] > N:
+                between = sp.bmat([[between, None],
+                                   [None, sp.csr_matrix((matrix.shape[0] - N,) * 2)]]).tocsr()
+            matrix = (matrix + between).tocsr()
         # inner tolerance: 1 % of the starting residual (the outer iterations change the
         # coefficients anyway), never looser than needed for the final heat balance
         initial = float(np.linalg.norm(rhs - matrix @ start))
@@ -8107,11 +8322,11 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
             P_ext = coarse["channels_P"]
             inverse = 1.0 / matrix.diagonal()
             if refresh or coarse.get(key) is None:
-                coarse[key] = spla.splu((P_ext.T @ matrix @ P_ext).tocsc())
+                coarse[key] = spla.splu((P_ext.T @ nearby @ P_ext).tocsc())
             lu = coarse[key]
             preconditioner = spla.LinearOperator(matrix.shape, dtype=float, matvec=lambda v: inverse * v + P_ext @ lu.solve(P_ext.T @ v))
         else:
-            preconditioner = two_level(matrix, "energy", refresh)
+            preconditioner = two_level(nearby, "energy", refresh)
         solution, _info = spla.bicgstab(matrix, rhs, x0=start, rtol=0.0, atol=tolerance,
                                         maxiter=1000, M=preconditioner)
         if not np.all(np.isfinite(solution)):
@@ -8567,6 +8782,17 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
     speed = np.sqrt(sum(v ** 2 for v in centre_velocity))
     speed[solid] = 0.0
     flat_T = T.ravel()
+    q_between = 0.0                     # W handed from part to part by radiation
+    if exchange is not None and "between" in energy_parts:
+        cell_a, cell_b, _g = exchange
+        body_a, body_b = owner.ravel()[cell_a].astype(np.int64), owner.ravel()[cell_b].astype(np.int64)
+        flow = energy_parts["between"] * (flat_T[cell_a] - flat_T[cell_b])
+        flow = np.where(body_a < body_b, flow, -flow)
+        pair = np.minimum(body_a, body_b) * len(bodies) + np.maximum(body_a, body_b)
+        apart = body_a != body_b
+        if apart.any():
+            _pairs, where = np.unique(pair[apart], return_inverse=True)
+            q_between = float(np.abs(np.bincount(where, flow[apart])).sum())
     body_results = []
     for index, body in enumerate(bodies):
         mask = owner == index
@@ -8675,6 +8901,8 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
                (f", still stored {q_stored:.4g} W" if transient else "") +
                f" (difference {balance_error:+.2%})" + (" at the end" if transient else ""),
                air_text]
+    if q_between > 0.005 * max(total_in, 1e-12):
+        summary.append(f"Radiation from part to part: {q_between:.3g} W")
     liquid_results, liquid_lines = _airflow_liquid_results(
         T, owner, solid, bodies, bath_bodies, regions, region_cells, face_liquids, face_channels,
         evaporation, energy_parts.get("G"), p, velocity, face_area, volume, shape, transient,

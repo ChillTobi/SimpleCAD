@@ -24,7 +24,8 @@ Solver "Conduction (FEM)":
     from a fan belongs to the Airflow solver) and by radiation: to the ambient by the share
     of it a face sees, and between the faces that see each other (also inside a closed
     housing). The natural convection of air enclosed in a housing is estimated as a higher
-    conductivity. Face conditions: fixed temperature, heat flux, own convection, insulated.
+    conductivity; a housing whose openings are narrower than the space behind them counts as
+    closed. Face conditions: fixed temperature, heat flux, own convection, insulated.
   * steady state by Picard iteration over the non-linear surface terms, transient by implicit
     Euler; each linear system is solved by conjugate gradients with a two-level preconditioner.
 
@@ -4560,9 +4561,51 @@ class _Thermostats:
                 for i, (name, thermostat, _s, _l) in enumerate(self.sources)]
 
 
+SHELTER_OPENING = 0.8         # air behind an opening narrower than this share of the space counts as enclosed
+SHELTER_LEVELS = 1.12         # ratio of the ball sizes tried from one to the next
+
+
+def _sheltered_air(air, ndi):
+    """Air of spaces that open to the outside only through an opening narrower than
+    SHELTER_OPENING of the space itself (a housing with a cable hole or vent slots), as a
+    boolean grid. `air` marks the cells without a body; the grid border is the outside.
+    A ball that no longer fits through the opening is rolled around inside: where it finds
+    room that is 1 / SHELTER_OPENING wider than itself, the air it can reach is sheltered.
+    Channels and pockets that are as wide as their mouth (fins, an open box) stay outside."""
+    reach = ndi.distance_transform_edt(air)                 # cells to the nearest body
+    sheltered = np.zeros(air.shape, bool)
+    faces = [(slice(None),) * axis + (index,) for axis in range(3) for index in (0, -1)]
+    top = SHELTER_OPENING * float(reach.max())
+    levels = [1.0]
+    while levels[-1] * SHELTER_LEVELS < top:
+        levels.append(levels[-1] * SHELTER_LEVELS)
+    for radius in reversed(levels):                         # widest spaces first
+        labels, count = ndi.label(reach > radius)
+        if not count:
+            continue
+        closed = np.ones(count + 1, bool)
+        closed[0] = False
+        for face in faces:
+            closed[np.unique(labels[face])] = False         # reaches the outside
+        if not closed.any():
+            continue
+        peak = np.asarray(ndi.maximum(reach, labels, np.arange(1, count + 1)))
+        closed[1:] &= peak * SHELTER_OPENING >= radius
+        if not closed.any():
+            continue
+        seed = closed[labels]
+        # the space of these balls: all air within the radius, as far as it hangs together
+        room = ndi.binary_propagation(
+            seed, mask=air & (ndi.distance_transform_edt(~seed) <= radius + 0.5))
+        sheltered |= room
+        reach[room] = 0.0
+    return sheltered
+
+
 def _voxel_owner(bodies, settings, step, messages):
     """Voxelise the bodies on one grid: {"owner" (int16 grid: body index, -1 = outside air,
-    len(bodies) = enclosed air), "h_mm", "origin", "shape", "air_index", "cavity_cells"}."""
+    len(bodies) = enclosed air), "h_mm", "origin", "shape", "air_index", "cavity_cells",
+    "sheltered" (bool grid or None: the enclosed air that has a narrow opening to the outside)}."""
     _sp, _spla, ndi, _tree = _scipy()
     low = np.min([body["low"] for body in bodies], axis=0)
     high = np.max([body["high"] for body in bodies], axis=0)
@@ -4596,18 +4639,32 @@ def _voxel_owner(bodies, settings, step, messages):
         sub[inside] = index
     step(36, "Finding enclosed air...")
     solid = owner >= 0
-    labels, _count = ndi.label(~solid)
-    border = np.unique(np.concatenate([labels[0].ravel(), labels[-1].ravel(), labels[:, 0].ravel(),
-                                       labels[:, -1].ravel(), labels[:, :, 0].ravel(),
-                                       labels[:, :, -1].ravel()]))
-    cavity = (labels > 0) & ~np.isin(labels, border)
-    del labels
+
+    def cut_off(blocked):
+        """The cells that are not `blocked` and from which the border cannot be reached."""
+        labels, _count = ndi.label(~blocked)
+        border = np.unique(np.concatenate([labels[0].ravel(), labels[-1].ravel(),
+                                           labels[:, 0].ravel(), labels[:, -1].ravel(),
+                                           labels[:, :, 0].ravel(), labels[:, :, -1].ravel()]))
+        return (labels > 0) & ~np.isin(labels, border)
+
+    closed = cut_off(solid)
+    # air that reaches the outside only through a narrow opening counts as enclosed as well:
+    # no air flow is solved here, and the little that passes a cable hole or a vent slot cools
+    # far less than free air would. What this air cuts off from the outside (the corners of
+    # its space) belongs to it
+    cavity = closed | _sheltered_air(~solid & ~closed, ndi)
+    sheltered = None
+    if cavity.sum() > closed.sum():
+        cavity |= cut_off(solid | cavity)
+        sheltered = cavity & ~closed
+    del closed
     air_index = len(bodies)
     cavity_cells = int(cavity.sum())
     if cavity_cells:
         owner[cavity] = air_index
     return {"owner": owner, "h_mm": h_mm, "origin": origin, "shape": shape,
-            "air_index": air_index, "cavity_cells": cavity_cells}
+            "air_index": air_index, "cavity_cells": cavity_cells, "sheltered": sheltered}
 
 
 SKY_RINGS, SKY_SPOKES = 3, 8     # rays per face: rings of equal radiated share × directions around
@@ -4912,7 +4969,27 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
     grid = _voxel_owner(bodies, settings, step, messages)
     owner, h_mm, origin, shape = grid["owner"], grid["h_mm"], grid["origin"], grid["shape"]
     air_index, cavity_cells = grid["air_index"], grid["cavity_cells"]
+    sheltered = grid["sheltered"]
     h = h_mm / 1000.0
+    # a space behind a narrow opening whose faces carry a face condition stays outside air:
+    # the condition says what happens at these faces, as enclosed air it would hide them
+    if sheltered is not None and any(c["targets"] for c in conditions):
+        grid_faces = [origin[a] + np.arange(shape[a] + 1) * h_mm for a in range(3)]
+        labels, _count = ndi.label(sheltered)
+        opened = set()
+        for c in conditions:
+            if c["targets"]:
+                seeds = _liquid_seed_cells(*_condition_triangles(c, bodies), grid_faces, sheltered,
+                                           0.5 * h_mm)
+                opened |= set(np.unique(labels[seeds]).tolist()) - {0}
+        if opened:
+            opened = np.isin(labels, sorted(opened))
+            owner[opened] = -1
+            sheltered &= ~opened
+            cavity_cells = int((owner == air_index).sum())
+        del labels
+    sheltered_cells = int(sheltered.sum()) if sheltered is not None else 0
+    del sheltered
     # liquids: a closed passage or a lidded container next to liquid faces is opened (its
     # faces then take the liquid condition); a bath that fills its container becomes a body of
     # its own (well mixed), the liquid below the fill level
@@ -4928,6 +5005,7 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                 opened |= set(np.unique(labels[seeds]).tolist()) - {0}
             if opened:
                 owner[np.isin(labels, sorted(opened))] = -1
+                sheltered_cells = min(sheltered_cells, int((owner == air_index).sum()))
                 cavity_cells = int((owner == air_index).sum())
             del labels
         if container_baths:
@@ -4959,6 +5037,10 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
         messages.append(f"Air enclosed in a housing ({cavity_cells * h_mm ** 3 / 1000.0:.4g} cm³): "
                         "its natural convection is estimated from the temperatures (no air flow "
                         "is solved in Conduction mode).")
+    if sheltered_cells:
+        messages.append(f"{sheltered_cells * h_mm ** 3 / 1000.0:.4g} cm³ of it have openings to the "
+                        "outside that are narrower than the space behind them. They count as "
+                        "closed here; the Airflow solver shows what vents do.")
     I, J, K = np.nonzero(owner >= 0)
     element_body = owner[I, J, K].astype(np.int64)
     n_elements = len(I)
@@ -5277,7 +5359,9 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
         step_vector = np.zeros(3, int); step_vector[axis] = 1 if side else -1
         neighbour = padded[I + 1 + step_vector[0], J + 1 + step_vector[1], K + 1 + step_vector[2]]
         stair_area += np.bincount(element_body[neighbour != element_body], minlength=air_index + 1)
-        exposed = np.nonzero(neighbour == -1)[0]
+        # (enclosed air that ends at a narrow opening hands nothing to the air outside; the
+        # radiation of the faces behind it passes the opening)
+        exposed = np.nonzero((neighbour == -1) & (element_body != air_index))[0]
         face_element.append(exposed); face_dir.append(np.full(len(exposed), direction))
         inner = np.nonzero((neighbour == air_index) & (element_body != air_index))[0]
         inner_element.append(inner); inner_dir.append(np.full(len(inner), direction))
@@ -6582,7 +6666,7 @@ FLOW_MASS_TOLERANCE = 1e-4    # converged: mass residual, temperature change and
 FLOW_DT_TOLERANCE = 2e-5      # temperature change per iteration, share of the temperature span
 FLOW_VELOCITY_TOLERANCE = 2e-4    # velocity change per iteration, share of the top speed
 FLOW_BALANCE_TOLERANCE = 0.005
-FLOW_STEADY_PARTS = 0.003     # fan, inlet or closed housing: change of the parts over 50 iterations, share of the span
+FLOW_STEADY_PARTS = 0.003     # settled as well: change of the parts over 50 iterations, share of the span
 MIXING_KAPPA = 0.41
 
 
@@ -8777,11 +8861,11 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
                     abs(balance_error) < FLOW_BALANCE_TOLERANCE:
                 converged = True
                 break
-            # a fan or an inlet: the wake behind the parts keeps moving a little and the
-            # residuals never drop all the way; so does the air that circulates in a closed
-            # housing. Settled as well once the parts have changed by less than
-            # FLOW_STEADY_PARTS of the temperature span over 50 iterations
-            if (forced or cavities) and iteration % 25 == 0:
+            # the air often keeps moving a little and the residuals never drop all the way:
+            # the wake behind the parts with a fan or an inlet, the air that circulates in a
+            # housing, a plume that sways. Settled as well once the parts have changed by less
+            # than FLOW_STEADY_PARTS of the temperature span over 50 iterations
+            if iteration % 25 == 0:
                 snapshots.append(T[watched].copy())
                 del snapshots[:-3]
                 if len(snapshots) == 3 and iteration >= 100 and settled and \

@@ -20973,6 +20973,7 @@ def magnet_geometry(parameters):
         width = 2.0 * a + 2.0 * window_w
         depth = b + 2.0 * window_w
         surface = 2.0 * (width * depth + (width + depth) * (L + a))
+        moving = width * b * a / 2.0
     else:
         if ro - inner < 2.0 * p["wire_d"]:
             raise ValueError("The coil is too thin: make its outside diameter larger than the core.")
@@ -20989,12 +20990,14 @@ def magnet_geometry(parameters):
             working = [("round", d)]
             parasitic = [("Plunger guide", MAGNET_CLEARANCE, math.pi * d * t)]
             surface = 2.0 * math.pi * (ro + t) ** 2 + 2.0 * math.pi * (ro + t) * (L + 2.0 * t)
+            moving = pole * ((L - stop) + t + 0.25 * L)
         elif shape == "pot":
             sections = [("Centre pole", L, pole, "core"), ("Bottom", radial_length, radial_area, "core"),
                         ("Wall", L, ring, "core"), ("Armature disc", radial_length, radial_area, "armature")]
             working = [("round", d), ("ring", 2.0 * ro, 2.0 * (ro + t))]
             parasitic = []
             surface = 2.0 * math.pi * (ro + t) ** 2 + 2.0 * math.pi * (ro + t) * (L + t)
+            moving = math.pi * (ro + t) ** 2 * t
         else:                                        # relay: core, base, upright yoke, armature
             width = 2.0 * ro
             reach = ro + 0.5 + t / 2.0
@@ -21003,11 +21006,15 @@ def magnet_geometry(parameters):
             working = [("round", d)]
             parasitic = [("Armature hinge", MAGNET_HINGE_GAP, width * t)]
             surface = 2.0 * math.pi * ro * L + 2.0 * math.pi * ro * ro + 2.0 * width * (reach + ro) + 2.0 * width * L
+            # a plate rocking on its edge: its inertia as a mass at the pole
+            plate, arm = ro + 0.5 + t + d / 2.0 + 1.0, ro + 0.5 + t
+            moving = plate * width * t * (plate / arm) ** 2 / 3.0
     length = L - 2.0 * wall
     if length < 2.0 * p["wire_d"]:
         raise ValueError("The coil is too short for this wire.")
     return {"sections": sections, "working": working, "parasitic": parasitic,
-            "window": (perimeter, build, length), "surface": surface, "pole_area": pole}
+            "window": (perimeter, build, length), "surface": surface, "pole_area": pole,
+            "moving_mass_g": moving * 7.85e-3}               # the steel armature, at the pole
 
 
 def magnet_coil(parameters, geometry=None):
@@ -21186,6 +21193,61 @@ def magnet_switching(parameters):
             "holding": holding, "reserve": holding - float(magnet_spring_force(p, 0.0))}
 
 
+def magnet_switching_time(parameters, mass_g=None, steps=400):
+    """How long the magnet takes to close after the voltage is switched on: the current rises
+    in the inductance (turns × dΦ/dt = U − R·i, the inductance growing as the gap closes) while
+    the armature (its mass in g; default: the steel armature of the shape) moves against the
+    return spring. Returns {"start": s until the pull beats the spring, "close": s until the
+    gap is closed, "times", "currents", "gaps", "mass_g"}, or None when it does not pull in
+    (or without an iron core, or with a current drive). No eddy currents, no friction."""
+    p = magnet_parameters(parameters)
+    if p["core"] == "air" or p["drive"] != "voltage" or p["gap"] <= 0 or p["voltage"] <= 0:
+        return None
+    geometry = magnet_geometry(p)
+    coil = magnet_coil(p, geometry)
+    turns, resistance, voltage = coil["turns"], coil["resistance"], p["voltage"]
+    mass = (geometry["moving_mass_g"] if mass_g is None else float(mass_g)) * 1e-3      # kg
+    if mass <= 0:
+        return None
+    leakage = _magnet_leakage(p)
+    stay = magnet_solve(p, None, geometry=geometry)
+    if stay["force"] <= float(magnet_spring_force(p, p["gap"])):
+        return None                                  # even the full current does not move it
+
+    def rates(state):
+        linkage, gap, speed = state                  # V·s, mm, mm/s
+        flux = linkage / turns / leakage             # in the gap
+        gap = max(gap, 0.0)
+        current = (_magnet_drop(p, geometry, flux) + flux * _magnet_gap_reluctance(p, geometry, gap)) / turns
+        pull = 0.5 * flux * flux * _magnet_force_factor(p, geometry, gap)
+        push = float(magnet_spring_force(p, gap))
+        moving = speed < 0 or pull > push or gap < p["gap"] - 1e-9
+        return np.array([voltage - resistance * current, speed if moving else 0.0,
+                         (push - pull) / mass * 1000.0 if moving else 0.0]), current, pull > push
+    electric = stay["inductance"] / resistance
+    travel = math.sqrt(2.0 * mass * p["gap"] * 1e-3 / max(stay["force"], 1e-9))
+    dt = min(electric, travel) / steps
+    state = np.array([0.0, p["gap"], 0.0])
+    times, currents, gaps, start = [0.0], [0.0], [p["gap"]], None
+    for index in range(200 * steps):
+        first, current, pulls = rates(state)
+        second, _current, _pulls = rates(state + dt * first)
+        new = state + 0.5 * dt * (first + second)
+        if new[1] > p["gap"]:                        # the open stop
+            new[1], new[2] = p["gap"], min(new[2], 0.0)
+        moment = (index + 1) * dt
+        if start is None and pulls:
+            start = index * dt
+        if new[1] <= 0.0:
+            moment = index * dt + dt * state[1] / max(state[1] - new[1], 1e-300)
+            times.append(moment); currents.append(current); gaps.append(0.0)
+            return {"start": start if start is not None else 0.0, "close": float(moment), "mass_g": mass * 1e3,
+                    "times": np.array(times), "currents": np.array(currents), "gaps": np.array(gaps)}
+        state = new
+        times.append(moment); currents.append(current); gaps.append(float(new[1]))
+    return None
+
+
 def magnet_warm(parameters, ambient=20.0):
     """Rough steady temperature of the coil in still air: the whole magnet's outside gives off
     the coil loss (12 W/m²K); with a voltage drive the resistance and the loss follow the
@@ -21213,6 +21275,7 @@ def magnet_design(parameters):
               "open": magnet_solve(p, None, geometry=geometry),
               "closed": magnet_solve(p, 0.0, geometry=geometry),
               "curve": magnet_curve(p), "switching": magnet_switching(p), "warm": magnet_warm(p),
+              "time": magnet_switching_time(p),
               "target": magnet_ampere_turns(p, p["target_force"], geometry=geometry)
               if p["target_force"] > 0 else None}
     warnings = []
@@ -21273,6 +21336,11 @@ def magnet_text(design):
         lines.append(f"Against the spring: pull-in {switching['pull_in']:.3g} {unit} (hardest at a gap of "
                      f"{switching['pull_in_at']:.3g} mm), drop-out {switching['drop_out']:.3g} {unit}, "
                      f"closed {switching['reserve']:.3g} N more than the spring")
+    if design.get("time") is not None:
+        timing = design["time"]
+        lines.append(f"Switching on: the armature ({timing['mass_g']:.3g} g) starts after "
+                     f"{1000 * timing['start']:.3g} ms and is closed after {1000 * timing['close']:.3g} ms "
+                     "(without eddy currents and friction: real magnets are slower)")
     temperature, power, _current = design["warm"]
     lines.append(f"Left on in still air at 20 °C: coil about {temperature:.0f} °C ({power:.3g} W; a rough "
                  "estimate — the Thermal study gives the real value)")

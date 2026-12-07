@@ -125,6 +125,25 @@ class Circuit(unittest.TestCase):
         self.assertTrue(hold < switching["drop_out"] < 1.2 * hold, (hold, switching["drop_out"]))
 
 
+    def test_switching_time(self):
+        # the armature starts when the rising current i = U/R·(1 − e^(−t/τ)), τ = L/R, gives the
+        # pull that beats the spring's force in the open position
+        p = dict(IDEAL, shape="pot", gap=1.0, voltage=12.0)
+        opened = cad.magnet_solve(p)
+        coil = cad.magnet_coil(p)
+        p["spring_force"] = 0.25 * opened["force"]               # reached at half the full current
+        timing = cad.magnet_switching_time(p)
+        tau = opened["inductance"] / coil["resistance"]
+        self.assertAlmostEqual(timing["start"], tau * math.log(2.0), delta=0.03 * tau)
+        self.assertGreater(timing["close"], timing["start"])
+        self.assertAlmostEqual(timing["gaps"][-1], 0.0)
+        # a heavier armature and a lower voltage both take longer; too little voltage: never
+        self.assertGreater(cad.magnet_switching_time(p, mass_g=10 * timing["mass_g"])["close"],
+                           timing["close"])
+        self.assertGreater(cad.magnet_switching_time(dict(p, voltage=8.0))["close"], timing["close"])
+        self.assertIsNone(cad.magnet_switching_time(dict(p, voltage=5.0)))
+
+
 class Shapes(unittest.TestCase):
     def test_solids_carry_the_circuit(self):
         p = {"core_d": 8.0, "coil_length": 20.0, "coil_od": 20.0, "frame_t": 2.0, "gap": 1.5}

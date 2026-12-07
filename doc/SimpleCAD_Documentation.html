@@ -94,7 +94,7 @@ ol.steps li{margin-bottom:6px}
     <li><a href="#sketcher">Sketcher</a>
       <ol><li><a href="#sk-plane">Starting a sketch</a></li><li><a href="#sk-modes">Modes</a></li><li><a href="#sk-draw">Drawing tools</a></li><li><a href="#sk-edit">Editing geometry</a></li><li><a href="#sk-group">Groups &amp; arrays</a></li><li><a href="#sk-constraints">Constraints</a></li><li><a href="#sk-references">References &amp; Sketch Explorer</a></li><li><a href="#sk-finish">Accepting a sketch</a></li></ol></li>
     <li><a href="#features">3-D features</a>
-      <ol><li><a href="#f-surface">Surface</a></li><li><a href="#f-cutsurface">Cut Surface</a></li><li><a href="#f-extrude">Extrusion</a></li><li><a href="#f-ring">Ring Extrusion</a></li><li><a href="#f-draft">Angle Extrusion</a></li><li><a href="#f-bridge">Bridge / Merge</a></li><li><a href="#f-chamfer">Chamfer &amp; Fillet</a></li><li><a href="#f-gear">Gear generator</a></li><li><a href="#f-thread">Thread generator</a></li><li><a href="#f-pump">Water pump</a></li><li><a href="#f-measure">Measure</a></li></ol></li>
+      <ol><li><a href="#f-surface">Surface</a></li><li><a href="#f-cutsurface">Cut Surface</a></li><li><a href="#f-extrude">Extrusion</a></li><li><a href="#f-ring">Ring Extrusion</a></li><li><a href="#f-draft">Angle Extrusion</a></li><li><a href="#f-bridge">Bridge / Merge</a></li><li><a href="#f-chamfer">Chamfer &amp; Fillet</a></li><li><a href="#f-gear">Gear generator</a></li><li><a href="#f-thread">Thread generator</a></li><li><a href="#f-spring">Spring generator</a></li><li><a href="#f-pump">Water pump</a></li><li><a href="#f-measure">Measure</a></li></ol></li>
     <li><a href="#manage">Managing objects</a></li>
     <li><a href="#io">Import &amp; export</a></li>
     <li><a href="#drawing">Technical Drawing</a></li>
@@ -389,6 +389,22 @@ python build.py --platform linux --venv</code></pre>
 <h3 id="f-thread"><img src="../icons/thread.png" alt="" width="24"> Thread generator</h3>
 <p>Select a cylindrical surface. Then choose a <b>standard size</b> (metric / imperial) or <i>Custom</i> (turns per mm, thread depth). Choose <b>External</b> (screw) or <b>Internal</b> (nut), a fit grade (6 or 7, radial clearance), and the length (a distance or the full length). The profile is the ISO / Unified 60° profile.</p>
 
+<h3 id="f-spring"><img src="../icons/spring.png" alt="" width="24"> Spring generator</h3>
+<p>The <b>Spring</b> tool makes a round-wire coil spring as a part of its own at the origin (axis +Z) and works out its values while you type. Choose the <b>type</b>, the <b>wire material</b>, the <b>wire diameter d</b>, the <b>coil diameter D</b> (mean diameter, wire centre to wire centre = outside diameter − d) and the number of <b>active turns n</b>.</p>
+<div class="table-wrap"><table>
+<tr><th>Type</th><th>Extra values</th><th>Solid</th></tr>
+<tr><td>Compression</td><td>Free length; ends: closed and ground (flat faces), closed, or open</td><td>Closed ends add one dead coil on each side; ground ends are cut flat.</td></tr>
+<tr><td>Extension</td><td>—</td><td>Coils lie against each other, with a hook loop on each side; the free length is measured inside the hooks.</td></tr>
+<tr><td>Torsion</td><td>Leg length</td><td>Close-wound coil with two straight legs.</td></tr>
+</table></div>
+<ul>
+  <li><b>Rate</b>: k = G·d⁴ / (8·D³·n) in N/mm for compression and extension springs, k = E·d⁴ / (64·D·n) in N·mm per radian (shown per degree) for torsion springs.</li>
+  <li><b>Compression</b>: solid height, pitch, the largest stroke and its force, and the shear stress when pressed solid (with the Wahl factor) against the allowed stress of the wire. Warnings appear when the spring would yield before it is solid, may buckle (slender springs), or has a spring index D/d outside 4…16, which is hard to wind.</li>
+  <li><b>Extension / torsion</b>: the largest force or torque and the stretch or angle at which the allowed stress is reached.</li>
+  <li>Wire materials: music wire, stainless spring wire, oil-tempered wire and phosphor bronze, with a tensile strength that depends on the wire diameter (R<sub>m</sub> ≈ A / d<sup>m</sup>). These are typical values for a load that does not change; check them against the wire's data sheet. Fatigue is not checked, and the initial tension of an extension spring is not included.</li>
+  <li>The part keeps its spring data in the project file. In the assembly's <a href="#mo-springs">Motion mode</a>, a spring can take over its rate, free length and shortest length (<i>Values of</i>).</li>
+</ul>
+
 <h3 id="f-pump"><img src="../icons/pump.png" alt="" width="24"> Water pump</h3>
 <p>The <b>Pump</b> tool builds a working centrifugal pump as separate bodies: housing, lid, impeller and, with a motor, a motor mount (plus a magnet rotor for a magnetic drive) or, with bearings, a bearing housing. They are placed side by side for printing, or assembled. The panel shows a live preview and a rough performance estimate. To change a generated pump later, use <i>Edit</i> on any of its parts.</p>
 <div class="table-wrap"><table>
@@ -505,6 +521,7 @@ python build.py --platform linux --venv</code></pre>
   <b>Gears automatically</b> sets up a gear train in one step: a bearing on every gear, a guide on a rack, a gear (or rack) coupling for every pair that meshes (found from the centre distance m·(z₁ + z₂)/2) and a driver. Meshing gears never get a joint between each other — they turn in their own bearings and are tied by the coupling.</li>
   <li><b>Driver</b>: a motor on the selected joint — constant speed (360 °/s = 60 rpm), oscillation (amplitude · sin(2π t / period)) or a position over time (table or CSV).</li>
   <li><b>Coupling ▾</b> (optional): ties two joints. Gear pair, belt / chain, rack and pinion and worm drive take their ratio from the teeth when the parts were made with the Gear tool; screw uses a lead; <i>Ratio</i> is your own value.</li>
+  <li><b>Spring ▾</b> (optional): a spring between two points or on a joint — see <a href="#mo-springs">Springs</a>.</li>
   <li><b>Trace point</b> (optional): pick a point on a part; its path is drawn and plotted.</li>
   <li><b>▶ Compute</b> (<kbd>F5</kbd>), then play with the slider or ▶. The plot under the results shows position, speed or acceleration of a joint or a trace point; a click in it jumps to that time.</li>
 </ol>
@@ -526,6 +543,18 @@ python build.py --platform linux --venv</code></pre>
   <li><b>Export ▾</b>: the animation as GIF or MP4, and all values over time as CSV.</li>
   <li>Angles and slides count from the position each joint was made in; angles turn right-handed about the joint's axis.</li>
   <li>Checked against theory: crank-slider and four-bar positions agree with the analytic solutions to better than 10<sup>−8</sup>; gear trains and a rack and pinion follow the tooth ratio exactly.</li>
+</ul>
+<h4 id="mo-springs">Springs and static forces</h4>
+<p>Springs add forces to a motion study. Every frame is a <b>static equilibrium</b>: nothing has mass, so the result shows where the mechanism rests and what force holds it there, not how fast it gets there.</p>
+<ul>
+  <li><b>Spring ▾ → Spring between two points</b>: click a point on one part and a point on another (a corner, an edge midpoint, a hole rim or a surface). It is drawn as a coil that stretches with the motion: blue while it pushes, grey when relaxed, red while it pulls.</li>
+  <li><b>Spring ▾ → Spring on a joint</b>: select a joint first. A torsion spring on a hinge (rate in N·mm/°) or a spring along a slider (N/mm).</li>
+  <li><b>Rate</b> and <b>Relaxed</b>: relaxed as assembled (no force in the assembled position), a free length / angle, or a preload at the assembled position. <b>Shortest</b> is the coil-bind length: below it the spring acts as a stiff stop and a warning is shown; <b>Longest</b> only warns. A <b>table</b> of length and force (one pair per line) replaces the rate, for progressive or gas springs.</li>
+  <li><b>Values of</b>: takes the rate, the free length and the shortest length from a part made with the <a href="#f-spring">Spring tool</a> (compression and extension springs for a spring between points, torsion springs for a joint).</li>
+  <li><b>Driver force</b>: for each driver the results give the force (slider) or torque (hinge) it needs to hold the springs at every position — the size of the motor or the hand force. Plot it over time or <b>over its stroke</b>.</li>
+  <li><b>Free parts settle</b>: degrees of freedom no driver holds move to where the spring energy is smallest, at every step. A study with springs and <b>no driver</b> shows the mechanism settling from the assembled position into its rest position (the motion in between is only a blend; the last frame is the equilibrium).</li>
+  <li>Results and plots: length and force of each spring, torque of joint springs, driver forces, and the spring energy; all are in the CSV export. With over-centre (toggle) mechanisms the mechanism stays in the rest position next to the one before, as in reality without a push.</li>
+  <li><b>Limits</b>: no mass, gravity, friction or damping, so no speeds or vibrations from springs; only springs produce forces. Dampers and springs with moving coils are not modelled. Checked against hand calculation: the driver torque of a spring-loaded lever agrees to 10<sup>−6</sup>, and a lever between a coil spring and a torsion spring comes to rest exactly where their moments balance.</li>
 </ul>
 </section>
 

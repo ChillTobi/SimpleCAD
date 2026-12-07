@@ -106,6 +106,73 @@ class RemoteLoad(unittest.TestCase):
 
 
 @unittest.skipIf(structural.missing_packages(), "gmsh is not installed")
+class LoadsFromMotion(unittest.TestCase):
+    """Loads a motion study kept with a part become Remote loads of a Structural study."""
+
+    def study(self, loads):
+        study, end = cantilever()
+        component = study["components"][0]
+        component.update(kind="project", source_name="Beam part")
+        objects = [{"name": "Beam part", "type": "imported", "visible": True,
+                    "solid": ([[0, 0, 0]], [(0, 0, 0)]),
+                    "motion_loads": {"study": "Motion 1", "part": "Beam", "time": 0.25,
+                                     "dynamic": False, "gravity": True, "loads": loads}}]
+        return study, end, objects
+
+    def test_force_at_the_end(self):
+        loads = [{"title": "Joint Hinge", "kind": "joint", "force": [0.0, 0.0, -100.0],
+                  "moment": [0.0, 500.0, 0.0], "point": [50.0, 0.0, 0.0], "axis": None}]
+        study, end, objects = self.study(loads)
+        added, messages = sim.study_loads_from_motion(study, objects)
+        self.assertEqual(len(added), 1)
+        load = added[0]
+        self.assertEqual(load["kind"], "remote")
+        self.assertEqual([(ref["body"], ref["face"]) for ref in load["faces"]], [(0, end["face"])])
+        self.assertEqual(load["remote_f"], [0.0, 0.0, -100.0])
+        self.assertEqual(load["remote_m"], [0.0, 0.5, 0.0])               # N·m
+        self.assertTrue(any("support" in text and "weight" in text for text in messages), messages)
+        # applying again adds nothing
+        self.assertEqual(sim.study_loads_from_motion(study, objects)[0], [])
+        study["components"][0]["kind"] = "primitive"
+        result = sim.solve_study(study)
+        EI = modulus() * INERTIA
+        tip = 100.0 * LENGTH ** 3 / (3 * EI) + 500.0 * LENGTH ** 2 / (2 * EI)
+        self.assertAlmostEqual(result["disp_max"] / tip, 1.0, delta=0.01)
+
+    def test_load_goes_onto_the_bore(self):
+        # a plate with a hole: the load of a joint whose axis runs through it lands on the bore
+        import manifold3d as m3
+        solid = m3.Manifold.cube([40.0, 20.0, 6.0]).translate([-20.0, -10.0, -3.0]) - \
+            m3.Manifold.cylinder(10.0, 4.0, 4.0, 48).translate([10.0, 0.0, -5.0])
+        mesh = solid.to_mesh()
+        vertices = np.asarray(mesh.vert_properties)[:, :3].astype(float)
+        triangles = [tuple(int(i) for i in tri) for tri in np.asarray(mesh.tri_verts)]
+        T = np.asarray(triangles)
+        normals = np.cross(vertices[T[:, 1]] - vertices[T[:, 0]], vertices[T[:, 2]] - vertices[T[:, 0]])
+        normals /= np.linalg.norm(normals, axis=1)[:, None]
+        groups = {}                                  # the bore as one round face, the rest flat
+        for index, normal in enumerate(normals):
+            round_face = abs(normal[2]) < 0.5 and np.allclose(
+                np.linalg.norm(vertices[T[index]][:, :2] - [10.0, 0.0], axis=1), 4.0, atol=1e-3)
+            groups.setdefault("bore" if round_face else tuple(np.round(normal, 3)), []).append(index)
+        faces = [{"kind": "mesh", "planar": key != "bore", "tris": tris} for key, tris in groups.items()]
+        component = {"name": "Plate", "kind": "project", "source_name": "Plate", "visible": True,
+                     "position": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0], "pivot": [0.0, 0.0, 0.0],
+                     "bodies": [sim.cad.assembly_body("Plate", vertices, triangles, faces)]}
+        found = sim._motion_load_faces(component, np.array([10.0, 0.0, 0.0]), np.array([0.0, 0.0, 1.0]))
+        self.assertTrue(found)
+        body = component["bodies"][0]
+        for _body, index in found:
+            self.assertFalse(body["faces"][index].get("planar"))
+            ids = np.unique(np.asarray(body["triangles"]).reshape(-1, 3)[list(body["faces"][index]["tris"])])
+            radius = np.linalg.norm(np.asarray(body["vertices"])[ids][:, :2] - [10.0, 0.0], axis=1)
+            np.testing.assert_allclose(radius, 4.0, atol=1e-3)
+        # without an axis: the face nearest to the point
+        near = sim._motion_load_faces(component, np.array([-20.0, 0.0, 0.0]), None)
+        self.assertEqual(len(near), 1)
+
+
+@unittest.skipIf(structural.missing_packages(), "gmsh is not installed")
 class Sweep(unittest.TestCase):
     def study(self, **settings):
         study, end = cantilever("PLA", **settings)

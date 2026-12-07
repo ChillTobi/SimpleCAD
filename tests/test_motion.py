@@ -27,7 +27,7 @@ def box(size, centre=(0, 0, 0)):
     return cad.assembly_body("b", vertices, triangles, [])
 
 
-def lever(springs=(), driver=None, steps=10):
+def lever(springs=(), driver=None, steps=10, gravity="none", full=False):
     """A lever along +X hinged at the origin about Z, with a coil spring from its tip to POINT."""
     assembly = cad.assembly_new()
     part = cad.assembly_add_component(assembly, "Lever", "import", [box((ARM, 10, 5), (ARM / 2, 0, 0))])
@@ -45,9 +45,11 @@ def lever(springs=(), driver=None, steps=10):
         study["drivers"].append(dict({"name": "Motor", "kind": "speed", "enabled": True,
                                       "joint": "Hinge", "coord": "angle", "speed": 10.0,
                                       "amplitude": 0, "period": 1, "table": []}, **driver))
+    study["gravity"] = gravity
     study = mo.study_settings(study)
     study["steps"] = steps
-    return mo.run_study(assembly, study)
+    result = mo.run_study(assembly, study)
+    return (assembly, study, result) if full else result
 
 
 def coil_moment(angle):
@@ -274,6 +276,62 @@ class MotionDynamics(unittest.TestCase):
         got = result["driver_forces"]["Motor"]["force"]
         self.assertGreater(np.abs(torque[20:180]).max(), 5e-4)
         np.testing.assert_allclose(got[20:180], torque[20:180], atol=0.03 * np.abs(torque).max())
+
+
+class JointReactions(unittest.TestCase):
+    def test_hinge_carries_the_spring(self):
+        result = lever(driver={}, steps=4)
+        hinge = result["reactions"]["Hinge"]
+        self.assertEqual((hinge["base"], hinge["moving"]), (mo.WORLD, "Lever"))
+        for k in range(5):
+            a = math.radians(result["coords"]["Hinge"]["angle"][k])
+            tip = ARM * np.array([math.cos(a), math.sin(a)])
+            d = POINT - tip
+            pull = RATE * (np.linalg.norm(d) - FREE) * d / np.linalg.norm(d)
+            np.testing.assert_allclose(hinge["force"][k][:2], -pull, atol=1e-7)      # on the lever
+            np.testing.assert_allclose(hinge["moment"][k], 0.0, atol=1e-6)           # the motor turns it
+            np.testing.assert_allclose(hinge["point"][k], 0.0, atol=1e-9)
+
+    def test_loads_on_a_part_balance(self):
+        torsion = dict(mo.spring_new("joint", "Torsion"), joint="Hinge", coord="angle", rate=100.0)
+        assembly, study, result = lever(springs=[torsion], driver={}, steps=6, gravity="-y", full=True)
+        mass, centre = result["masses"]["Lever"]
+        for frame in (0, 3, 6):
+            loads = mo.part_loads(assembly, result, "Lever", frame)
+            titles = {load["title"] for load in loads}      # (the torsion spring is relaxed at 0°)
+            self.assertTrue({"Driver Motor", "Joint Hinge", "Spring Coil"} <= titles, titles)
+            self.assertEqual("Spring Torsion" in titles, frame > 0)
+            # in the lever's own axes: its weight turns with it
+            a = math.radians(result["coords"]["Hinge"]["angle"][frame])
+            turn = np.array([[math.cos(a), math.sin(a), 0], [-math.sin(a), math.cos(a), 0], [0, 0, 1]])
+            weight = turn @ (mass * np.asarray(result["gravity"]))
+            force = weight + sum(np.asarray(load["force"]) for load in loads)
+            moment = np.cross(centre, weight) + sum(
+                np.asarray(load["moment"]) + np.cross(load["point"], load["force"]) for load in loads)
+            np.testing.assert_allclose(force, 0.0, atol=1e-6)
+            np.testing.assert_allclose(moment, 0.0, atol=1e-4)
+
+    def test_pendulum_bearing_load(self):
+        # a bar let go level: at the bottom the hinge carries m·g·(1 + 2·m·r²/I)
+        result = body("revolute", gravity="-y", duration=0.3, steps=120)
+        angle = result["coords"]["J"]["angle"]
+        bottom = int(np.argmin(np.abs(angle + 90.0)))
+        inertia = MASS * (100 ** 2 + 10 ** 2) / 12 + MASS * 50 ** 2
+        expected = MASS * mo.GRAVITY_MM_S2 * (1 + 2 * MASS * 50 ** 2 / inertia)
+        force = np.linalg.norm(result["reactions"]["J"]["force"][bottom])
+        self.assertAlmostEqual(force, expected, delta=0.01 * expected)
+        self.assertTrue(any("carries up to" in line for line in result["summary"]))
+
+    def test_worst_frame_and_record(self):
+        assembly, study, result = lever(driver={}, steps=10, full=True)
+        frame, total = mo.worst_frame(assembly, result, "Lever")
+        sizes = np.linalg.norm(result["reactions"]["Hinge"]["force"], axis=1)
+        self.assertEqual(frame, int(np.argmax(sizes)))
+        self.assertAlmostEqual(total, sizes.max())
+        record = mo.motion_loads_record(assembly, study, result, "Lever", frame)
+        self.assertEqual(record["part"], "Lever")
+        self.assertAlmostEqual(record["time"], result["times"][frame])
+        self.assertTrue(any(load["kind"] == "joint" for load in record["loads"]))
 
 
 if __name__ == "__main__":

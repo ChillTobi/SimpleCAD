@@ -32,6 +32,10 @@ drivers, trace points, settings, results) and a time slider sits under the 3-D v
     energy, weight, damper work and inertia on the joint equations, so the same solver serves
     statics and dynamics; the driver force includes what speeds the parts up. Not included:
     friction, stops at joint limits, impacts, motor limits.
+  * Joint reactions: with forces in a study, every joint's force and moment on its moving
+    part come from the multipliers of the joint equations. Export ▾ keeps the loads on one
+    part (joints, springs, drivers; in its own coordinates) with that part of the project,
+    and a Structural study turns them into Remote loads (Loads from motion).
   * Enabled alignments of the assembly hold their two parts together during the motion
     (unless a joint connects the same two parts).
   * Solver: each moving part has a position and an orientation; the joint equations are solved
@@ -59,7 +63,7 @@ from OpenGL import GL as gl
 import SimpleCAD as cad
 
 ADDON_TITLE = "Motion"
-ADDON_VERSION = "1.2"
+ADDON_VERSION = "1.3"
 
 # ── data ──────────────────────────────────────────────────────────────────────
 JOINT_KINDS = {           # kind: (title, joint coordinates, needs an axis)
@@ -1102,7 +1106,10 @@ class Mechanism:
             rows.append(row)
             values.append(value)
 
+        self._joint_rows = {}                        # joint name: (first row, rows of all before + own)
+        starts = []
         for joint in self.joints:
+            starts.append((joint["name"], len(rows)))
             a, b, kind = joint["a"], joint["b"], joint["kind"]
             oa, ob, ua, ub, ea, eb = self._world(joint)
             n2 = np.cross(ua, ea)
@@ -1124,6 +1131,8 @@ class Mechanism:
             if kind in ("slider", "fixed"):          # no turning about the axis
                 add(float(eb @ n2), [(b, n2 @ self._jdir(eb)), (a, eb @ self._jdir(n2))])
 
+        for index, (name, first) in enumerate(starts):
+            self._joint_rows[name] = (first, starts[index + 1][1] if index + 1 < len(starts) else len(rows))
         coordinate = self._coordinate
 
         for coupling in self.couplings:
@@ -1450,6 +1459,35 @@ class Mechanism:
             out[driver["name"]] = -float(value) * scale
         return out
 
+    def joint_reactions(self, time_value):
+        """What every joint carries at the current position: {joint name: (force N the joint
+        puts on its moving part, moment N·mm about the joint point, joint point, joint axis)}
+        in world axes; the base part gets the opposite. From the multipliers of the joint
+        equations (∇V + Jᵀλ = 0), so springs, weight, drivers and — within a time step of a
+        dynamic study — inertia are in. Where joints hold the same freedom twice (redundant
+        equations), the split between them is the smallest one, not the only one."""
+        f, J = self.equations(time_value)
+        _energy, g = self.potential()
+        if not len(f):
+            return {}
+        multipliers = np.linalg.lstsq(J.T, -g, rcond=None)[0]
+        out = {}
+        for joint in self.joints:
+            span = self._joint_rows.get(joint["name"])
+            if span is None or joint.get("weld"):
+                continue
+            a, b = joint["a"], joint["b"]
+            part, sign = (b, 1.0) if b in self.unknown else (a, -1.0)
+            oa, ob, ua, _ub, _ea, _eb = self._world(joint)
+            if part not in self.unknown:
+                continue
+            k = 6 * self.unknown[part]
+            pull = -J[span[0]:span[1], k:k + 6].T @ multipliers[span[0]:span[1]]
+            force = pull[:3]
+            moment = pull[3:] * self.L - np.cross(ob - self._centre(part), force)
+            out[joint["name"]] = (sign * force, sign * moment, ob.copy(), ua.copy())
+        return out
+
     def target(self, driver, time_value):
         """The driven joint coordinate (radians / mm) at a time."""
         unit = math.pi / 180.0 if driver["coord"] == "angle" else 1.0
@@ -1606,6 +1644,12 @@ class Mechanism:
         settling = not self.drivers and self.loaded() and not dynamic
         history, count, most = None, 0, 0
         damper_force = {sp["name"]: 0.0 for sp in self.springs}
+        reaction_series = {j["name"]: {"base": self.names[j["a"]], "moving": self.names[j["b"]],
+                                       "force": np.full((len(times), 3), np.nan),
+                                       "moment": np.full((len(times), 3), np.nan),
+                                       "point": np.full((len(times), 3), np.nan),
+                                       "axis": np.full((len(times), 3), np.nan)}
+                           for j in self.joints if not j.get("weld")} if self.loaded() or dynamic else {}
         path = None
         if settling:
             # no driver: from the assembled position into the rest position, shown as a
@@ -1646,7 +1690,7 @@ class Mechanism:
                     centre = first[0][i] @ self.pivot[i] + first[1][i] + share * shift
                     self.R[i] = _rodrigues(share * turn) @ first[0][i]
                     self.t[i] = centre - self.R[i] @ self.pivot[i]
-            forces = None
+            forces = reactions = None
             if dynamic and k > 0:
                 # time steps between two frames: each one the lowest point of springs, weight,
                 # dampers and inertia on the joints (BDF2)
@@ -1674,6 +1718,7 @@ class Mechanism:
                         unsettled = moment
                     if sub == count - 1:
                         forces = self.driver_forces(moment)
+                        reactions = self.joint_reactions(moment)
                         for sp, target, factor in self.step_state["dampers"]:
                             damper_force[sp["name"]] = sp["c"] * factor * (self._spring_value(sp) - target)
                     history = self.end_step()
@@ -1722,6 +1767,11 @@ class Mechanism:
                     kinetic_series[k] = self.kinetic_energy(history["v"])
                 if forces is None and not dynamic:
                     forces = self.driver_forces(time_value)
+                    reactions = self.joint_reactions(time_of(time_value))
+                for name, (force, moment, point, axis) in (reactions or {}).items():
+                    data = reaction_series[name]
+                    data["force"][k], data["moment"][k] = force, moment
+                    data["point"][k], data["axis"][k] = point, axis
                 for name, value in (forces or {}).items():
                     driver = next(d for d in self.drivers if d["name"] == name)
                     driver_series[name][k] = value / (1000.0 if driver["coord"] == "angle" else 1.0)
@@ -1816,6 +1866,12 @@ class Mechanism:
                            f"t = {times[peak]:.4g} s; " +
                            ("with inertia, without friction)" if dynamic else
                             "without friction or inertia)"))
+        for name, data in reaction_series.items():
+            size = np.linalg.norm(data["force"][:valid], axis=1)
+            if np.isfinite(size).any() and np.nanmax(size) > 1e-9:
+                peak = int(np.nanargmax(size))
+                summary.append(f"Joint '{name}' carries up to {size[peak]:.4g} N" +
+                               ("" if settling else f" (at t = {times[peak]:.4g} s)"))
         if self.mass:
             total = sum(self.mass[i][0] for i in self.unknown)
             summary.append(f"Moving mass: {total * 1e6:.4g} g in {len(self.unknown)} part"
@@ -1847,7 +1903,14 @@ class Mechanism:
                 "coords": coords, "traces": trace_paths,
                 "trace_colors": {t["name"]: TRACE_COLORS[n % len(TRACE_COLORS)]
                                  for n, (t, _i, _p) in enumerate(traces)},
-                "springs": spring_series, "spring_ends": spring_ends,
+                "springs": spring_series, "spring_ends": spring_ends, "reactions": reaction_series,
+                "spring_parts": {sp["name"]: ({"a": self.names[sp["a"]], "b": self.names[sp["b"]]}
+                                              if sp["kind"] == "linear" else
+                                              {"joint": sp["joint"]["name"], "coord": sp["coord"]})
+                                 for sp in self.springs},
+                "driver_joints": {d["name"]: (d["_joint"]["name"], d["coord"]) for d in self.drivers},
+                "masses": {self.names[i]: (m[0], m[1].tolist()) for i, m in self.mass.items()},
+                "gravity": None if self.gravity is None else self.gravity.tolist(),
                 "driver_forces": {name: {"force": series,
                                          "unit": "N·m" if next(d for d in self.drivers if d["name"] == name)
                                          ["coord"] == "angle" else "N"}
@@ -1857,6 +1920,95 @@ class Mechanism:
                 "analysis": analysis, "interference": [], "clash_frames": {},
                 "summary": summary, "messages": messages,
                 "seconds": time.perf_counter() - started}
+
+
+def part_loads(assembly, result, part, frame):
+    """Everything that pulls on one part at a frame of a solved study, in the part's own
+    coordinates (as its solid is modelled): [{"title", "kind" ("joint" | "spring" | "driver"),
+    "force" N, "moment" N·mm about "point", "point" mm, "axis" (of the joint) or None}].
+    Joints give their reaction, springs their pull at their end, a spring or driver on a joint
+    its force / torque along the joint axis. Together with the part's weight and — in a dynamic
+    study — its inertia they are in balance."""
+    component = cad.assembly_component(assembly, part)
+    if part in result["movers"]:
+        index = result["movers"].index(part)
+        R, t = result["R"][frame, index], result["t"][frame, index]
+    else:
+        R, t = component_pose(component)
+    loads = []
+
+    def add(title, kind, force, moment, point, axis=None):
+        force, moment = np.asarray(force, float), np.asarray(moment, float)
+        if not (np.isfinite(force).all() and np.isfinite(moment).all()) or \
+                (float(np.linalg.norm(force)) < 1e-9 and float(np.linalg.norm(moment)) < 1e-9):
+            return
+        loads.append({"title": title, "kind": kind,
+                      "force": [float(x) for x in R.T @ force],
+                      "moment": [float(x) for x in R.T @ moment],
+                      "point": [float(x) for x in R.T @ (np.asarray(point, float) - t)],
+                      "axis": None if axis is None else [float(x) for x in R.T @ np.asarray(axis, float)]})
+
+    def side(joint):
+        """+1 when the part is the joint's moving part, −1 for its base, else 0."""
+        data = result["reactions"].get(joint)
+        if data is None:
+            return 0.0, None
+        return (1.0 if data["moving"] == part else -1.0 if data["base"] == part else 0.0), data
+    for name in result["reactions"]:
+        sign, data = side(name)
+        if sign:
+            add(f"Joint {name}", "joint", sign * data["force"][frame], sign * data["moment"][frame],
+                data["point"][frame], data["axis"][frame])
+    for name, where in result.get("spring_parts", {}).items():
+        value = float(result["springs"][name]["force"][frame])
+        if "joint" in where:                         # + pushes the joint towards larger values
+            sign, data = side(where["joint"])
+            if sign:
+                axis = data["axis"][frame]
+                turning = where["coord"] == "angle"
+                add(f"Spring {name}", "spring", np.zeros(3) if turning else sign * value * axis,
+                    sign * value * 1000.0 * axis if turning else np.zeros(3), data["point"][frame], axis)
+            continue
+        ends = result["spring_ends"][name][frame]
+        along = ends[1] - ends[0]
+        length = float(np.linalg.norm(along))
+        if length < 1e-12:
+            continue
+        along = along / length                       # + = stretched: it pulls its ends together
+        if where["a"] == part:
+            add(f"Spring {name}", "spring", value * along, np.zeros(3), ends[0])
+        if where["b"] == part:
+            add(f"Spring {name}", "spring", -value * along, np.zeros(3), ends[1])
+    for name, (joint, coord) in result.get("driver_joints", {}).items():
+        sign, data = side(joint)
+        value = float(result["driver_forces"][name]["force"][frame]) if name in result["driver_forces"] else math.nan
+        if sign and math.isfinite(value):
+            axis = data["axis"][frame]
+            turning = coord == "angle"
+            add(f"Driver {name}", "driver", np.zeros(3) if turning else sign * value * axis,
+                sign * value * 1000.0 * axis if turning else np.zeros(3), data["point"][frame], axis)
+    return loads
+
+
+def worst_frame(assembly, result, part):
+    """The frame at which the joints of a part carry the most (the sum of their forces), and
+    that sum in N; (None, 0) when nothing pulls on it."""
+    total = np.zeros(result["valid"])
+    for data in result["reactions"].values():
+        if part in (data["base"], data["moving"]):
+            total += np.nan_to_num(np.linalg.norm(data["force"][:result["valid"]], axis=1))
+    if not len(total) or float(total.max()) <= 1e-9:
+        return None, 0.0
+    return int(np.argmax(total)), float(total.max())
+
+
+def motion_loads_record(assembly, study, result, part, frame):
+    """The loads on a part at a frame as stored with the part for a Structural study."""
+    mass = result.get("masses", {}).get(part)
+    return {"study": study["name"], "part": part, "time": float(result["times"][frame]),
+            "dynamic": bool(result.get("dynamic")), "gravity": bool(result.get("gravity")),
+            "mass_g": None if mass is None else float(mass[0]) * 1e6,
+            "loads": part_loads(assembly, result, part, frame)}
 
 
 def run_study(assembly, study, progress=None, cancelled=None):
@@ -2257,6 +2409,13 @@ class MotionController(QObject):
         self.export_menu = QMenu("Export", d)
         self.export_menu.addAction("Video (GIF / MP4)…", lambda _c=False: self._export_video())
         self.export_menu.addAction("Values over time (CSV)…", lambda _c=False: self._export_csv())
+        self.export_menu.addSeparator()
+        action = self.export_menu.addAction("Loads on a part for a Structural study…",
+                                            lambda _c=False: self._loads_for_structural())
+        action.setToolTip("Joint forces, spring and driver forces on one part at the worst moment "
+                          "(or the shown frame): kept with the part; a Structural study of the part "
+                          "takes them over with Face condition ▾ → Loads from motion")
+        self.export_menu.setToolTipsVisible(True)
         self.act_joint = QAction(self._icon("joint.png"), "Joint", d,
                                  toolTip="Joint — connect two parts: choose the kind, then pick a "
                                          "reference on the base part and one on the moving part")
@@ -4200,6 +4359,10 @@ class MotionController(QObject):
                                                                "to hold the load"),
                                        ("driver", name, None))
                 self.cb_series.addItem(f"{name} — {force} over its stroke", ("stroke", name, None))
+            for name, data in result.get("reactions", {}).items():
+                if np.isfinite(data["force"][:result["valid"]]).any():
+                    self.cb_series.addItem(f"{name} — joint force", ("reaction", name, "force"))
+                    self.cb_series.addItem(f"{name} — joint moment", ("reaction", name, "moment"))
             if result.get("springs"):
                 self.cb_series.addItem("Spring energy", ("energy", None, None))
             if result.get("dynamic"):
@@ -4239,6 +4402,11 @@ class MotionController(QObject):
                                    x=stroke[:valid], x_unit=COORD_UNITS[driver["coord"]])
             else:
                 self.plot.set_data(times, [(name, data["force"][:valid])], data["unit"])
+        elif kind == "reaction":
+            values = result["reactions"][name][coord][:valid] / (1000.0 if coord == "moment" else 1.0)
+            self.plot.set_data(times, [("Size", np.linalg.norm(values, axis=1))] +
+                               [(axis, values[:, n]) for n, axis in enumerate("XYZ")],
+                               "N·m" if coord == "moment" else "N")
         elif kind == "energy":
             self.plot.set_data(times, [("Spring energy", result["energy"][:valid])], "mJ")
         elif kind == "energies":
@@ -4435,6 +4603,74 @@ class MotionController(QObject):
         base = os.path.splitext(path)[0] if path else os.path.join(os.path.expanduser("~"), "motion")
         return base + "_" + self.study()["name"].replace(" ", "_")
 
+    def _loads_for_structural(self, part=None, shown=None):
+        """Keep the loads on one part (joint reactions, springs, drivers) at the worst moment or
+        the shown frame with that part of the project, for a Structural study of it."""
+        result = self._result
+        d = self.dialog
+        if result is None or not result.get("reactions"):
+            d._set_status("Loads for Structural: run a study with forces first (springs, gravity or "
+                          "Forces = Dynamics).")
+            return None
+        sources = {}
+        for component in d.assembly["components"]:
+            source = cad.assembly_find_source(component.get("source_name"), self._objects()) \
+                if component.get("kind") == "project" else None
+            if source is not None and any(component["name"] in (data["base"], data["moving"])
+                                          for data in result["reactions"].values()):
+                sources[component["name"]] = source
+        if not sources:
+            d._set_status("Loads for Structural: no part of the open project is held by a joint of "
+                          "this study (parts imported from files have no model to store the loads with).")
+            return None
+        if part is None:
+            box = cad.QDialog(d)
+            box.setWindowTitle("Loads on a part for a Structural study")
+            form = QFormLayout(box)
+            cb_part, cb_when = QComboBox(), QComboBox()
+            for name in sources:
+                cb_part.addItem(name)
+            cb_when.addItem("Worst moment (largest joint forces)", False)
+            cb_when.addItem("Shown frame", True)
+            form.addRow("Part:", cb_part)
+            form.addRow("At:", cb_when)
+            form.addRow(_hint("The forces of the joints, springs and drivers on the part are kept with "
+                              "it. In a Structural study of the part: Face condition ▾ → Loads from motion."))
+            buttons = cad.QDialogButtonBox(cad.QDialogButtonBox.Ok | cad.QDialogButtonBox.Cancel)
+            buttons.accepted.connect(box.accept)
+            buttons.rejected.connect(box.reject)
+            form.addRow(buttons)
+            cad._style_dialog_widgets(box)
+            if box.exec_() != cad.QDialog.Accepted:
+                return None
+            part, shown = cb_part.currentText(), bool(cb_when.currentData())
+        if part not in sources:
+            return None
+        if result.get("settling"):                   # only the rest position is a balance
+            frame = result["valid"] - 1
+        elif shown:
+            frame = min(self._frame if self._frame is not None else 0, result["valid"] - 1)
+        else:
+            frame, _total = worst_frame(d.assembly, result, part)
+            if frame is None:                        # its joints carry nothing: the largest pull
+                sizes = [sum(float(np.linalg.norm(load["force"])) + 1e-3 * float(np.linalg.norm(load["moment"]))
+                             for load in part_loads(d.assembly, result, part, k))
+                         for k in range(result["valid"])]
+                frame = int(np.argmax(sizes))
+        record = motion_loads_record(d.assembly, self.study(), result, part, frame)
+        if not record["loads"]:
+            d._set_status(f"Loads for Structural: nothing pulls on {part} at t = {record['time']:.4g} s.")
+            return None
+        sources[part]["motion_loads"] = record
+        window = getattr(d, "_window", None)
+        if window is not None and hasattr(window, "_mark_dirty"):
+            window._mark_dirty()
+        largest = max(float(np.linalg.norm(load["force"])) for load in record["loads"])
+        d._set_status(f"{part}: {len(record['loads'])} loads at t = {record['time']:.4g} s (largest "
+                      f"{largest:.4g} N) kept with the part — in a Structural study of it: "
+                      "Face condition ▾ → Loads from motion")
+        return record
+
     def _export_csv(self, path=None):
         result = self._result
         if result is None:
@@ -4465,6 +4701,14 @@ class MotionController(QObject):
         for name, data in result.get("springs", {}).items():
             header += [f"{name} {data['units'][0]}", f"{name} {data['units'][1]}"]
             columns += [data["value"][:valid], data["force"][:valid]]
+        for name, data in result.get("reactions", {}).items():
+            if not np.isfinite(data["force"][:valid]).any():
+                continue
+            header += [f"{name} force {axis} N" for axis in "XYZ"] + [f"{name} force N"] + \
+                [f"{name} moment {axis} N·m" for axis in "XYZ"]
+            columns += [data["force"][:valid, n] for n in range(3)] + \
+                [np.linalg.norm(data["force"][:valid], axis=1)] + \
+                [data["moment"][:valid, n] / 1000.0 for n in range(3)]
         for name, data in result.get("driver_forces", {}).items():
             header.append(f"{name} {'needs' if result.get('dynamic') else 'holds'} {data['unit']}")
             columns.append(data["force"][:valid])

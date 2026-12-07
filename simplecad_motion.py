@@ -244,7 +244,8 @@ def spring_new(kind, name):
             "damping": 0.0,          # damper: N·s/mm (N·mm·s/° on a turning joint); dynamic studies
             "min_length": 0.0, "max_length": 0.0,       # coil bind / longest (0 = none)
             "table": [],                               # [[length or value, force]] instead of the rate
-            "part": ""}                                # the Spring-tool part the values came from
+            "part": "",                                # the Spring-tool part the values came from
+            "magnet": False}                           # an electromagnet: its pull as the table
 
 
 def spring_settings(data):
@@ -255,6 +256,7 @@ def spring_settings(data):
         spring[key] = str(data.get(key, ""))
     for key in ("a_point", "b_point"):
         spring[key] = _vec(data.get(key))
+    spring["magnet"] = bool(data.get("magnet", False)) and spring["kind"] == "linear"
     spring["coord"] = "slide" if data.get("coord") == "slide" else "angle"
     spring["rate"] = _num(data.get("rate"), 1.0, 0.0)
     spring["free"] = data.get("free") if data.get("free") in SPRING_FREE else "assembled"
@@ -691,6 +693,39 @@ def apply_spring_data(spring, data):
     spring["max_length"] = float(data.get("max_length") or 0.0)
 
 
+def component_magnet(component, objects):
+    """Electromagnet data of a component that is a part made with the Electromagnet tool
+    (looked up in the project's objects), or None."""
+    if not component or component.get("kind") != "project":
+        return None
+    source = cad.assembly_find_source(component.get("source_name"), objects)
+    data = (source or {}).get("magnet") or None
+    return data if data and data.get("core") != "air" else None
+
+
+def apply_magnet_data(spring, data, length):
+    """Turn a spring between two points into the pull of an electromagnet: a table of force
+    over length from the magnet's force-against-gap curve at its drive. `length` is the
+    distance of the two points as assembled, where the gap is the magnet's open gap; the
+    closed position (gap 0) becomes the shortest length, a stiff stop."""
+    gap = float(data["gap"])
+    closed = length - gap
+    if closed < -1e-6:
+        raise ValueError("The two points are closer together than the air gap: pick one point on "
+                         "the pole and one on the armature opposite it (or further apart).")
+    closed = max(closed, 0.0)                        # (keep the points apart when closed: a force
+    #                                                  between two points needs a direction)
+    reach = max(3.0 * gap, 1.0)
+    gaps = np.unique(np.concatenate([np.linspace(0.0, max(gap, 1e-3), 25),
+                                     np.linspace(gap, reach, 9), [10.0 * reach]]))
+    _gaps, forces = cad.magnet_curve(data, gaps=gaps)
+    # (points right on the two faces meet when closed: the stop then sits 0.01 mm early)
+    spring.update(magnet=True, rate=0.0, free="assembled", preload=0.0, min_length=max(closed, 0.01),
+                  max_length=0.0,
+                  table=[[float(closed + g), float(f)] for g, f in zip(gaps, forces)])
+    return float(np.interp(gap, gaps, forces)), float(forces[0])
+
+
 def coil_points(a, b, radius, turns=7, lead=0.12):
     """A coil from a to b (n, 3) for the view: straight ends, a helix in between."""
     a, b = np.asarray(a, float), np.asarray(b, float)
@@ -983,6 +1018,7 @@ class Mechanism:
             if spring["kind"] == "linear" and entry["table"] is None and entry["x0"] <= 0:
                 raise MotionError(f"Spring '{spring['name']}': its free length would be "
                                   f"{entry['x0']:.4g} mm (less preload or a higher rate).")
+            entry["magnet"] = bool(spring.get("magnet"))
             entry["k_stop"] = SPRING_STOP * entry["k"]
             entry["force_unit"] = force_unit
             self.springs.append(entry)
@@ -1723,6 +1759,10 @@ class Mechanism:
             messages.append(f"⚠ Near a dead point at t = {dead_point:.4g} s: the driver can hardly "
                             "move the mechanism there (e.g. a crank-slider driven from the slider).")
         for (name, key), when in spring_hits.items():
+            if key == "min" and next(sp for sp in self.springs if sp["name"] == name)["magnet"]:
+                messages.append(f"Electromagnet '{name}' closes: the armature lies on the pole"
+                                + (f" at t = {when:.4g} s." if not settling else "."))
+                continue
             messages.append(f"⚠ Spring '{name}' " + ("is pressed to its shortest length (coil bind)"
                                                      if key == "min" else
                                                      "is stretched beyond its longest length") +
@@ -3077,6 +3117,9 @@ class MotionController(QObject):
             data = component_spring(component, self._objects())
             if data is not None and (data["kind"] == "torsion") == angle:
                 self.cb_spring_part.addItem(component["name"], component["name"])
+            magnet = component_magnet(component, self._objects()) if linear else None
+            if magnet is not None and magnet.get("role") == "core":
+                self.cb_spring_part.addItem(f"{component['name']} (electromagnet)", component["name"])
         self.cb_spring_part.setCurrentIndex(max(0, self.cb_spring_part.findData(spring.get("part", ""))))
         has_parts = self.cb_spring_part.count() > 1
         for widgets, show in (((self._spring_ends_label, self.lbl_spring_ends, self._spring_min_label,
@@ -3130,6 +3173,22 @@ class MotionController(QObject):
     def _objects(self):
         """The objects of the open project (for parts made with the Spring tool)."""
         return getattr(getattr(self.dialog, "_window", None), "state", {}).get("objects", [])
+
+    def _magnet_standoff(self, spring, gap):
+        """Points picked right on the pole and the armature would meet when the magnet closes,
+        and a force between two points needs a direction: move the first point back along the
+        line (into its part), so the two stay apart. The line of the force stays the same."""
+        ends = self._spring_points(spring, assembled=True)
+        if ends is None:
+            return
+        length = float(np.linalg.norm(ends[1] - ends[0]))
+        need = max(5.0, 5.0 * gap)
+        if length < 1e-9 or length - gap >= need:
+            return
+        moved = ends[0] - (ends[1] - ends[0]) / length * (need - (length - gap))
+        component = cad.assembly_component(self.dialog.assembly, spring["a"]) if spring["a"] != WORLD else None
+        spring["a_point"] = [float(x) for x in (moved if component is None else
+                                                cad.assembly_local_point(component, moved))]
 
     def _spring_length(self, spring):
         """Assembled length (mm) of a spring between two points, or None."""
@@ -3261,10 +3320,24 @@ class MotionController(QObject):
         spring["part"] = name or ""
         component = cad.assembly_component(self.dialog.assembly, name) if name else None
         data = component_spring(component, self._objects()) if component is not None else None
+        magnet = component_magnet(component, self._objects()) if component is not None else None
         status = None
+        if not name and spring.get("magnet"):
+            spring.update(magnet=False, table=[], min_length=0.0, rate=1.0)
         if data is not None:
+            spring["magnet"] = False
             apply_spring_data(spring, data)
             status = f"{spring['name']}: values of {name} ({spring_data_text(data)})"
+        elif magnet is not None and spring["kind"] == "linear":
+            try:
+                self._magnet_standoff(spring, float(magnet["gap"]))
+                opened, closed = apply_magnet_data(spring, magnet, self._spring_length(spring) or 0.0)
+                status = (f"{spring['name']}: pull of {name} — {opened:.3g} N at the assembled gap of "
+                          f"{magnet['gap']:.3g} mm, {closed:.3g} N closed (as a force table; untick the "
+                          "spring to switch the magnet off)")
+            except (ValueError, TypeError, AttributeError) as ex:
+                spring["part"] = ""
+                status = f"⚠ {ex}"
         self._edited(status)
         self._fill_tree()
         self._show_page()

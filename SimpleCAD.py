@@ -20860,6 +20860,515 @@ def spring_mesh(parameters):
     return np.asarray(vertices, float).tolist(), [tuple(int(i) for i in tri) for tri in triangles]
 
 
+# ── electromagnets and relays (Phase 7e): coil, magnetic circuit, force against the air gap ──
+MU0 = 4e-7 * math.pi                             # T·m/A
+MAGNET_SHAPES = {"plunger": "Plunger solenoid", "relay": "U-yoke relay (hinged armature)",
+                 "ei": "E-I core", "pot": "Pot magnet"}
+# core material: (title, relative permeability at low flux, saturation flux density T)
+MAGNET_CORES = {"steel1010": ("Steel 1010", 1500.0, 2.05), "iron": ("Pure iron", 5000.0, 2.15),
+                "silicon": ("Silicon steel", 7000.0, 1.95), "ferrite": ("Ferrite (MnZn)", 2300.0, 0.45),
+                "air": ("No core (air coil)", 1.0, 0.0)}
+MAGNET_LEAKAGE = {"plunger": 1.1, "relay": 1.25, "ei": 1.1, "pot": 1.05}    # core flux / gap flux
+MAGNET_INSULATION = {"A": 105.0, "B": 130.0, "F": 155.0, "H": 180.0}        # class: °C
+# enamelled round copper wire, grade 1: bare diameter → typical diameter over the enamel (mm)
+MAGNET_WIRE_TABLE = ((0.05, 0.062), (0.1, 0.121), (0.2, 0.230), (0.315, 0.352), (0.5, 0.548),
+                     (0.71, 0.767), (1.0, 1.068), (1.5, 1.578), (2.0, 2.082), (3.0, 3.09))
+MAGNET_COPPER_OHM_MM = 1.724e-5                  # resistivity at 20 °C in Ω·mm
+MAGNET_COPPER_ALPHA = 0.00393                    # per K
+MAGNET_BOBBIN = 0.8                              # bobbin wall and flange, mm
+MAGNET_CLEARANCE = 0.2                           # plunger to its guide, mm
+MAGNET_HINGE_GAP = 0.03                          # relay armature on its yoke edge, mm
+MAGNET_STILL_AIR_W_M2K = 12.0                    # convection + radiation of a small warm part
+MAGNET_DEFAULT = {"shape": "plunger", "core": "steel1010", "core_d": 8.0, "coil_length": 20.0,
+                  "coil_od": 20.0, "frame_t": 2.0, "gap": 2.0, "residual": 0.05,
+                  "wire_d": 0.2, "turns": 0, "drive": "voltage", "voltage": 12.0, "current": 0.5,
+                  "temperature": 20.0, "fringing": 1.0, "leakage": 0.0, "insulation": "B",
+                  "spring_rate": 0.0, "spring_force": 0.0, "target_force": 0.0}
+
+
+def magnet_parameters(data=None):
+    """Checked parameters of an electromagnet (see MAGNET_DEFAULT). Lengths in mm; `gap` is the
+    air gap of the open position, `residual` the non-magnetic rest gap when closed; `turns` 0
+    fills the winding space; `leakage` 0 takes the usual value of the shape; `spring_force` is
+    the return spring's force in the open position and `spring_rate` its rate."""
+    data = dict(MAGNET_DEFAULT, **(data or {}))
+    p = {"shape": data["shape"] if data["shape"] in MAGNET_SHAPES else "plunger",
+         "core": data["core"] if data["core"] in MAGNET_CORES else "steel1010",
+         "drive": "current" if data["drive"] == "current" else "voltage",
+         "insulation": data["insulation"] if data["insulation"] in MAGNET_INSULATION else "B",
+         "turns": max(0, int(round(float(data["turns"]))))}
+    for key, low, high in (("core_d", 0.5, 1000.0), ("coil_length", 2.0, 2000.0), ("coil_od", 1.0, 2000.0),
+                           ("frame_t", 0.2, 500.0), ("gap", 0.0, 500.0), ("residual", 0.0, 50.0),
+                           ("wire_d", 0.02, 5.0), ("voltage", 0.0, 1e5), ("current", 0.0, 1e4),
+                           ("temperature", -60.0, 300.0), ("fringing", 0.0, 3.0), ("leakage", 0.0, 10.0),
+                           ("spring_rate", 0.0, 1e6), ("spring_force", 0.0, 1e7),
+                           ("target_force", 0.0, 1e7)):
+        value = float(data[key])
+        if not math.isfinite(value):
+            value = float(MAGNET_DEFAULT[key])
+        p[key] = min(max(value, low), high)
+    if 0.0 < p["leakage"] < 1.0:
+        p["leakage"] = 1.0
+    return p
+
+
+def magnet_wire_od(d):
+    """Diameter over the enamel of a round copper wire (grade 1, typical)."""
+    xs, ys = zip(*MAGNET_WIRE_TABLE)
+    if d <= xs[0]:
+        return d * ys[0] / xs[0]
+    if d >= xs[-1]:
+        return d + (ys[-1] - xs[-1])
+    return float(np.interp(d, xs, ys))
+
+
+def magnet_bh(core, h):
+    """Flux density (T) of a core material at the field strength h (A/m): linear at low flux,
+    levelling off at the saturation flux density (an arctangent curve)."""
+    _title, mu_r, saturation = MAGNET_CORES[core]
+    h = np.asarray(h, float)
+    if saturation <= 0:
+        return MU0 * h
+    return MU0 * h + saturation * (2.0 / math.pi) * np.arctan(
+        math.pi * (mu_r - 1.0) * MU0 * h / (2.0 * saturation))
+
+
+_MAGNET_BH_TABLES = {}
+
+
+def magnet_hb(core, b):
+    """Field strength (A/m) a core material needs for the flux density b (T)."""
+    table = _MAGNET_BH_TABLES.get(core)
+    if table is None:
+        h = np.concatenate([[0.0], np.logspace(-1, 7, 600)])
+        table = _MAGNET_BH_TABLES[core] = (magnet_bh(core, h), h)
+    bs, hs = table
+    b = np.asarray(b, float)
+    return np.where(b <= bs[-1], np.interp(b, bs, hs), hs[-1] + (b - bs[-1]) / MU0)
+
+
+def magnet_geometry(parameters):
+    """The magnetic circuit of a shape, from the same dimensions its solids are built with:
+    {"sections": [(name, length mm, area mm², part)] of the iron path, "working": the working
+    air gaps [("round", d) | ("rect", a, b, count) | ("ring", d_in, d_out)], all in series,
+    "parasitic": fixed gaps [(name, length, area)], "window": (inner perimeter, build height,
+    length) of the winding space, "surface": outside area mm² for the cooling estimate}."""
+    p = magnet_parameters(parameters)
+    shape, d, L, ro, t = p["shape"], p["core_d"], p["coil_length"], p["coil_od"] / 2.0, p["frame_t"]
+    wall = MAGNET_BOBBIN
+    pole = math.pi * d * d / 4.0
+    inner = d / 2.0 + wall + (MAGNET_CLEARANCE if shape == "plunger" else 0.0)
+    if shape == "ei":
+        a = b = d
+        window_w = ro - a / 2.0
+        if window_w < wall + 2.0 * p["wire_d"]:
+            raise ValueError("The coil is too thin: make its outside diameter larger than the core.")
+        full = a * b
+        sections = [("Centre limb", L + a / 4.0, full, "core"), ("Back yoke", window_w + 0.75 * a, full, "core"),
+                    ("Outer limbs", L + a / 4.0, full, "core"), ("I bar", window_w + 0.75 * a, full, "armature")]
+        working = [("rect", a, b, 1), ("rect", a / 2.0, b, 2)]
+        parasitic = []
+        perimeter = 2.0 * (a + b) + 2.0 * math.pi * wall
+        build = window_w - wall - 0.3
+        width = 2.0 * a + 2.0 * window_w
+        depth = b + 2.0 * window_w
+        surface = 2.0 * (width * depth + (width + depth) * (L + a))
+    else:
+        if ro - inner < 2.0 * p["wire_d"]:
+            raise ValueError("The coil is too thin: make its outside diameter larger than the core.")
+        ring = math.pi * ((ro + t) ** 2 - ro ** 2)
+        radial_length = ro + t / 2.0 - d / 4.0
+        radial_area = 2.0 * math.pi * 0.5 * (d / 2.0 + ro + t / 2.0) * t
+        perimeter = 2.0 * math.pi * inner
+        build = ro - inner
+        if shape == "plunger":
+            stop = 0.3 * L
+            sections = [("Plunger", max(L - stop - p["gap"], 0.0) + t / 2.0, pole, "armature"),
+                        ("Fixed pole", stop, pole, "core"), ("Bottom plate", radial_length, radial_area, "core"),
+                        ("Tube", L + t, ring, "core"), ("Top plate", radial_length, radial_area, "core")]
+            working = [("round", d)]
+            parasitic = [("Plunger guide", MAGNET_CLEARANCE, math.pi * d * t)]
+            surface = 2.0 * math.pi * (ro + t) ** 2 + 2.0 * math.pi * (ro + t) * (L + 2.0 * t)
+        elif shape == "pot":
+            sections = [("Centre pole", L, pole, "core"), ("Bottom", radial_length, radial_area, "core"),
+                        ("Wall", L, ring, "core"), ("Armature disc", radial_length, radial_area, "armature")]
+            working = [("round", d), ("ring", 2.0 * ro, 2.0 * (ro + t))]
+            parasitic = []
+            surface = 2.0 * math.pi * (ro + t) ** 2 + 2.0 * math.pi * (ro + t) * (L + t)
+        else:                                        # relay: core, base, upright yoke, armature
+            width = 2.0 * ro
+            reach = ro + 0.5 + t / 2.0
+            sections = [("Core", L, pole, "core"), ("Base", reach, width * t, "core"),
+                        ("Yoke", L, width * t, "core"), ("Armature", reach, width * t, "armature")]
+            working = [("round", d)]
+            parasitic = [("Armature hinge", MAGNET_HINGE_GAP, width * t)]
+            surface = 2.0 * math.pi * ro * L + 2.0 * math.pi * ro * ro + 2.0 * width * (reach + ro) + 2.0 * width * L
+    length = L - 2.0 * wall
+    if length < 2.0 * p["wire_d"]:
+        raise ValueError("The coil is too short for this wire.")
+    return {"sections": sections, "working": working, "parasitic": parasitic,
+            "window": (perimeter, build, length), "surface": surface, "pole_area": pole}
+
+
+def magnet_coil(parameters, geometry=None):
+    """The winding: turns (given, or what fits), layers, wire length, resistance at the coil
+    temperature, copper mass, fill factor, and current, voltage and power of the drive."""
+    p = magnet_parameters(parameters)
+    geometry = geometry or magnet_geometry(p)
+    perimeter, build, length = geometry["window"]
+    d = p["wire_d"]
+    od = magnet_wire_od(d)
+    per_layer = int(length // od)
+    layers_max = int(build // od)
+    fits = per_layer * layers_max
+    if fits < 1:
+        raise ValueError("No turn of this wire fits the winding space.")
+    turns = p["turns"] or fits
+    layers = int(math.ceil(turns / per_layer))
+    mean_turn = perimeter + math.pi * layers * od            # mm
+    wire_length = turns * mean_turn
+    area = math.pi * d * d / 4.0
+    r20 = MAGNET_COPPER_OHM_MM * wire_length / area
+    resistance = r20 * (1.0 + MAGNET_COPPER_ALPHA * (p["temperature"] - 20.0))
+    if p["drive"] == "current":
+        current = p["current"]
+        voltage = current * resistance
+    else:
+        voltage = p["voltage"]
+        current = voltage / resistance
+    return {"turns": turns, "fits": fits, "per_layer": per_layer, "layers": layers,
+            "layers_max": layers_max, "wire_od": od, "wire_length_m": wire_length / 1000.0,
+            "r20": r20, "resistance": resistance, "mass_g": wire_length * area * 8.96e-3,
+            "fill": turns * area / (build * length), "current": current, "voltage": voltage,
+            "power": current * current * resistance, "density": current / area,
+            "ampere_turns": turns * current}
+
+
+def _magnet_gap_reluctance(p, geometry, gap):
+    """Reluctance (A/Wb) of the working gaps in series at an air gap (mm, without the rest
+    gap): each gap's area grows by the fringing at its rim."""
+    g = gap + p["residual"]
+    spread = p["fringing"] * g
+    total = 0.0
+    for item in geometry["working"]:
+        if item[0] == "round":
+            area = math.pi / 4.0 * (item[1] + spread) ** 2
+        elif item[0] == "ring":
+            area = math.pi / 4.0 * ((item[2] + spread) ** 2 - max(item[1] - spread, 0.0) ** 2)
+        else:
+            area = item[3] * (item[1] + spread) * (item[2] + spread)
+        total += g * 1e-3 / (MU0 * area * 1e-6)
+    return total
+
+
+def _magnet_leakage(p):
+    return p["leakage"] if p["leakage"] >= 1.0 else MAGNET_LEAKAGE[p["shape"]]
+
+
+def _magnet_drop(p, geometry, flux):
+    """Ampere-turns the iron path and the fixed gaps take at a gap flux (Wb)."""
+    core_flux = _magnet_leakage(p) * flux
+    lengths = np.array([s[1] for s in geometry["sections"]]) * 1e-3
+    areas = np.array([s[2] for s in geometry["sections"]]) * 1e-6
+    drop = float((magnet_hb(p["core"], core_flux / areas) * lengths).sum())
+    for _name, length, area in geometry["parasitic"]:
+        drop += core_flux * length * 1e-3 / (MU0 * area * 1e-6)
+    return drop
+
+
+def _magnet_force_factor(p, geometry, gap):
+    """dR/dg of the working gaps (A/Wb per m): the force is ½·flux²·dR/dg."""
+    step = 1e-4
+    return (_magnet_gap_reluctance(p, geometry, gap + step) -
+            _magnet_gap_reluctance(p, geometry, gap)) / (step * 1e-3)
+
+
+def magnet_solve(parameters, gap=None, ampere_turns=None, geometry=None):
+    """Flux and force of the magnetic circuit at an air gap (default: the open gap) and a
+    magnetomotive force (default: turns × current of the coil): {"ampere_turns", "flux" (in
+    the gap, Wb), "core_flux", "force" N, "inductance" H, "reluctance" A/Wb (all of it),
+    "gap_reluctance", "sections": [(name, B in T, share of the ampere-turns)],
+    "saturated": names of sections close to saturation}."""
+    p = magnet_parameters(parameters)
+    geometry = geometry or magnet_geometry(p)
+    gap = p["gap"] if gap is None else max(float(gap), 0.0)
+    coil = magnet_coil(p, geometry)
+    if ampere_turns is None:
+        ampere_turns = coil["ampere_turns"]
+    turns = coil["turns"]
+    if p["core"] == "air":
+        perimeter, build, length = geometry["window"]
+        mean_d = (perimeter + math.pi * coil["layers"] * coil["wire_od"]) / math.pi * 1e-3
+        length = length * 1e-3
+        b = MU0 * ampere_turns / math.hypot(length, mean_d)
+        inductance = MU0 * turns ** 2 * (math.pi * mean_d ** 2 / 4.0) / length / (1.0 + 0.45 * mean_d / length)
+        flux = b * math.pi * mean_d ** 2 / 4.0
+        return {"ampere_turns": ampere_turns, "gap": gap, "flux": flux, "core_flux": flux, "force": 0.0,
+                "inductance": inductance, "reluctance": turns ** 2 / inductance,
+                "gap_reluctance": 0.0, "sections": [("Coil centre (air)", b, 1.0)], "saturated": []}
+    gap_reluctance = _magnet_gap_reluctance(p, geometry, gap)
+    areas = np.array([s[2] for s in geometry["sections"]]) * 1e-6
+    saturation = MAGNET_CORES[p["core"]][2]
+    leakage = _magnet_leakage(p)
+    low = 0.0
+    high = ampere_turns / gap_reluctance if gap_reluctance > 0 else \
+        float(areas.min()) * (saturation + MU0 * ampere_turns / 1e-3) / leakage
+    for _ in range(60):
+        flux = 0.5 * (low + high)
+        if _magnet_drop(p, geometry, flux) + flux * gap_reluctance > ampere_turns:
+            high = flux
+        else:
+            low = flux
+    flux = 0.5 * (low + high)
+    core_flux = leakage * flux
+    densities = core_flux / areas
+    fields = magnet_hb(p["core"], densities)
+    sections = [(s[0], float(b), float(h) * s[1] * 1e-3 / max(ampere_turns, 1e-300))
+                for s, b, h in zip(geometry["sections"], densities, fields)]
+    return {"ampere_turns": ampere_turns, "gap": gap, "flux": flux, "core_flux": core_flux,
+            "force": max(0.5 * flux * flux * _magnet_force_factor(p, geometry, gap), 0.0),
+            "inductance": turns ** 2 * core_flux / max(ampere_turns, 1e-300),
+            "reluctance": ampere_turns / max(core_flux, 1e-300), "gap_reluctance": gap_reluctance,
+            "sections": sections,
+            "saturated": [name for name, b, _share in sections if b > 0.85 * saturation]}
+
+
+def magnet_ampere_turns(parameters, force, gap=None, geometry=None):
+    """Ampere-turns needed for a force (N) at an air gap; inf when the core saturates first."""
+    p = magnet_parameters(parameters)
+    geometry = geometry or magnet_geometry(p)
+    if p["core"] == "air":
+        return math.inf
+    gap = p["gap"] if gap is None else max(float(gap), 0.0)
+    if force <= 0:
+        return 0.0
+    flux = math.sqrt(2.0 * force / _magnet_force_factor(p, geometry, gap))
+    areas = np.array([s[2] for s in geometry["sections"]]) * 1e-6
+    if float((_magnet_leakage(p) * flux / areas).max()) > 1.15 * MAGNET_CORES[p["core"]][2]:
+        return math.inf
+    return _magnet_drop(p, geometry, flux) + flux * _magnet_gap_reluctance(p, geometry, gap)
+
+
+def magnet_curve(parameters, count=41, ampere_turns=None, gaps=None):
+    """(gaps mm, forces N) from closed to the open gap (or at the given gaps)."""
+    p = magnet_parameters(parameters)
+    geometry = magnet_geometry(p)
+    if gaps is None:
+        gaps = np.linspace(0.0, max(p["gap"], 1e-3), count)
+    gaps = np.asarray(gaps, float)
+    return gaps, np.array([magnet_solve(p, g, ampere_turns, geometry)["force"] for g in gaps])
+
+
+def magnet_spring_force(parameters, gap):
+    """Force of the return spring at a gap: its force in the open position plus its rate times
+    the way the armature has closed."""
+    p = magnet_parameters(parameters)
+    return p["spring_force"] + p["spring_rate"] * (p["gap"] - np.asarray(gap, float))
+
+
+def magnet_switching(parameters):
+    """Pull-in and drop-out of a magnet against its return spring: {"pull_in", "drop_out" (in V
+    for a voltage drive, in A for a current drive), "pull_in_at" (the gap that needs the most),
+    "unit", "holding" (force closed), "reserve" (holding − spring force closed)} or None
+    without a return spring."""
+    p = magnet_parameters(parameters)
+    if p["spring_force"] <= 0 and p["spring_rate"] <= 0 or p["core"] == "air":
+        return None
+    geometry = magnet_geometry(p)
+    coil = magnet_coil(p, geometry)
+    gaps = np.linspace(0.0, p["gap"], 31)
+    needs = [magnet_ampere_turns(p, float(magnet_spring_force(p, g)), g, geometry) for g in gaps]
+    worst = int(np.argmax(needs))
+    per_unit = coil["turns"] / (coil["resistance"] if p["drive"] == "voltage" else 1.0)
+    holding = magnet_solve(p, 0.0, geometry=geometry)["force"]
+    return {"pull_in": needs[worst] / per_unit, "pull_in_at": float(gaps[worst]),
+            "drop_out": needs[0] / per_unit, "unit": "V" if p["drive"] == "voltage" else "A",
+            "holding": holding, "reserve": holding - float(magnet_spring_force(p, 0.0))}
+
+
+def magnet_warm(parameters, ambient=20.0):
+    """Rough steady temperature of the coil in still air: the whole magnet's outside gives off
+    the coil loss (12 W/m²K); with a voltage drive the resistance and the loss follow the
+    temperature. Returns (coil temperature °C, power W, current A)."""
+    p = magnet_parameters(parameters)
+    geometry = magnet_geometry(p)
+    temperature = ambient
+    for _ in range(60):
+        coil = magnet_coil(dict(p, temperature=temperature), geometry)
+        new = ambient + coil["power"] / (MAGNET_STILL_AIR_W_M2K * geometry["surface"] * 1e-6)
+        if abs(new - temperature) < 1e-3:
+            break
+        temperature = min(0.5 * (temperature + new), 2000.0)
+    return temperature, coil["power"], coil["current"]
+
+
+def magnet_design(parameters):
+    """All results of the Electromagnet tool: {"coil", "open" and "closed" (magnet_solve at
+    the open gap and closed), "curve" (gaps, forces), "switching", "warm", "target" (ampere-
+    turns for the target force or None), "warnings"}."""
+    p = magnet_parameters(parameters)
+    geometry = magnet_geometry(p)
+    coil = magnet_coil(p, geometry)
+    result = {"parameters": p, "geometry": geometry, "coil": coil,
+              "open": magnet_solve(p, None, geometry=geometry),
+              "closed": magnet_solve(p, 0.0, geometry=geometry),
+              "curve": magnet_curve(p), "switching": magnet_switching(p), "warm": magnet_warm(p),
+              "target": magnet_ampere_turns(p, p["target_force"], geometry=geometry)
+              if p["target_force"] > 0 else None}
+    warnings = []
+    if p["turns"] > coil["fits"]:
+        warnings.append(f"{p['turns']} turns do not fit the winding space ({coil['fits']} fit).")
+    if p["core"] == "air":
+        warnings.append("Without a core there is no working gap: the force on a part is not calculated.")
+    for key, where in (("open", "open"), ("closed", "closed")):
+        if result[key]["saturated"]:
+            warnings.append(f"Close to saturation when {where}: " + ", ".join(result[key]["saturated"])
+                            + " (more current hardly adds force).")
+    limit = MAGNET_INSULATION[p["insulation"]]
+    if result["warm"][0] > limit:
+        warnings.append(f"Left on, the coil reaches about {result['warm'][0]:.0f} °C in still air: "
+                        f"above class {p['insulation']} ({limit:.0f} °C). Use it for short pulses only, "
+                        "or lower the power.")
+    switching = result["switching"]
+    if switching is not None:
+        drive = p["voltage"] if p["drive"] == "voltage" else p["current"]
+        if not math.isfinite(switching["pull_in"]):
+            warnings.append("The magnet cannot pull in against this spring: the core saturates first.")
+        elif switching["pull_in"] > drive:
+            warnings.append(f"Does not pull in: it needs {switching['pull_in']:.3g} {switching['unit']}.")
+        elif switching["pull_in"] > 0.8 * drive:
+            warnings.append("Little reserve: pull-in needs more than 80 % of the drive (a warm coil "
+                            "and a low supply voltage may not switch).")
+    result["warnings"] = warnings
+    return result
+
+
+def magnet_text(design):
+    """The results as lines of text."""
+    p, coil, opened, closed = design["parameters"], design["coil"], design["open"], design["closed"]
+    lines = [f"Coil: {coil['turns']} turns in {coil['layers']} layer{'s' if coil['layers'] != 1 else ''} "
+             f"({coil['fits']} fit), {coil['wire_length_m']:.3g} m of wire, {coil['mass_g']:.3g} g copper, "
+             f"fill {100 * coil['fill']:.0f} %",
+             f"Resistance {coil['resistance']:.4g} Ω at {p['temperature']:.0f} °C · {coil['voltage']:.4g} V · "
+             f"{_magnet_si(coil['current'], 'A')} · {coil['power']:.3g} W · {coil['ampere_turns']:.4g} ampere-turns "
+             f"· {coil['density']:.3g} A/mm²"]
+    if p["core"] == "air":
+        lines.append(f"Flux density at the coil centre {1000 * opened['sections'][0][1]:.3g} mT · "
+                     f"inductance {_magnet_si(opened['inductance'], 'H')}")
+    else:
+        lines += [f"Open, gap {p['gap']:.3g} mm: force {opened['force']:.3g} N · flux "
+                  f"{1e6 * opened['flux']:.3g} µWb · inductance {_magnet_si(opened['inductance'], 'H')}",
+                  f"Closed (rest gap {p['residual']:.3g} mm): holding force {closed['force']:.3g} N · "
+                  f"inductance {_magnet_si(closed['inductance'], 'H')}",
+                  "Flux density closed: " + ", ".join(f"{name} {b:.2f} T" for name, b, _s in closed["sections"])]
+    if design["target"] is not None:
+        need = design["target"]
+        lines.append(f"{p['target_force']:.3g} N at the open gap needs " +
+                     ("more than the core can carry (saturation)." if not math.isfinite(need) else
+                      f"{need:.4g} ampere-turns = {_magnet_si(need / coil['turns'], 'A')} "
+                      f"({need / coil['turns'] * coil['resistance']:.3g} V)."))
+    switching = design["switching"]
+    if switching is not None and math.isfinite(switching["pull_in"]):
+        unit = switching["unit"]
+        lines.append(f"Against the spring: pull-in {switching['pull_in']:.3g} {unit} (hardest at a gap of "
+                     f"{switching['pull_in_at']:.3g} mm), drop-out {switching['drop_out']:.3g} {unit}, "
+                     f"closed {switching['reserve']:.3g} N more than the spring")
+    temperature, power, _current = design["warm"]
+    lines.append(f"Left on in still air at 20 °C: coil about {temperature:.0f} °C ({power:.3g} W; a rough "
+                 "estimate — the Thermal study gives the real value)")
+    return lines
+
+
+def _magnet_si(value, unit):
+    for factor, prefix in ((1.0, ""), (1e-3, "m"), (1e-6, "µ")):
+        if abs(value) >= factor:
+            return f"{value / factor:.3g} {prefix}{unit}"
+    return f"{value / 1e-6:.3g} µ{unit}"
+
+
+def magnet_data(parameters):
+    """What the parts of an electromagnet carry ("magnet"): the parameters plus the values other
+    tools use (turns, resistance at 20 °C, force when open and closed)."""
+    design = magnet_design(parameters)
+    return dict(design["parameters"], turns_used=design["coil"]["turns"], r20=design["coil"]["r20"],
+                force_open=design["open"]["force"], force_closed=design["closed"]["force"],
+                inductance_open=design["open"]["inductance"])
+
+
+def magnet_meshes(parameters, segments=64):
+    """The solids of an electromagnet in its own frame (axis +Z, the coil from z = 0 to its
+    length, the armature at the open gap): {"core": (vertices, triangles), "coil", "armature"}
+    (no core and armature without a core material). The relay's armature is tilted about its
+    hinge on the yoke so that its gap over the core is the open gap."""
+    import manifold3d as m3
+    p = magnet_parameters(parameters)
+    magnet_geometry(p)
+    shape, d, L, ro, t, g = p["shape"], p["core_d"], p["coil_length"], p["coil_od"] / 2.0, p["frame_t"], p["gap"]
+    wall, clear = MAGNET_BOBBIN, MAGNET_CLEARANCE
+
+    def cylinder(radius, z0, z1):
+        return m3.Manifold.cylinder(z1 - z0, radius, radius, segments).translate([0.0, 0.0, z0])
+
+    def ring(inner, outer, z0, z1):
+        return cylinder(outer, z0, z1) - cylinder(inner, z0 - 1.0, z1 + 1.0)
+
+    def block(x0, x1, y0, y1, z0, z1):
+        return m3.Manifold.cube([x1 - x0, y1 - y0, z1 - z0]).translate([x0, y0, z0])
+
+    air = p["core"] == "air"
+    core = armature = None
+    if shape == "ei":
+        a = b = d
+        window = ro - a / 2.0
+        half = a / 2.0 + window + a / 2.0
+        coil = block(-(a / 2.0 + window - 0.3), a / 2.0 + window - 0.3, -(b / 2.0 + window - 0.3),
+                     b / 2.0 + window - 0.3, 0.2, L - 0.2) - \
+            block(-(a / 2.0 + 0.1), a / 2.0 + 0.1, -(b / 2.0 + 0.1), b / 2.0 + 0.1, -1.0, L + 1.0)
+        if not air:
+            core = block(-half, half, -b / 2.0, b / 2.0, -a / 2.0, 0.0) + \
+                block(-a / 2.0, a / 2.0, -b / 2.0, b / 2.0, 0.0, L) + \
+                block(-half, -half + a / 2.0, -b / 2.0, b / 2.0, 0.0, L) + \
+                block(half - a / 2.0, half, -b / 2.0, b / 2.0, 0.0, L)
+            armature = block(-half, half, -b / 2.0, b / 2.0, L + g, L + g + a / 2.0)
+    else:
+        inner = d / 2.0 + (clear if shape == "plunger" else 0.1)
+        coil = ring(inner, ro - (0.0 if shape == "relay" else 0.1), 0.1, L - 0.1)
+        if air:
+            pass
+        elif shape == "plunger":
+            stop = 0.3 * L
+            core = cylinder(ro + t, -t, 0.0) + ring(ro, ro + t, 0.0, L) + \
+                ring(d / 2.0 + clear, ro + t, L, L + t) + cylinder(d / 2.0, 0.0, stop)
+            armature = cylinder(d / 2.0, stop + g, stop + g + (L - stop) + t + 0.25 * L)
+        elif shape == "pot":
+            core = cylinder(ro + t, -t, 0.0) + ring(ro, ro + t, 0.0, L) + cylinder(d / 2.0, 0.0, L)
+            armature = cylinder(ro + t, L + g, L + g + t)
+        else:
+            hinge = ro + 0.5                         # inner face of the upright yoke
+            core = cylinder(d / 2.0, 0.0, L) + block(-ro, hinge + t, -ro, ro, -t, 0.0) + \
+                block(hinge, hinge + t, -ro, ro, 0.0, L)
+            reach = hinge + t                        # it rocks on the yoke's outer top edge
+            plate = block(-(reach + d / 2.0 + 1.0), 0.0, -ro, ro, 0.0, t)
+            angle = math.degrees(math.atan2(g, reach))
+            armature = plate.rotate([0.0, angle, 0.0]).translate([reach, 0.0, L])
+
+    def mesh(solid):
+        if solid is None:
+            return None
+        data = solid.to_mesh()
+        vertices = np.asarray(data.vert_properties)[:, :3].astype(float)
+        return vertices.tolist(), [tuple(int(i) for i in tri) for tri in np.asarray(data.tri_verts)]
+    return {"core": mesh(core), "coil": mesh(coil), "armature": mesh(armature)}
+
+
+def magnet_pole_points(parameters):
+    """Where the magnetic pull acts, in the magnet's own frame: (point on the core's pole face,
+    point on the armature opposite it at the open gap)."""
+    p = magnet_parameters(parameters)
+    level = 0.3 * p["coil_length"] if p["shape"] == "plunger" else p["coil_length"]
+    return np.array([0.0, 0.0, level]), np.array([0.0, 0.0, level + p["gap"]])
+
+
 # ── fasteners (Phase 7c): screws, nuts, washers, heat-set inserts and the joint check ────────
 FASTENER_KINDS = {"cap": "Socket head cap screw (ISO 4762)", "hex": "Hex head screw (ISO 4017)",
                   "countersunk": "Countersunk screw (ISO 10642)", "nut": "Hex nut (ISO 4032)",
@@ -21567,6 +22076,47 @@ def assembly_place_fasteners(assembly, objects):
         point, normal = assembly_world_point(component, origin), assembly_world_direction(component, axis)
         assembly_add_mate(assembly, component, host, point, normal, point, normal,
                           "screw axis", "hole axis")
+        placed.append(component["name"])
+    return placed
+
+
+def assembly_place_magnets(assembly, objects):
+    """Coil and armature of an electromagnet follow its core into the assembly: each one whose
+    core is in the assembly, and that is not aligned to anything yet, is put where it sits in
+    the project (the armature at the open gap); the coil is also aligned to the core, so it
+    stays on it. Returns the names placed."""
+    def magnet_of(component):
+        if component.get("kind") != "project":
+            return None
+        return (assembly_find_source(component.get("source_name"), objects) or {}).get("magnet")
+    cores = {}
+    for component in assembly["components"]:
+        data = magnet_of(component)
+        if data and data.get("role") == "core":
+            cores[data.get("set")] = component
+    placed = []
+    for component in assembly["components"]:
+        data = magnet_of(component)
+        host = cores.get(data.get("set")) if data and data.get("role") in ("coil", "armature") else None
+        if host is None or any(component["name"] in (c["moving"], c.get("target"))
+                               for c in assembly["constraints"]):
+            continue
+        rotation = _import_rotation_matrix(host["rotation"])
+        pivot_h, pivot_c = np.asarray(host["pivot"], float), np.asarray(component["pivot"], float)
+        new_rotation = [float(x) for x in host["rotation"]]
+        new_position = [float(x) for x in np.asarray(host["position"], float) + pivot_h - pivot_c
+                        + rotation @ (pivot_c - pivot_h)]
+        if data["role"] == "armature" and placed.count(component["name"]) == 0 and \
+                np.allclose(component["position"], new_position, atol=1e-9) and \
+                np.allclose(component["rotation"], new_rotation, atol=1e-9):
+            continue
+        component["rotation"], component["position"] = new_rotation, new_position
+        if data["role"] == "coil":
+            pole, _armature = magnet_pole_points(data)
+            point = assembly_world_point(component, pole)
+            normal = assembly_world_direction(component, np.array([0.0, 0.0, 1.0]))
+            assembly_add_mate(assembly, component, host, point, normal, point, normal,
+                              "coil axis", "core axis")
         placed.append(component["name"])
     return placed
 
@@ -31867,6 +32417,209 @@ class SpringDialog(QDialog):
                                     [f"⚠ {text}" for text in design["warnings"]]).rstrip())
 
 
+class MagnetCurve(QWidget):
+    """Force against the air gap of an electromagnet, with its return spring."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMinimumSize(360, 190)
+        self._gaps = self._forces = self._spring = None
+        self._log = False
+
+    def set_curves(self, gaps, forces, spring=None):
+        self._gaps, self._forces, self._spring = gaps, forces, spring
+        # a force that spans decades reads better on a logarithmic axis
+        positive = [f for f in forces if f > 0] if forces is not None else []
+        self._log = bool(positive) and max(positive) > 30.0 * min(positive)
+        self.update()
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.fillRect(self.rect(), QColor(28, 31, 36))
+        if self._gaps is None or len(self._gaps) < 2:
+            return
+        left, top, right, bottom = 52, 10, self.width() - 12, self.height() - 26
+        gaps = np.asarray(self._gaps, float)
+        curves = [(np.asarray(self._forces, float), QColor(240, 150, 60), "Magnet")]
+        if self._spring is not None:
+            curves.append((np.asarray(self._spring, float), QColor(110, 190, 255), "Spring"))
+        values = np.concatenate([c[0] for c in curves])
+        values = values[np.isfinite(values) & (values > 0)] if self._log else values[np.isfinite(values)]
+        if not len(values):
+            return
+        low = math.log10(values.min()) if self._log else 0.0
+        high = math.log10(values.max()) if self._log else max(float(values.max()), 1e-12)
+        if high - low < 1e-9:
+            high = low + 1.0
+        span = max(float(gaps[-1] - gaps[0]), 1e-12)
+
+        def point(gap, force):
+            level = math.log10(max(force, 10 ** low)) if self._log else force
+            return QPointF(left + (gap - gaps[0]) / span * (right - left),
+                           bottom - (level - low) / (high - low) * (bottom - top))
+        painter.setPen(QPen(QColor(90, 96, 106), 1))
+        painter.drawRect(left, top, right - left, bottom - top)
+        painter.setPen(QColor(170, 178, 189))
+        font = painter.font(); font.setPointSize(8); painter.setFont(font)
+        for share in (0.0, 0.5, 1.0):
+            level = low + share * (high - low)
+            text = f"{10 ** level if self._log else level:.3g}"
+            y = bottom - share * (bottom - top)
+            painter.drawText(QRectF(0, y - 8, left - 5, 16), Qt.AlignRight | Qt.AlignVCenter, text)
+            gap = gaps[0] + share * span
+            painter.drawText(QRectF(left + share * (right - left) - 30, bottom + 3, 60, 16),
+                             Qt.AlignCenter, f"{gap:.3g}")
+        painter.drawText(QRectF(left, bottom + 12, right - left, 14), Qt.AlignRight, "gap mm")
+        painter.drawText(QRectF(left + 4, top + 2, 120, 14), Qt.AlignLeft,
+                         "force N" + (" (log)" if self._log else ""))
+        for index, (forces, color, title) in enumerate(curves):
+            painter.setPen(QPen(color, 2))
+            path = QPolygonF([point(g, f) for g, f in zip(gaps, forces) if math.isfinite(f)])
+            painter.drawPolyline(path)
+            painter.drawText(QRectF(right - 70, top + 4 + 14 * index, 66, 14), Qt.AlignRight, title)
+
+
+class MagnetDialog(QDialog):
+    """Electromagnet tool: shape, core, coil and drive of an electromagnet, solenoid or relay,
+    with the force against the air gap from a magnetic circuit."""
+
+    def __init__(self, parent, parameters=None):
+        super().__init__(parent)
+        self.setWindowTitle("Electromagnet")
+        p = magnet_parameters(parameters)
+        layout = QHBoxLayout(self)
+        left = QVBoxLayout()
+        layout.addLayout(left)
+        form = QFormLayout()
+        left.addLayout(form)
+
+        def combo(items, current):
+            box = QComboBox()
+            for key, text in items:
+                box.addItem(text, key)
+            box.setCurrentIndex(max(0, box.findData(current)))
+            return box
+
+        def spin(key, low, high, suffix, step, decimals=2, tip=None):
+            box = QDoubleSpinBox()
+            box.setRange(low, high); box.setDecimals(decimals); box.setSingleStep(step)
+            box.setSuffix(suffix); box.setValue(p[key]); box.setKeyboardTracking(False)
+            if tip:
+                box.setToolTip(tip)
+            self._spins[key] = box
+            return box
+        self._spins = {}
+        self.shape = combo(MAGNET_SHAPES.items(), p["shape"])
+        self.core = combo([(key, item[0]) for key, item in MAGNET_CORES.items()], p["core"])
+        self.drive = combo((("voltage", "Voltage"), ("current", "Current")), p["drive"])
+        self.insulation = combo([(key, f"Class {key} ({limit:.0f} °C)")
+                                 for key, limit in MAGNET_INSULATION.items()], p["insulation"])
+        self.turns = QSpinBox()
+        self.turns.setRange(0, 1000000); self.turns.setSpecialValueText("as many as fit")
+        self.turns.setMinimumWidth(130)
+        self.turns.setValue(p["turns"]); self.turns.setKeyboardTracking(False)
+        self._core_label, self._frame_label = QLabel("Core diameter:"), QLabel("Frame thickness:")
+        form.addRow("Shape:", self.shape)
+        form.addRow("Core material:", self.core)
+        form.addRow(self._core_label, spin("core_d", 0.5, 1000.0, " mm", 1.0))
+        form.addRow("Coil length:", spin("coil_length", 2.0, 2000.0, " mm", 1.0,
+                                         tip="Length of the coil with its bobbin"))
+        form.addRow("Coil outside Ø:", spin("coil_od", 1.0, 2000.0, " mm", 1.0))
+        form.addRow(self._frame_label, spin("frame_t", 0.2, 500.0, " mm", 0.5,
+                                            tip="Thickness of the iron around the coil"))
+        form.addRow("Air gap (open):", spin("gap", 0.0, 500.0, " mm", 0.1, 3,
+                                            tip="Gap between armature and pole in the open position: "
+                                                "the solids are built with it"))
+        form.addRow("Rest gap (closed):", spin("residual", 0.0, 50.0, " mm", 0.01, 3,
+                                               tip="Non-magnetic gap that stays when closed (a shim, "
+                                                   "plating or a rivet): it limits the holding force "
+                                                   "and lets the armature drop off"))
+        form.addRow("Wire diameter:", spin("wire_d", 0.02, 5.0, " mm", 0.05, 3,
+                                           tip="Bare copper diameter; the enamel is added from a table"))
+        form.addRow("Turns:", self.turns)
+        form.addRow("Drive:", self.drive)
+        self._voltage_label, self._current_label = QLabel("Voltage:"), QLabel("Current:")
+        form.addRow(self._voltage_label, spin("voltage", 0.0, 1e5, " V", 1.0, 3))
+        form.addRow(self._current_label, spin("current", 0.0, 1e4, " A", 0.1, 4))
+        form.addRow("Coil temperature:", spin("temperature", -60.0, 300.0, " °C", 5.0, 1,
+                                              tip="For the resistance: a warm coil draws less current"))
+        form.addRow("Insulation:", self.insulation)
+        form.addRow("Fringing:", spin("fringing", 0.0, 3.0, "", 0.1, 2,
+                                      tip="How far the field bulges out at the gap: the pole grows by "
+                                          "this × the gap on every side. 1 = usual estimate, 0 = none"))
+        form.addRow("Leakage:", spin("leakage", 0.0, 10.0, "", 0.05, 2,
+                                     tip="Core flux ÷ gap flux (flux that bypasses the gap). "
+                                         "0 = the usual value of the shape"))
+        self._spins["leakage"].setSpecialValueText("usual")
+        form.addRow(QLabel("<b>Return spring</b> (optional)"))
+        form.addRow("Force when open:", spin("spring_force", 0.0, 1e7, " N", 0.1, 3,
+                                             tip="Force of the return spring on the armature in the open position"))
+        form.addRow("Rate:", spin("spring_rate", 0.0, 1e6, " N/mm", 0.1, 3,
+                                  tip="The spring force rises by this per mm the armature closes"))
+        form.addRow("Target force:", spin("target_force", 0.0, 1e7, " N", 0.5, 3,
+                                          tip="Optional: shows the ampere-turns this force needs at the open gap"))
+        self._spins["target_force"].setSpecialValueText("none")
+        right = QVBoxLayout()
+        layout.addLayout(right, 1)
+        self.curve = MagnetCurve()
+        right.addWidget(self.curve)
+        self.info = QLabel()
+        self.info.setTextFormat(Qt.PlainText)
+        self.info.setWordWrap(True)
+        self.info.setMinimumWidth(480)
+        self.info.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        right.addWidget(self.info, 1)
+        note = QLabel("A magnetic circuit, not a field simulation: expect about ±20–30 % on the force "
+                      "(fringing and leakage are estimates). No eddy currents, hysteresis or AC.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color:#aab2bd;")
+        right.addWidget(note)
+        self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.buttons.button(QDialogButtonBox.Ok).setText("Insert")
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        right.addWidget(self.buttons)
+        for box in (self.shape, self.core, self.drive, self.insulation):
+            box.currentIndexChanged.connect(self._update)
+        for box in list(self._spins.values()) + [self.turns]:
+            box.valueChanged.connect(self._update)
+        _style_dialog_widgets(self)
+        self._update()
+
+    def parameters(self):
+        data = {key: box.value() for key, box in self._spins.items()}
+        data.update(shape=self.shape.currentData(), core=self.core.currentData(),
+                    drive=self.drive.currentData(), insulation=self.insulation.currentData(),
+                    turns=self.turns.value())
+        return magnet_parameters(data)
+
+    def _update(self, *_):
+        p = self.parameters()
+        voltage = p["drive"] == "voltage"
+        for widget in (self._voltage_label, self._spins["voltage"]):
+            widget.setVisible(voltage)
+        for widget in (self._current_label, self._spins["current"]):
+            widget.setVisible(not voltage)
+        ei = p["shape"] == "ei"
+        self._core_label.setText("Centre limb (square):" if ei else "Core diameter:")
+        for widget in (self._frame_label, self._spins["frame_t"]):
+            widget.setVisible(not ei)
+        try:
+            design = magnet_design(p)
+        except ValueError as ex:
+            self.info.setText(f"⚠ {ex}")
+            self.curve.set_curves(None, None)
+            self.buttons.button(QDialogButtonBox.Ok).setEnabled(False)
+            return
+        self.buttons.button(QDialogButtonBox.Ok).setEnabled(True)
+        gaps, forces = design["curve"]
+        spring = magnet_spring_force(p, gaps) if design["switching"] is not None else None
+        self.curve.set_curves(gaps if p["core"] != "air" else None, forces, spring)
+        self.info.setText("\n".join(magnet_text(design) + [""] +
+                                    [f"⚠ {text}" for text in design["warnings"]]).rstrip())
+
+
 def fastener_fit(hole, objects, view_dir=None):
     """How a fastener goes into a hole: {"threaded", "size", "pitch" (None when no standard
     screw fits), "through", "outward" (+1 / −1 along the hole axis: the side the head is on),
@@ -39372,13 +40125,17 @@ class AssemblyDialog(QDialog):
             return
         # screws, nuts and washers placed in a hole of a part follow that part
         placed = assembly_place_fasteners(self.assembly, objects)
+        magnets = assembly_place_magnets(self.assembly, objects) if \
+            any(c in added for c in self.assembly["components"]) else []
         self._after_components_changed(select=added[-1])
-        if placed:
+        if placed or magnets:
             self._rebuild_constraints()
         self.view.fit_all()
         text = f"Added {', '.join(c['name'] for c in added)}"
         if placed:
             text += f" — {len(placed)} fastener(s) put in their holes and aligned"
+        if magnets:
+            text += " — coil and armature put on their electromagnet's core"
         # an assembly made of project objects is kept in the project: it gets an "Assembly"
         # item of its own in the Objects explorer (it can take in every object)
         if self._window._bound_assembly_entry() is None:
@@ -40454,6 +41211,11 @@ class MainWindow(QMainWindow):
                                 toolTip="Spring - Generate a compression, extension or torsion "
                                         "spring from wire and coil diameter, turns and length; "
                                         "shows its rate, solid height and stress")
+        self.act_magnet=QAction(QIcon(os.path.join(icon_dir, "electric_coil.png")),
+                                "Electromagnet", self, triggered=self._create_magnet,
+                                toolTip="Electromagnet - Solenoid, relay or holding magnet from coil, "
+                                        "core and air gap: force against the gap, current, power and "
+                                        "inductance; inserts core, coil and armature as parts")
         self.act_fastener=QAction(QIcon(os.path.join(icon_dir, "fastener.png")),
                                   "Fastener", self, triggered=self._create_fastener,
                                   toolTip="Fastener - Screw, nut, washer or heat-set insert in a "
@@ -40495,7 +41257,7 @@ class MainWindow(QMainWindow):
                                  checkable=True,toggled=self._set_measure_mode,
                                  toolTip="Measurement — Click edges and corners to measure")
         tb2.addAction(self.act_gear); tb2.addAction(self.act_thread); tb2.addAction(self.act_pump)
-        tb2.addAction(self.act_bearing); tb2.addAction(self.act_spring); tb2.addAction(self.act_fastener)
+        tb2.addAction(self.act_bearing); tb2.addAction(self.act_spring); tb2.addAction(self.act_fastener); tb2.addAction(self.act_magnet)
         tb2.addAction(self.act_measure)
         tb2.addSeparator()
         view_actions = (
@@ -42398,7 +43160,7 @@ class MainWindow(QMainWindow):
         self.act_new_sketch.setVisible(not in_sk); self.act_extrude.setVisible(not in_sk)
         self.act_surface.setVisible(not in_sk); self.act_gear.setVisible(not in_sk)
         self.act_cut_surface.setVisible(not in_sk)
-        self.act_thread.setVisible(not in_sk); self.act_pump.setVisible(not in_sk); self.act_bearing.setVisible(not in_sk); self.act_spring.setVisible(not in_sk); self.act_fastener.setVisible(not in_sk)
+        self.act_thread.setVisible(not in_sk); self.act_pump.setVisible(not in_sk); self.act_bearing.setVisible(not in_sk); self.act_spring.setVisible(not in_sk); self.act_fastener.setVisible(not in_sk); self.act_magnet.setVisible(not in_sk)
         self.act_ring.setVisible(not in_sk)
         self.act_bridge.setVisible(not in_sk)
         self.act_chamfer.setVisible(not in_sk); self.act_fillet.setVisible(not in_sk)
@@ -42417,7 +43179,7 @@ class MainWindow(QMainWindow):
         self.act_new_sketch.setEnabled(mode==MODE_NORMAL)
         self.act_surface.setEnabled(mode==MODE_NORMAL); self.act_gear.setEnabled(mode==MODE_NORMAL)
         self.act_cut_surface.setEnabled(mode==MODE_NORMAL)
-        self.act_thread.setEnabled(mode==MODE_NORMAL); self.act_pump.setEnabled(mode==MODE_NORMAL); self.act_bearing.setEnabled(mode==MODE_NORMAL); self.act_spring.setEnabled(mode==MODE_NORMAL); self.act_fastener.setEnabled(mode==MODE_NORMAL)
+        self.act_thread.setEnabled(mode==MODE_NORMAL); self.act_pump.setEnabled(mode==MODE_NORMAL); self.act_bearing.setEnabled(mode==MODE_NORMAL); self.act_spring.setEnabled(mode==MODE_NORMAL); self.act_fastener.setEnabled(mode==MODE_NORMAL); self.act_magnet.setEnabled(mode==MODE_NORMAL)
         self.act_extrude.setEnabled(mode==MODE_NORMAL)
         self.act_ring.setEnabled(mode==MODE_NORMAL)
         self.act_bridge.setEnabled(mode==MODE_NORMAL)
@@ -43693,6 +44455,55 @@ class MainWindow(QMainWindow):
         rate = f"{data['rate']:.4g} N·mm/°" if data["kind"] == "torsion" else f"{data['rate']:.4g} N/mm"
         self._st(f"{name}: rate {rate} · in the assembly's Motion mode a spring can take over "
                  "these values (Values of)")
+
+    def _create_magnet(self, _checked=False):
+        """Electromagnet tool: core, coil and armature of a solenoid, relay or holding magnet as
+        parts at the origin (axis +Z, the armature at the open gap). Each carries the magnet's
+        data ("magnet"), which Motion (force element) and Thermal (coil loss) take over."""
+        if self._busy():
+            return
+        dialog = MagnetDialog(self, getattr(self, "_last_magnet", None))
+        if dialog.exec_() != QDialog.Accepted:
+            return
+        parameters = dialog.parameters()
+        try:
+            data = magnet_data(parameters)
+            meshes = magnet_meshes(parameters)
+        except Exception as ex:                       # (manifold3d missing or failing)
+            QMessageBox.critical(self, "Electromagnet", f"The electromagnet could not be built:\n{ex}")
+            return
+        self._last_magnet = parameters
+        names = {o["name"] for o in self.state["objects"]}
+        stem = MAGNET_SHAPES[data["shape"]].split(" (")[0] if data["core"] != "air" else "Air coil"
+        number = 1
+        while any(f"{stem} {number} {role}" in names for role in ("core", "coil", "armature")):
+            number += 1
+        first = None
+        for role, color, material in (("core", (0.62, 0.64, 0.68), "Steel"),
+                                      ("coil", (0.80, 0.45, 0.20), "Copper"),
+                                      ("armature", (0.75, 0.77, 0.80), "Steel")):
+            if meshes[role] is None:
+                continue
+            vertices, triangles = meshes[role]
+            entry = {
+                "type": "imported", "name": f"{stem} {number} {role}", "tree_item": None, "parent": None,
+                "visible": True, "opacity": 1.0, "color": color,
+                "position": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0],
+                "mesh_vertices": vertices, "triangles": triangles,
+                "faces": _mesh_face_records([], triangles),
+                "mesh_faces": [], "source_format": "magnet", "fixed_position": False,
+                "solid": (list(vertices), triangles), "material": material,
+                "magnet": dict(data, role=role, set=f"{stem} {number}"),
+            }
+            self._cache_normals(entry)
+            self.state["objects"].append(entry)
+            first = first or entry
+        self.state["selected"] = first
+        self._rebuild_tree()
+        self._mark_dirty()
+        self.view3d.update()
+        self._st(f"{stem} {number}: {data['force_open']:.3g} N open, {data['force_closed']:.3g} N closed · "
+                 "Motion: Spring ▾ → Electromagnet; Thermal: Heat from the coils")
 
     def _fastener_target(self):
         """The hole the Fastener tool places into: from the selected face of a solid (a hole
@@ -52237,6 +53048,8 @@ class MainWindow(QMainWindow):
                    "mesh_faces":mesh_faces,
                    "faces":face_records,
                    "bridge_sources":[],"_bridge_source_indices":od.get("bridge_sources", [])}
+                if od.get("material") in MATERIAL_DENSITIES_G_CM3:
+                    e["material"] = od["material"]
                 if od.get("gear_parameters"):
                     e["gear_parameters"] = od["gear_parameters"]
                 if isinstance(od.get("bearing"), dict) and bearing_find(od["bearing"].get("name")):
@@ -52245,6 +53058,12 @@ class MainWindow(QMainWindow):
                 if isinstance(od.get("spring"), dict):
                     try:
                         e["spring"] = spring_data(od["spring"])
+                    except ValueError:
+                        pass
+                if isinstance(od.get("magnet"), dict):
+                    try:
+                        e["magnet"] = dict(magnet_data(od["magnet"]), role=od["magnet"].get("role", "core"),
+                                           set=od["magnet"].get("set", ""))
                     except ValueError:
                         pass
                 if isinstance(od.get("fastener"), dict):
@@ -52405,6 +53224,10 @@ class MainWindow(QMainWindow):
                     d["spring"]=dict(o["spring"])
                 if o.get("fastener"):
                     d["fastener"]=_json_safe_value(o["fastener"])
+                if o.get("magnet"):
+                    d["magnet"]=_json_safe_value(o["magnet"])
+                if o.get("material"):
+                    d["material"]=o["material"]
             else:
                 d["height"]=o.get("height", 20.0); d["opacity"]=o.get("opacity", 1.0)
                 d["direction"]=o.get("direction", "one"); d["cut"]=bool(o.get("cut", False)); d["through"]=bool(o.get("through", False))

@@ -4504,6 +4504,100 @@ def _voxel_owner(bodies, settings, step, messages):
             "air_index": air_index, "cavity_cells": cavity_cells}
 
 
+SKY_RINGS, SKY_SPOKES = 3, 8     # rays per face: rings of equal radiated share × directions around
+SKY_FREE = 0.8                    # view of the surroundings from which a face counts as free
+
+
+def _sky_view(blocked, edges, cells, direction, step):
+    """Share of the radiation of exposed cell faces that reaches the surroundings (0 … 1): rays
+    over the half space in front of every face, marched in steps of `step` through the grid
+    (`blocked`: solid cells, `edges`: cell faces per axis, `cells`: (I, J, K) of the solid cell
+    behind every face, `direction`: 2 · axis + (1 for the + side)). A ray that leaves the box
+    around the solid cells has reached the surroundings."""
+    solid_index = np.nonzero(blocked)
+    view = np.ones(len(direction))
+    if not len(direction) or not len(solid_index[0]):
+        return view
+    low = np.array([edges[a][solid_index[a].min()] for a in range(3)])
+    high = np.array([edges[a][solid_index[a].max() + 1] for a in range(3)])
+    centre = [0.5 * (np.asarray(edges[a])[1:] + np.asarray(edges[a])[:-1]) for a in range(3)]
+    limit = int(np.ceil(np.linalg.norm(high - low) / step)) + 2
+    for d in range(6):
+        axis, sign = d // 2, (1.0 if d % 2 else -1.0)
+        members = np.nonzero(direction == d)[0]
+        if not len(members):
+            continue
+        t1, t2 = [a for a in range(3) if a != axis]
+        origin = np.stack([centre[a][cells[a][members]] for a in range(3)], axis=1)
+        plane = np.asarray(edges[axis])[cells[axis][members] + (1 if d % 2 else 0)]
+        origin[:, axis] = plane + sign * 1e-3 * step
+        free = np.zeros(len(members))
+        for ring in range(SKY_RINGS):
+            sine = math.sqrt((ring + 0.5) / SKY_RINGS)        # equal shares of a diffuse emitter
+            cosine = math.sqrt(1.0 - sine * sine)
+            for spoke in range(SKY_SPOKES):
+                angle = 2.0 * math.pi * (spoke + 0.5 * (ring % 2)) / SKY_SPOKES
+                ray = np.zeros(3)
+                ray[axis], ray[t1], ray[t2] = sign * cosine, sine * math.cos(angle), sine * math.sin(angle)
+                alive = np.arange(len(members))
+                position = origin.copy()
+                for _ in range(limit):
+                    position += ray * step
+                    outside = np.any((position < low) | (position >= high), axis=1)
+                    free[alive[outside]] += 1.0
+                    alive, position = alive[~outside], position[~outside]
+                    if not len(alive):
+                        break
+                    index = tuple(np.searchsorted(edges[a], position[:, a], "right") - 1 for a in range(3))
+                    open_cell = ~blocked[index]
+                    alive, position = alive[open_cell], position[open_cell]
+        view[members] = free / (SKY_RINGS * SKY_SPOKES)
+    return view
+
+
+def _cavity_emissivity(emissivity, view):
+    """Emissivity of a face towards the surroundings when only the share `view` of its
+    radiation gets there and the rest meets surfaces about as warm (the fins of a heat sink):
+    ε·F / (1 − (1 − ε)·(1 − F)), a grey cavity. A view above SKY_FREE counts as free — the
+    steps of a slanted or curved voxel surface hide a little of the sky from each other."""
+    view = np.minimum(view / SKY_FREE, 1.0)
+    return emissivity * view / np.maximum(1.0 - (1.0 - emissivity) * (1.0 - view), 1e-12)
+
+
+def _facing_gaps(owner, cells, direction, h):
+    """Air gap in front of exposed cell faces: (gap in m, owner of the cell across the gap) per
+    face; inf and -1 where nothing faces it inside the grid. `cells`: (I, J, K) of the solid
+    cells, `direction`: 2 · axis + (1 for the + side) per face."""
+    gap = np.full(len(direction), np.inf)
+    facing = np.full(len(direction), -1, np.int64)
+    for d in range(6):
+        axis, step = d // 2, (1 if d % 2 else -1)
+        faces = np.nonzero(direction == d)[0]
+        position = [cells[a][faces].copy() for a in range(3)]
+        for n in range(1, owner.shape[axis] + 1):
+            position[axis] += step
+            inside = (position[axis] >= 0) & (position[axis] < owner.shape[axis])
+            faces, position = faces[inside], [p[inside] for p in position]
+            if not len(faces):
+                break
+            hit = owner[tuple(position)] >= 0
+            gap[faces[hit]] = (n - 1) * h
+            facing[faces[hit]] = owner[tuple(position)][hit]
+            faces, position = faces[~hit], [p[~hit] for p in position]
+    return gap, facing
+
+
+def _channel_factor(dT, gap, length, share):
+    """Share of the free-plate natural convection left on a vertical face that looks at another
+    surface across an air gap (Bar-Cohen & Rohsenow, plates of height `length` m, `gap` m apart:
+    Nu = (C / Ra'² + 2.873 / √Ra')^-½ with Ra' = Ra_gap · gap / length; C = 576 between two
+    heated plates, 144 when the other side is cold). `share`: temperature rise of the other
+    surface over that of this one, 0 … 1."""
+    ra = 9.3e7 * np.maximum(dT, 0.05) * gap ** 4 / length
+    c = 144.0 + 432.0 * np.clip(share, 0.0, 1.0)
+    return 1.0 / np.sqrt(1.0 + c / (2.873 * np.maximum(ra, 1e-30) ** 1.5))
+
+
 def _group_extents(owner, bodies):
     """Size (x, y, z in mm) of the group of touching bodies every body belongs to."""
     parent = list(range(len(bodies)))
@@ -4949,6 +5043,13 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
     del padded
     face_element = np.concatenate(face_element)
     face_dir = np.concatenate(face_dir)
+    # vertical faces that look at another surface (the fins of a heat sink, a board next to a
+    # wall): the air between them is a channel, see _channel_factor
+    face_gap, face_facing = _facing_gaps(owner, (I[face_element], J[face_element], K[face_element]),
+                                         face_dir, h)
+    face_gap[face_dir >= 4] = np.inf
+    face_facing = np.where(face_facing > air_index, air_index, face_facing)   # a bath: as cold
+    in_channel = np.isfinite(face_gap) & (face_gap > 0)
     face_body = element_body[face_element]
     face_corners = np.array([[c for c in range(8) if _CORNERS[c][axis] == side]
                              for axis in range(3) for side in (0, 1)])       # (6, 4)
@@ -4994,6 +5095,12 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                                  for e in group_extent] + [1.0])
     air_length = np.where(orientation == 0, group_vertical[face_body], group_horizontal[face_body])
     face_emissivity = np.array([body["emissivity"] for body in bodies] + [0.0])[face_body]
+    if settings["radiation"]:
+        # faces that mostly see other parts (between fins, inside a housing with openings)
+        # radiate less to the surroundings
+        face_emissivity = _cavity_emissivity(face_emissivity, _sky_view(
+            owner >= 0, [np.arange(n + 1, dtype=float) for n in owner.shape],
+            (I[face_element], J[face_element], K[face_element]), face_dir, 1.0))
     exposed_area = np.bincount(face_body, face_area, air_index + 1)
     if exposed_area.sum() <= 0:
         raise ThermalError("No surface is exposed to the air.")
@@ -5222,6 +5329,12 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
             mean = np.bincount(face_body, face_t * face_area, air_index + 1) / \
                 np.maximum(exposed_area, 1e-30)
             convection = _natural_h(mean[face_body] - ambient, air_length, orientation)
+            if in_channel.any():
+                rise = np.maximum(mean - ambient, 0.05)
+                rise[air_index] = 0.0
+                convection[in_channel] *= _channel_factor(
+                    rise[face_body[in_channel]], face_gap[in_channel], air_length[in_channel],
+                    rise[face_facing[in_channel]] / rise[face_body[in_channel]])
         radiation = np.zeros(len(face_t))
         if settings["radiation"]:
             tk = face_t + 273.15
@@ -7784,9 +7897,19 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
             insulated |= closed_faces[c]
             lo = solid[sl(c, 0, -1)] & outer_air[sl(c, 1, None)] & ~insulated[sl(c, 1, -1)]
             hi = outer_air[sl(c, 0, -1)] & solid[sl(c, 1, None)] & ~insulated[sl(c, 1, -1)]
-            radiating[sl(c, 0, -1)] += np.where(lo, area[sl(c, 1, -1)], 0.0)
-            radiating[sl(c, 1, None)] += np.where(hi, area[sl(c, 1, -1)], 0.0)
-        radiating *= emissivity
+            # faces that mostly see other parts radiate less to the surroundings
+            for side, faces_side, body_side in ((1, lo, sl(c, 0, -1)), (0, hi, sl(c, 1, None))):
+                cells_side = np.nonzero(faces_side)
+                if not len(cells_side[0]):
+                    continue
+                cells_solid = list(cells_side)
+                if side == 0:
+                    cells_solid[c] = cells_solid[c] + 1
+                view = _sky_view(solid, [np.asarray(f, float) for f in faces_mm], tuple(cells_solid),
+                                 np.full(len(cells_side[0]), 2 * c + side), h_mm)
+                share = np.zeros(faces_side.shape)
+                share[cells_side] = _cavity_emissivity(emissivity[tuple(cells_solid)], view)
+                radiating[body_side] += area[sl(c, 1, -1)] * share
 
     energy_parts = {}
     total_in = total_power + float(flux_power.sum())

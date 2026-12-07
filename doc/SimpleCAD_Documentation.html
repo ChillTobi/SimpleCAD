@@ -847,9 +847,9 @@ python build.py --platform linux --venv</code></pre>
 <div class="table-wrap"><table>
 <tr><th>Setting</th><th>Default</th><th>Meaning</th></tr>
 <tr><td>Ambient</td><td>25 °C</td><td>Temperature of the surrounding air and surfaces</td></tr>
-<tr><td>Convection (Conduction solver)</td><td><b>Natural convection (auto h)</b></td><td>h from correlations for vertical, upward- and downward-facing surfaces (gravity along −Z). Parts that touch count as one stack: the height and footprint of the whole stack set h, not those of the single part</td></tr>
+<tr><td>Convection (Conduction solver)</td><td><b>Natural convection (auto h)</b></td><td>h from correlations for vertical, upward- and downward-facing surfaces (gravity along −Z). Parts that touch count as one stack: the height and footprint of the whole stack set h, not those of the single part. Vertical faces that look at another surface across an air gap (the fins of a heat sink, a board next to a wall) are cooled as a channel, which is much weaker in gaps of a few millimetres</td></tr>
 <tr><td></td><td>Fixed coefficient h</td><td>One h for all surfaces (default 10 W/m²K; ≈ 5–10 for still air, 20–100 with a fan). For moving air, place a fan and use the Airflow + heat solver</td></tr>
-<tr><td>Radiation</td><td>on</td><td>Radiation exchange with the surroundings at ambient temperature, using each body's emissivity</td></tr>
+<tr><td>Radiation</td><td>on</td><td>Radiation exchange with the surroundings at ambient temperature, using each body's emissivity. Faces that mostly see other parts (between fins, behind a cover) radiate correspondingly less; radiation from one part to another is not exchanged</td></tr>
 </table></div>
 <div class="tip">Gravity points along <b>−Z</b>. Orient your model so that "up" in reality is +Z, otherwise natural convection is calculated for the wrong surfaces.</div>
 
@@ -886,7 +886,7 @@ python build.py --platform linux --venv</code></pre>
   <li>All visible bodies are <b>voxelised</b> on one Cartesian grid. A cell belongs to a body if its centre is inside (majority vote of three ray directions, so slightly open meshes still work). Where bodies overlap the later body wins; placed heat sources always win.</li>
   <li>Touching bodies share grid nodes (bonded contact). Contact items lower the conductivity of the two touching cell layers accordingly.</li>
   <li>Trilinear 8-node <b>hexahedral finite elements</b>; laminates are orthotropic.</li>
-  <li>Exposed faces lose heat by <b>convection</b> (natural / fixed h) and <b>radiation</b>. Natural convection uses the simplified flat-plate formulas for air (height of a vertical face, side length of a horizontal one), taken from the size of the whole stack of touching parts. Air enclosed in a housing conducts heat as still air (k = 0.026 W/m·K).</li>
+  <li>Exposed faces lose heat by <b>convection</b> (natural / fixed h) and <b>radiation</b>. Natural convection uses the simplified flat-plate formulas for air (height of a vertical face, side length of a horizontal one), taken from the size of the whole stack of touching parts; between facing vertical faces the channel formula of Bar-Cohen and Rohsenow applies. Air enclosed in a housing conducts heat as still air (k = 0.026 W/m·K).</li>
   <li><b>Steady state</b> by Picard iteration over the non-linear surface terms; <b>transient</b> by implicit Euler. Each linear system is solved by conjugate gradients with a two-level preconditioner.</li>
 </ul>
 <h4>Airflow + heat (CHT)</h4>
@@ -988,10 +988,12 @@ python build.py --platform linux --venv</code></pre>
   <li>Do a quick mesh study: run a <i>Cell size</i> sweep and use a cell size at which the maximum temperature hardly changes.</li>
   <li>Natural convection correlations are typical engineering values; expect deviations of roughly 10–20 % from measurements. Contact resistances and emissivities are often the biggest unknowns, so sweep them.</li>
   <li>Use the Conduction solver for fast design iterations and the Airflow solver for housings, fans, vents and chimney effects.</li>
+  <li><b>Heat sinks:</b> fins closer than about 5 mm hinder the air between them. Both solvers account for that (3 mm gaps: 97 °C in Conduction, 93–95 °C in Airflow for the same 10 W heat sink); in the Airflow solver use a cell size that puts at least three cells into a gap, with two cells the gap is cooled about 30 % too well.</li>
+  <li><b>Radiation between parts</b> is not modelled: a face radiates to the surroundings by the share of the surroundings it sees. A hot part inside a vented housing therefore reads somewhat too hot, because it cannot hand heat to the cooler housing wall by radiation.</li>
   <li>The two solvers agree within a few kelvin on single blocks and plates in still air, and within about 7 K on a small heat source mounted on a larger part. Where they differ on stacked parts, trust the Airflow solver.</li>
   <li>Wide horizontal plates in still air tend to read somewhat hot in both solvers: measured values for the upper side are up to 50 % better than the formulas and the steady flow used here.</li>
   <li>With a fan or inlet, the results are checked for small parts in air up to 15 m/s. Long parts at high speed and ducts, where the boundary layer itself is turbulent, are less certain.</li>
-  <li>The file <code>tests/test_thermal.py</code> holds reference cases for both solvers (blocks, plates, a source on a plastic block, a plate in an air stream, a fan). Run <code>python -m unittest discover -s tests</code> after changing a solver; it takes about four minutes.</li>
+  <li>The file <code>tests/test_thermal.py</code> holds reference cases for both solvers (blocks, plates, a source on a plastic block, a plate in an air stream, a fan). Run <code>python -m unittest discover -s tests</code> after changing a solver; it takes about ten minutes.</li>
   <li>Use a <i>Symmetry</i> side in the airflow solver to simulate half a symmetric model with twice the resolution.</li>
 </ul>
 </section>

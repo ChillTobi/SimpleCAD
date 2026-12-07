@@ -1,7 +1,8 @@
 """
 SimpleCAD Motion — optional add-on: motion studies of mechanisms in the Assembly window
-(kinematics: how parts move; and the statics of springs: their forces, the force a driver needs
-to hold them, and where parts no driver holds come to rest).
+(kinematics: how parts move; the statics of springs and weight: their forces, the force a driver
+needs to hold them, and where parts no driver holds come to rest; and dynamics with the mass and
+inertia of the parts, gravity and dampers).
 
 SimpleCAD shows the "Motion" button in the Assembly toolbar only while this file sits next to
 SimpleCAD.py (or is bundled into the executable). Motion is a mode of the Assembly window: the
@@ -24,7 +25,13 @@ drivers, trace points, settings, results) and a time slider sits under the 3-D v
     where the spring energy is smallest (modified Newton in the free directions of the joint
     equations), and the force or torque each driver needs comes from the multipliers of the
     driver equations. Without a driver the study shows the mechanism settling into its rest
-    position. No mass, gravity, friction or damping.
+    position. Gravity adds the weight of the moving parts (solids × material density).
+  * Forces = Dynamics: the parts have mass and inertia (from their solids and materials), the
+    motion starts at rest in the assembled position (or as the drivers run) and springs can
+    carry a damper. Every time step (BDF2, several per frame) is the lowest point of spring
+    energy, weight, damper work and inertia on the joint equations, so the same solver serves
+    statics and dynamics; the driver force includes what speeds the parts up. Not included:
+    friction, stops at joint limits, impacts, motor limits.
   * Enabled alignments of the assembly hold their two parts together during the motion
     (unless a joint connects the same two parts).
   * Solver: each moving part has a position and an orientation; the joint equations are solved
@@ -52,7 +59,7 @@ from OpenGL import GL as gl
 import SimpleCAD as cad
 
 ADDON_TITLE = "Motion"
-ADDON_VERSION = "1.1"
+ADDON_VERSION = "1.2"
 
 # ── data ──────────────────────────────────────────────────────────────────────
 JOINT_KINDS = {           # kind: (title, joint coordinates, needs an axis)
@@ -98,6 +105,14 @@ SPRING_FREE = {"assembled": "Relaxed as assembled (no force there)",
                "preload": "Preload at the assembled position"}
 SPRING_STOP = 1000.0             # × the spring rate: stiffness of a spring at coil bind
 SPRING_COLORS = ((0.3, 0.6, 1.0), (0.75, 0.8, 0.85), (1.0, 0.35, 0.25))   # pushes, relaxed, pulls
+# gravity of a study: the direction things fall in (world axes), or none
+GRAVITY = {"none": ("No gravity", None), "-z": ("Down: −Z", (0.0, 0.0, -1.0)),
+           "-y": ("Down: −Y", (0.0, -1.0, 0.0)), "-x": ("Down: −X", (-1.0, 0.0, 0.0)),
+           "+z": ("Down: +Z", (0.0, 0.0, 1.0)), "+y": ("Down: +Y", (0.0, 1.0, 0.0)),
+           "+x": ("Down: +X", (1.0, 0.0, 0.0))}
+GRAVITY_MM_S2 = 9806.65
+DYNAMICS_PER_PERIOD = 60         # time steps per period of the fastest spring oscillation
+DYNAMICS_SUBSTEPS = (4, 200)     # fewest / most time steps between two frames (automatic)
 PLAYBACK_SPEEDS = (0.25, 0.5, 1.0, 2.0, 4.0)
 TRACE_COLORS = ((1.0, 0.85, 0.2), (0.35, 0.9, 1.0), (1.0, 0.45, 0.8), (0.5, 1.0, 0.45),
                 (1.0, 0.6, 0.3), (0.75, 0.6, 1.0))
@@ -109,7 +124,12 @@ INTERFERENCE_SHARE = 1e-3      # overlap volume (share of the smaller part) that
 def study_new(name="Motion 1"):
     return {"name": name, "joints": [], "couplings": [], "drivers": [], "traces": [],
             "springs": [], "ground": [], "duration_s": 2.0, "steps": 120, "interference": True,
-            "alignments_rigid": True}
+            "alignments_rigid": True,
+            # forces: "static" (every frame is an equilibrium) or "dynamic" (mass and inertia:
+            # the motion follows from the forces); gravity for both; time steps between two
+            # frames in a dynamic study (0 = automatic); own masses {part: kg} instead of
+            # volume × density
+            "forces": "static", "gravity": "none", "substeps": 0, "masses": {}}
 
 
 def _vec(value, default=(0.0, 0.0, 0.0)):
@@ -202,6 +222,12 @@ def study_settings(data):
     study["steps"] = int(_num(data.get("steps"), 120, 1, 10000))
     study["interference"] = bool(data.get("interference", True))
     study["alignments_rigid"] = bool(data.get("alignments_rigid", True))
+    study["forces"] = "dynamic" if data.get("forces") == "dynamic" else "static"
+    study["gravity"] = data.get("gravity") if data.get("gravity") in GRAVITY else "none"
+    study["substeps"] = int(_num(data.get("substeps"), 0, 0, 2000))
+    masses = data.get("masses") if isinstance(data.get("masses"), dict) else {}
+    study["masses"] = {str(name): _num(value, 0.0, 0.0) for name, value in masses.items()
+                       if _num(value, 0.0, 0.0) > 0}
     return study
 
 
@@ -215,9 +241,11 @@ def spring_new(kind, name):
             "b": WORLD, "b_point": [0.0, 0.0, 0.0], "b_label": "",
             "joint": "", "coord": "angle",
             "rate": 1.0, "free": "assembled", "free_value": 0.0, "preload": 0.0,
+            "damping": 0.0,          # damper: N·s/mm (N·mm·s/° on a turning joint); dynamic studies
             "min_length": 0.0, "max_length": 0.0,       # coil bind / longest (0 = none)
             "table": [],                               # [[length or value, force]] instead of the rate
-            "part": ""}                                # the Spring-tool part the values came from
+            "part": "",                                # the Spring-tool part the values came from
+            "magnet": False}                           # an electromagnet: its pull as the table
 
 
 def spring_settings(data):
@@ -228,11 +256,13 @@ def spring_settings(data):
         spring[key] = str(data.get(key, ""))
     for key in ("a_point", "b_point"):
         spring[key] = _vec(data.get(key))
+    spring["magnet"] = bool(data.get("magnet", False)) and spring["kind"] == "linear"
     spring["coord"] = "slide" if data.get("coord") == "slide" else "angle"
     spring["rate"] = _num(data.get("rate"), 1.0, 0.0)
     spring["free"] = data.get("free") if data.get("free") in SPRING_FREE else "assembled"
     spring["free_value"] = _num(data.get("free_value"), 0.0)
     spring["preload"] = _num(data.get("preload"), 0.0)
+    spring["damping"] = _num(data.get("damping"), 0.0, 0.0)
     spring["min_length"] = _num(data.get("min_length"), 0.0, 0.0)
     spring["max_length"] = _num(data.get("max_length"), 0.0, 0.0)
     table = []
@@ -663,6 +693,39 @@ def apply_spring_data(spring, data):
     spring["max_length"] = float(data.get("max_length") or 0.0)
 
 
+def component_magnet(component, objects):
+    """Electromagnet data of a component that is a part made with the Electromagnet tool
+    (looked up in the project's objects), or None."""
+    if not component or component.get("kind") != "project":
+        return None
+    source = cad.assembly_find_source(component.get("source_name"), objects)
+    data = (source or {}).get("magnet") or None
+    return data if data and data.get("core") != "air" else None
+
+
+def apply_magnet_data(spring, data, length):
+    """Turn a spring between two points into the pull of an electromagnet: a table of force
+    over length from the magnet's force-against-gap curve at its drive. `length` is the
+    distance of the two points as assembled, where the gap is the magnet's open gap; the
+    closed position (gap 0) becomes the shortest length, a stiff stop."""
+    gap = float(data["gap"])
+    closed = length - gap
+    if closed < -1e-6:
+        raise ValueError("The two points are closer together than the air gap: pick one point on "
+                         "the pole and one on the armature opposite it (or further apart).")
+    closed = max(closed, 0.0)                        # (keep the points apart when closed: a force
+    #                                                  between two points needs a direction)
+    reach = max(3.0 * gap, 1.0)
+    gaps = np.unique(np.concatenate([np.linspace(0.0, max(gap, 1e-3), 25),
+                                     np.linspace(gap, reach, 9), [10.0 * reach]]))
+    _gaps, forces = cad.magnet_curve(data, gaps=gaps)
+    # (points right on the two faces meet when closed: the stop then sits 0.01 mm early)
+    spring.update(magnet=True, rate=0.0, free="assembled", preload=0.0, min_length=max(closed, 0.01),
+                  max_length=0.0,
+                  table=[[float(closed + g), float(f)] for g, f in zip(gaps, forces)])
+    return float(np.interp(gap, gaps, forces)), float(forces[0])
+
+
 def coil_points(a, b, radius, turns=7, lead=0.12):
     """A coil from a to b (n, 3) for the view: straight ends, a helix in between."""
     a, b = np.asarray(a, float), np.asarray(b, float)
@@ -681,6 +744,57 @@ def coil_points(a, b, radius, turns=7, lead=0.12):
 
 
 # ── the solver ────────────────────────────────────────────────────────────────
+def mesh_mass_properties(vertices, triangles):
+    """(volume, centroid, inertia tensor about the centroid for density 1) of a closed
+    triangle mesh, from the signed tetrahedra between its triangles and the origin."""
+    V = np.asarray(vertices, float).reshape(-1, 3)
+    T = np.asarray(triangles, np.int64).reshape(-1, 3)
+    if not len(T):
+        return 0.0, np.zeros(3), np.zeros((3, 3))
+    a, b, c = V[T[:, 0]], V[T[:, 1]], V[T[:, 2]]
+    det = np.einsum("ij,ij->i", a, np.cross(b, c))
+    volume = float(det.sum()) / 6.0
+    if abs(volume) < 1e-12:
+        return 0.0, np.zeros(3), np.zeros((3, 3))
+    centroid = (det[:, None] * (a + b + c)).sum(0) / 24.0 / volume
+    # ∫ x xᵀ dV of a tetrahedron (0, a, b, c) = det / 120 · A (I + 1 1ᵀ) Aᵀ, A = [a b c]
+    total = a + b + c
+    second = (np.einsum("n,ni,nj->ij", det, a, a) + np.einsum("n,ni,nj->ij", det, b, b) +
+              np.einsum("n,ni,nj->ij", det, c, c) + np.einsum("n,ni,nj->ij", det, total, total)) / 120.0
+    if volume < 0:                                   # (a mesh turned inside out)
+        volume, second = -volume, -second
+    second -= volume * np.outer(centroid, centroid)
+    return volume, centroid, np.trace(second) * np.eye(3) - second
+
+
+def component_mass(component, own=None):
+    """(mass in tonnes = N·s²/mm, centre of gravity, inertia tensor about it in t·mm²) of a
+    component in its own coordinates: volume × density of each body's material (aluminium when
+    it has none); `own` (kg) replaces the mass and scales the inertia with it."""
+    mass, moment, pieces = 0.0, np.zeros(3), []
+    for body in component.get("bodies", []):
+        if body.get("fused") or not len(body["triangles"]):
+            continue
+        volume, centroid, inertia = mesh_mass_properties(body["vertices"], body["triangles"])
+        density = cad.MATERIAL_DENSITIES_G_CM3.get(
+            body.get("material") or cad.DEFAULT_MATERIAL,
+            cad.MATERIAL_DENSITIES_G_CM3[cad.DEFAULT_MATERIAL]) * 1e-9          # t / mm³
+        pieces.append((density * volume, centroid, density * inertia))
+        mass += density * volume
+        moment += density * volume * centroid
+    if mass <= 0:
+        return 0.0, np.zeros(3), np.zeros((3, 3))
+    centre = moment / mass
+    inertia = np.zeros((3, 3))
+    for m, c, own_inertia in pieces:                 # parallel axes to the common centre
+        r = c - centre
+        inertia += own_inertia + m * (float(r @ r) * np.eye(3) - np.outer(r, r))
+    if own:
+        factor = own / 1000.0 / mass
+        mass, inertia = mass * factor, inertia * factor
+    return mass, centre, inertia
+
+
 class MotionError(Exception):
     pass
 
@@ -749,6 +863,16 @@ class Mechanism:
         if not self.n:
             raise MotionError("Every part of the joints is fixed: nothing can move. Untick a part "
                               "under Fixed parts.")
+        # forces: gravity, and mass and inertia of the moving parts
+        self.dynamic = study.get("forces") == "dynamic"
+        direction = GRAVITY[study.get("gravity", "none")][1]
+        self.gravity = None if direction is None else GRAVITY_MM_S2 * np.asarray(direction, float)
+        self.mass = {}
+        if self.dynamic or self.gravity is not None:
+            own = study.get("masses", {})
+            for i in self.unknown:
+                self.mass[i] = component_mass(self.components[i], own.get(self.names[i]))
+        self.step_state = None                       # the time step of a dynamic study
         # runtime joints (local vectors), welds as fixed joints at the assembled position
         self.joints = []
         for joint in joints:
@@ -866,6 +990,7 @@ class Mechanism:
             unit = entry["unit"]
             force_unit = 1000.0 if entry["units"][1] == "N·m" else 1.0
             entry["k"] = spring["rate"] / unit                # N/mm, or N·mm/rad
+            entry["c"] = spring.get("damping", 0.0) / unit if self.dynamic else 0.0   # N·s/mm, N·mm·s/rad
             assembled = self._spring_value(entry)
             if len(spring["table"]) >= 2:
                 xs = np.array([row[0] for row in spring["table"]], float) * unit
@@ -877,7 +1002,7 @@ class Mechanism:
                 entry["table_energy"] = np.concatenate(
                     [[0.0], np.cumsum(0.5 * (fs[1:] + fs[:-1]) * np.diff(xs))])
                 entry["k"] = max(float(np.abs(np.diff(fs) / np.diff(xs)).max()), 1e-12)
-            elif entry["k"] <= 0:
+            elif entry["k"] <= 0 and entry["c"] <= 0:
                 self.messages.append(f"Spring '{spring['name']}' is left out: its rate is zero.")
                 continue
             if spring["free"] == "value":
@@ -885,12 +1010,15 @@ class Mechanism:
             elif spring["free"] == "preload":
                 # linear: + = stretched; on a joint: + pushes towards larger values
                 sign = 1.0 if spring["kind"] == "linear" else -1.0
-                entry["x0"] = assembled - sign * spring["preload"] * force_unit / entry["k"]
+                entry["x0"] = assembled - sign * spring["preload"] * force_unit / max(entry["k"], 1e-300)
             else:
+                entry["x0"] = assembled
+            if entry["k"] <= 0:                               # a damper only
                 entry["x0"] = assembled
             if spring["kind"] == "linear" and entry["table"] is None and entry["x0"] <= 0:
                 raise MotionError(f"Spring '{spring['name']}': its free length would be "
                                   f"{entry['x0']:.4g} mm (less preload or a higher rate).")
+            entry["magnet"] = bool(spring.get("magnet"))
             entry["k_stop"] = SPRING_STOP * entry["k"]
             entry["force_unit"] = force_unit
             self.springs.append(entry)
@@ -1081,6 +1209,121 @@ class Mechanism:
                         g[k:k + 6] += force * grad
         return energy, g
 
+    def loaded(self):
+        """True when forces act: springs, dampers or gravity."""
+        return bool(self.springs) or (self.gravity is not None and any(m[0] > 0 for m in self.mass.values()))
+
+    def gravity_energy(self, gradient=True):
+        """(energy N·mm, its derivative by the unknowns) of the weight of the moving parts."""
+        energy, g = 0.0, np.zeros(6 * self.n)
+        if self.gravity is None:
+            return energy, g
+        for i, k in self.unknown.items():
+            mass, centre, _inertia = self.mass[i]
+            if mass <= 0:
+                continue
+            X = self.R[i] @ centre + self.t[i]
+            energy -= mass * float(self.gravity @ X)
+            if gradient:
+                g[6 * k:6 * k + 6] -= mass * (self.gravity @ self._jpoint(i, X))
+        return energy, g
+
+    def potential(self, gradient=True):
+        """(energy, derivative) of springs and gravity; in a time step of a dynamic study also
+        the inertia and damper terms of that step (see begin_step)."""
+        energy, g = self.spring_energy(gradient)
+        own, dg = self.gravity_energy(gradient)
+        energy, g = energy + own, g + dg
+        step = self.step_state
+        if step is not None:
+            x = self._step_coordinates()
+            dx = x - step["target"]
+            energy += 0.5 * step["weight"] * float(dx @ (step["M"] @ dx))
+            if gradient:
+                g = g + step["weight"] * (step["M"] @ dx)
+            for spring, target, factor in step["dampers"]:
+                if gradient:
+                    value, parts = self._spring_value(spring, True)
+                else:
+                    value = self._spring_value(spring)
+                energy += 0.5 * spring["c"] * factor * (value - target) ** 2
+                if gradient:
+                    for i, grad in parts:
+                        if i in self.unknown:
+                            k = 6 * self.unknown[i]
+                            g[k:k + 6] += spring["c"] * factor * (value - target) * grad
+        return energy, g
+
+    # dynamics -----------------------------------------------------------------------------
+    def mass_matrix(self):
+        """Mass matrix of the unknowns (centre displacement, rotation × L) at the current
+        position; mass in t, so forces are N with mm and s."""
+        M = np.zeros((6 * self.n, 6 * self.n))
+        for i, k in self.unknown.items():
+            mass, centre, inertia = self.mass[i]
+            r = self.R[i] @ centre + self.t[i] - self._centre(i)
+            S = _skew(r)
+            world = self.R[i] @ inertia @ self.R[i].T
+            block = np.zeros((6, 6))
+            block[:3, :3] = mass * np.eye(3)
+            block[:3, 3:] = -mass * S / self.L
+            block[3:, :3] = block[:3, 3:].T
+            block[3:, 3:] = (world + mass * (S.T @ S)) / self.L ** 2
+            M[6 * k:6 * k + 6, 6 * k:6 * k + 6] = block
+        return M
+
+    def _step_coordinates(self):
+        """How far the parts are from where the time step began, in the unknowns."""
+        step = self.step_state
+        x = np.zeros(6 * self.n)
+        for i, k in self.unknown.items():
+            R0, c0 = step["start"][i]
+            x[6 * k:6 * k + 3] = self._centre(i) - c0
+            x[6 * k + 3:6 * k + 6] = _rotation_vector(self.R[i] @ R0.T) * self.L
+        return x
+
+    def begin_step(self, h, history):
+        """Set up one time step of length h (BDF2; the first step is a trapezoid step).
+        `history`: {"v": velocity now, "v_old", "d": the last step's displacement, "s": damper
+        values now, "s_old"} or None at the start (at rest). The step is then found by
+        minimising potential() on the joints: inertia pulls the parts towards where they would
+        coast to, springs, gravity and dampers pull them off that."""
+        n = 6 * self.n
+        start = {i: (self.R[i].copy(), self._centre(i).copy()) for i in self.unknown}
+        values = [self._spring_value(s) for s in self.springs]
+        first = history is None or history.get("d") is None
+        v = np.zeros(n) if history is None else history["v"]
+        if first:
+            target, weight = h * v, 2.0 / (h * h)
+            dampers = [(s, value, 1.0 / h) for s, value in zip(self.springs, values) if s["c"] > 0]
+        else:
+            target = history["d"] / 3.0 + (2.0 * h / 9.0) * (4.0 * v - history["v_old"])
+            weight = 9.0 / (4.0 * h * h)
+            dampers = [(s, (4.0 * value - old) / 3.0, 1.5 / h)
+                       for s, value, old in zip(self.springs, values, history["s_old"]) if s["c"] > 0]
+        self.step_state = {"start": start, "M": self.mass_matrix(), "target": target,
+                           "weight": weight, "dampers": dampers, "h": h, "first": first,
+                           "v": v, "values": values,
+                           "previous": None if first else history["d"]}
+        self.apply(target)                           # predictor: coast on
+
+    def end_step(self):
+        """Close the time step: the new history (velocities from the positions)."""
+        step = self.step_state
+        x = self._step_coordinates()
+        h = step["h"]
+        v = 2.0 * x / h - step["v"] if step["first"] else (3.0 * x - step["previous"]) / (2.0 * h)
+        history = {"v": v, "v_old": step["v"], "d": x, "s_old": step["values"]}
+        self.step_state = None
+        return history
+
+    def kinetic_energy(self, velocity):
+        return 0.5 * float(velocity @ (self.mass_matrix() @ velocity))
+
+    def damper_rates(self, history, h):
+        """Rate of change of every spring's length / value over the last step."""
+        return [(self._spring_value(s) - old) / h for s, old in zip(self.springs, history["s_old"])]
+
     def _free_directions(self, time_value):
         """Orthonormal directions (6n × m) of the unknowns the joints, couplings and drivers
         leave free."""
@@ -1102,16 +1345,22 @@ class Mechanism:
         """Move along the free directions to where the spring energy is lowest (a Newton
         iteration on the free directions, each step put back onto the joints; a negative
         curvature — beyond an over-centre point — is followed downhill). True when settled."""
-        if not self.springs:
+        if not self.loaded() and self.step_state is None:
             return True
-        scale = max(sum(abs(spring_law(s, self._spring_value(s))[0]) + s["k"] * 1e-3 * self.L
-                        for s in self.springs), 1e-12)
+        scale = sum(abs(spring_law(s, self._spring_value(s))[0]) + s["k"] * 1e-3 * self.L
+                    for s in self.springs)
+        masses = sum(m[0] for m in self.mass.values())
+        if self.gravity is not None:
+            scale += masses * GRAVITY_MM_S2
+        if self.step_state is not None:              # the force that shifts the parts by L / 1000
+            scale += self.step_state["weight"] * masses * 1e-3 * self.L
+        scale = max(scale, 1e-12)
         h = 1e-6 * self.L
         for _iteration in range(iterations):
             N = self._free_directions(time_value)
             if not N.shape[1]:
                 return True
-            energy, g = self.spring_energy()
+            energy, g = self.potential()
             reduced = N.T @ g
             if float(np.abs(reduced).max()) < 1e-9 * scale:
                 return True
@@ -1119,7 +1368,7 @@ class Mechanism:
             H = np.zeros((N.shape[1], N.shape[1]))
             for i in range(N.shape[1]):               # curvature along the free directions
                 self.apply(h * N[:, i])
-                H[:, i] = (N.T @ self.spring_energy()[1] - reduced) / h
+                H[:, i] = (N.T @ self.potential()[1] - reduced) / h
                 self._restore(here)
             values, vectors = np.linalg.eigh(0.5 * (H + H.T))
             floor = max(1e-6 * float(np.abs(values).max()), 1e-9 * scale / self.L)
@@ -1132,7 +1381,7 @@ class Mechanism:
             for _halving in range(30):
                 self.apply(dx)
                 ok, _error, _its = self.solve(time_value)
-                if ok and self.spring_energy(False)[0] < energy - 1e-15 * abs(energy):
+                if ok and self.potential(False)[0] < energy - 1e-15 * abs(energy):
                     moved = True
                     break
                 self._restore(here)
@@ -1141,13 +1390,58 @@ class Mechanism:
                 return float(np.abs(reduced).max()) < 1e-5 * scale
         return False
 
+    def driver_velocity(self, time_value):
+        """Velocity of the unknowns that follows the drivers at a time (the smallest one): the
+        start of a dynamic study, so a running driver does not jerk the parts."""
+        f, J = self.equations(time_value)
+        if not len(f) or not self.drivers:
+            return np.zeros(6 * self.n)
+        eps = 1e-6 * max(float(self.study["duration_s"]), 1e-6)
+        later, _J = self.equations(time_value + eps)
+        return np.linalg.lstsq(J, -(later - f) / eps, rcond=None)[0]
+
+    def fastest_rate(self, time_value):
+        """Angular frequency (rad/s) of the fastest spring oscillation of the free directions
+        at the current position (0 when nothing is free or springy)."""
+        N = self._free_directions(time_value)
+        if not N.shape[1]:
+            return 0.0
+        _energy, g = self.potential()
+        here, h = self._snapshot(), 1e-6 * self.L
+        H = np.zeros((N.shape[1], N.shape[1]))
+        for i in range(N.shape[1]):
+            self.apply(h * N[:, i])
+            H[:, i] = (N.T @ (self.potential()[1] - g)) / h
+            self._restore(here)
+        mass = N.T @ self.mass_matrix() @ N
+        try:
+            values = np.linalg.eigvals(np.linalg.solve(mass, 0.5 * (H + H.T))).real
+        except np.linalg.LinAlgError:
+            return 0.0
+        rate = math.sqrt(max(float(values.max()), 0.0))
+        for spring in self.springs:                  # a damper's own time scale c / m
+            if spring["c"] > 0:
+                _value, parts = self._spring_value(spring, True)
+                grad = np.zeros(6 * self.n)
+                for i, part in parts:
+                    if i in self.unknown:
+                        grad[6 * self.unknown[i]:6 * self.unknown[i] + 6] += part
+                z = N.T @ grad
+                if float(z @ z) > 1e-20:
+                    try:
+                        rate = max(rate, 0.2 * spring["c"] * float(z @ np.linalg.solve(mass, z)))
+                    except np.linalg.LinAlgError:
+                        pass
+        return rate
+
     def driver_forces(self, time_value):
         """The force (N) or torque (N·mm) every driver needs along its joint coordinate to hold
-        the springs at the current position: {driver name: value}."""
-        if not self.springs or not self.drivers:
+        the springs and the weight at the current position (within a time step of a dynamic
+        study also to speed the parts up): {driver name: value}."""
+        if not (self.loaded() or self.step_state is not None) or not self.drivers:
             return {}
         f, J = self.equations(time_value)
-        _energy, g = self.spring_energy()
+        _energy, g = self.potential()
         # ∇V + Jᵀλ = 0; the driver rows come last, the driver holds with −λ along its coordinate
         multipliers = np.linalg.lstsq(J.T, -g, rcond=None)[0]
         out = {}
@@ -1231,8 +1525,25 @@ class Mechanism:
         ok = True
         if self.springs:
             lines[0] += f", {len(self.springs)} spring{'s' if len(self.springs) != 1 else ''}"
-        if not self.drivers and self.springs and dof > 0:
-            lines.append("No driver: the mechanism settles into its rest position under the springs.")
+        if self.dynamic:
+            light = [self.names[i] for i in self.unknown if self.mass[i][0] <= 0]
+            if light:
+                lines.append("⚠ Dynamics needs the mass of every moving part: no solid in "
+                             + ", ".join(f"'{name}'" for name in light) + ".")
+                ok = False
+            lines[0] += ", with mass and inertia" + (" and gravity" if self.gravity is not None else "")
+        elif self.gravity is not None:
+            lines[0] += ", with gravity"
+        if not self.drivers and self.dynamic and dof > 0:
+            lines.append("No driver: the mechanism moves from rest under "
+                         + (" and ".join(text for text, on in (("its springs", self.springs),
+                                                               ("gravity", self.gravity is not None)) if on)
+                            or "no force (add a spring, gravity or a driver)") + ".")
+            ok = ok and self.loaded()
+        elif not self.drivers and self.loaded() and dof > 0:
+            lines.append("No driver: the mechanism settles into its rest position under "
+                         + ("the springs" if self.springs else "its weight")
+                         + (" and its weight" if self.springs and self.gravity is not None else "") + ".")
         elif not self.drivers:
             lines.append("⚠ No driver: add one to a joint (Driver in the Motion toolbar).")
             ok = False
@@ -1242,7 +1553,8 @@ class Mechanism:
             ok = False
         if free > 0 and self.drivers:
             lines.append(f"{free} degree{'s' if free != 1 else ''} of freedom not driven: those parts "
-                         + ("settle where the springs balance." if self.springs else
+                         + ("move freely with their mass." if self.dynamic else
+                            "settle where the forces balance." if self.loaded() else
                             "stay as still as possible."))
         if dof == 0:
             lines.append("⚠ The mechanism cannot move (0 degrees of freedom).")
@@ -1284,11 +1596,16 @@ class Mechanism:
                          for sp in self.springs}
         spring_ends = {sp["name"]: np.full((len(times), 2, 3), np.nan)
                        for sp in self.springs if sp["kind"] == "linear"}
+        dynamic = self.dynamic
         driver_series = {d["name"]: np.full(len(times), np.nan) for d in self.drivers} \
-            if self.springs else {}
+            if self.loaded() or dynamic else {}
         energy_series = np.full(len(times), np.nan)
+        kinetic_series = np.full(len(times), np.nan)
+        weight_series = np.full(len(times), np.nan)
         spring_hits, unsettled = {}, None
-        settling = not self.drivers and bool(self.springs)
+        settling = not self.drivers and self.loaded() and not dynamic
+        history, count, most = None, 0, 0
+        damper_force = {sp["name"]: 0.0 for sp in self.springs}
         path = None
         if settling:
             # no driver: from the assembled position into the rest position, shown as a
@@ -1314,7 +1631,7 @@ class Mechanism:
                 raise MotionCancelled()
             if progress is not None and k % 5 == 0:
                 progress(int(80 * k / max(len(times) - 1, 1)), f"Motion: step {k} of {len(times) - 1}")
-            if k >= 2 and previous is not None:      # predictor: repeat the last change
+            if k >= 2 and previous is not None and not dynamic:      # predictor: repeat the last change
                 (R1, t1), (R2, t2) = previous
                 for j, i in enumerate(movers):
                     turn = R2[j] @ R1[j].T
@@ -1329,10 +1646,46 @@ class Mechanism:
                     centre = first[0][i] @ self.pivot[i] + first[1][i] + share * shift
                     self.R[i] = _rodrigues(share * turn) @ first[0][i]
                     self.t[i] = centre - self.R[i] @ self.pivot[i]
-            ok, error, _its = self.solve(time_of(time_value))
-            if ok and self.springs and not settling and not self.settle(time_value) and \
-                    unsettled is None:
-                unsettled = time_value
+            forces = None
+            if dynamic and k > 0:
+                # time steps between two frames: each one the lowest point of springs, weight,
+                # dampers and inertia on the joints (BDF2)
+                span = float(times[k] - times[k - 1])
+                wanted = int(study.get("substeps") or 0)
+                if wanted <= 0:
+                    rate = self.fastest_rate(times[k - 1])
+                    wanted = int(math.ceil(span * rate / (2.0 * math.pi) * DYNAMICS_PER_PERIOD))
+                    wanted = min(max(wanted, DYNAMICS_SUBSTEPS[0]), DYNAMICS_SUBSTEPS[1])
+                    if count and 0.6 * count <= wanted <= 1.3 * count:
+                        wanted = count
+                if wanted != count:                  # a new step length starts the scheme anew
+                    count, history["d"] = wanted, None
+                most = max(most, count)
+                h = span / count
+                ok, error = True, 0.0
+                for sub in range(count):
+                    moment = float(times[k - 1]) + (sub + 1) * h
+                    self.begin_step(h, history)
+                    ok, error, _its = self.solve(moment)
+                    if not ok:
+                        self.step_state = None
+                        break
+                    if not self.settle(moment) and unsettled is None:
+                        unsettled = moment
+                    if sub == count - 1:
+                        forces = self.driver_forces(moment)
+                        for sp, target, factor in self.step_state["dampers"]:
+                            damper_force[sp["name"]] = sp["c"] * factor * (self._spring_value(sp) - target)
+                    history = self.end_step()
+            else:
+                ok, error, _its = self.solve(time_of(time_value))
+                if ok and self.loaded() and not settling and not dynamic and \
+                        not self.settle(time_value) and unsettled is None:
+                    unsettled = time_value
+                if ok and dynamic:                   # the start: at rest, or as the drivers run
+                    velocity = self.driver_velocity(time_value)
+                    history = {"v": velocity, "v_old": velocity, "d": None,
+                               "s_old": [self._spring_value(sp) for sp in self.springs]}
             if not ok:
                 if k == 0:
                     raise MotionError("The joints do not fit the assembled position (residual "
@@ -1344,12 +1697,12 @@ class Mechanism:
             if k == 0 and any(float(np.linalg.norm(self.t[i] - self.t0[i])) > 1e-6 * self.L
                               for i in movers):
                 messages.append("The parts that no driver holds settle under the springs at the "
-                                "start." if self.springs and analysis["free"] > 0 else
+                                "start." if self.springs and analysis["free"] > 0 and not dynamic else
                                 "The parts were moved slightly to fit the joints at the start.")
             self.accept()
             for sp in self.springs:
                 value = self._spring_value(sp)
-                force = spring_law(sp, value)[0]
+                force = spring_law(sp, value)[0] + damper_force[sp["name"]]
                 # shown: mm and N (+ = stretched), or the joint value and the force / torque
                 # the spring puts on the joint (+ towards larger values)
                 spring_series[sp["name"]]["value"][k] = value / sp["unit"]
@@ -1361,9 +1714,15 @@ class Mechanism:
                                         ("max", sp["max"] is not None and value > sp["max"] + 1e-9)):
                         if beyond and (sp["name"], key) not in spring_hits:
                             spring_hits[(sp["name"], key)] = time_value
-            if self.springs:
+            if self.loaded() or dynamic:
                 energy_series[k] = self.spring_energy(False)[0]
-                for name, value in self.driver_forces(time_value).items():
+                if self.gravity is not None:
+                    weight_series[k] = self.gravity_energy(False)[0]
+                if dynamic:
+                    kinetic_series[k] = self.kinetic_energy(history["v"])
+                if forces is None and not dynamic:
+                    forces = self.driver_forces(time_value)
+                for name, value in (forces or {}).items():
                     driver = next(d for d in self.drivers if d["name"] == name)
                     driver_series[name][k] = value / (1000.0 if driver["coord"] == "angle" else 1.0)
             # dead point: the driven system becomes singular
@@ -1400,13 +1759,20 @@ class Mechanism:
             messages.append(f"⚠ Near a dead point at t = {dead_point:.4g} s: the driver can hardly "
                             "move the mechanism there (e.g. a crank-slider driven from the slider).")
         for (name, key), when in spring_hits.items():
+            if key == "min" and next(sp for sp in self.springs if sp["name"] == name)["magnet"]:
+                messages.append(f"Electromagnet '{name}' closes: the armature lies on the pole"
+                                + (f" at t = {when:.4g} s." if not settling else "."))
+                continue
             messages.append(f"⚠ Spring '{name}' " + ("is pressed to its shortest length (coil bind)"
                                                      if key == "min" else
                                                      "is stretched beyond its longest length") +
                             (f" at t = {when:.4g} s." if not settling else "."))
         if unsettled is not None:
-            messages.append(f"⚠ At t = {unsettled:.4g} s the parts that no driver holds found no "
-                            "balance under the springs: check the result there.")
+            messages.append(f"⚠ At t = {unsettled:.4g} s the time step did not converge: check the "
+                            "result there (more time steps may help)." if dynamic else
+                            f"⚠ At t = {unsettled:.4g} s the parts that no driver holds found no "
+                            "balance under the " + ("springs" if self.springs else "weight")
+                            + ": check the result there.")
         summary = [f"Motion study '{study['name']}': {analysis['text']}",
                    f"{valid - 1} of {steps} time steps over {times[valid - 1]:.4g} s solved in "
                    f"{time.perf_counter() - started:.1f} s"]
@@ -1442,9 +1808,28 @@ class Mechanism:
             unit = "N·m" if driver["coord"] == "angle" else "N"
             good = series[:valid]
             peak = int(np.nanargmax(np.abs(good)))
-            summary.append(f"Driver '{driver['name']}' holds the springs with {np.nanmin(good):.4g} … "
+            summary.append(f"Driver '{driver['name']}' " +
+                           ("needs " if dynamic else "holds the springs with " if self.springs
+                            else "holds the weight with ") +
+                           f"{np.nanmin(good):.4g} … "
                            f"{np.nanmax(good):.4g} {unit} (largest {good[peak]:.4g} {unit} at "
-                           f"t = {times[peak]:.4g} s; without friction or inertia)")
+                           f"t = {times[peak]:.4g} s; " +
+                           ("with inertia, without friction)" if dynamic else
+                            "without friction or inertia)"))
+        if self.mass:
+            total = sum(self.mass[i][0] for i in self.unknown)
+            summary.append(f"Moving mass: {total * 1e6:.4g} g in {len(self.unknown)} part"
+                           f"{'s' if len(self.unknown) != 1 else ''} (from the solids and their materials)")
+        if dynamic and valid:
+            whole = (np.nan_to_num(energy_series[:valid]) + np.nan_to_num(weight_series[:valid])
+                     + kinetic_series[:valid])
+            summary.append(f"Dynamics: {most} time step{'s' if most != 1 else ''} per frame; kinetic energy up to "
+                           f"{np.nanmax(kinetic_series[:valid]):.4g} mJ; energy of springs, weight and "
+                           f"motion {whole[0]:.4g} → {whole[-1]:.4g} mJ"
+                           + ("" if self.drivers or any(sp["c"] > 0 for sp in self.springs) else
+                              " (kept without dampers and drivers, but for the time stepping)"))
+            summary.append("Not in the dynamics: friction, stops at joint limits, impacts and the "
+                           "limits of a real motor.")
         if self.springs and valid:
             summary.append(f"Spring energy: {energy_series[0]:.4g} → {energy_series[valid - 1]:.4g} mJ"
                            if settling else
@@ -1467,7 +1852,8 @@ class Mechanism:
                                          "unit": "N·m" if next(d for d in self.drivers if d["name"] == name)
                                          ["coord"] == "angle" else "N"}
                                   for name, series in driver_series.items()},
-                "energy": energy_series, "settling": settling,
+                "energy": energy_series, "kinetic": kinetic_series, "weight": weight_series,
+                "dynamic": dynamic, "settling": settling,
                 "analysis": analysis, "interference": [], "clash_frames": {},
                 "summary": summary, "messages": messages,
                 "seconds": time.perf_counter() - started}
@@ -2239,6 +2625,12 @@ class MotionController(QObject):
         self.sp_spring_preload = _spin(-1e9, 1e9, " N", 1.0, 3, 130)
         self._spring_preload_label = QLabel("Preload:")
         form.addRow(self._spring_preload_label, self.sp_spring_preload)
+        self.sp_spring_damping = _spin(0.0, 1e9, " N·s/mm", 0.01, 5, 130)
+        self.sp_spring_damping.setSpecialValueText("none")
+        self.sp_spring_damping.setToolTip("Damper beside the spring: force per speed (on a turning "
+                                          "joint: torque in N·mm per °/s). Works with Forces = "
+                                          "Dynamics; a rate of 0 makes a pure damper. 0 = none")
+        form.addRow("Damping:", self.sp_spring_damping)
         self.sp_spring_min = _spin(0.0, 1e7, " mm", 1.0, 3, 130)
         self.sp_spring_min.setSpecialValueText("none")
         self.sp_spring_min.setToolTip("Shortest length (coil bind): below it the spring is a stiff "
@@ -2263,7 +2655,7 @@ class MotionController(QObject):
             widget.currentIndexChanged.connect(self._spring_edited)
         self.cb_spring_part.activated.connect(self._spring_part_chosen)
         for widget in (self.sp_spring_rate, self.sp_spring_free, self.sp_spring_preload,
-                       self.sp_spring_min, self.sp_spring_max):
+                       self.sp_spring_damping, self.sp_spring_min, self.sp_spring_max):
             widget.valueChanged.connect(self._spring_edited)
         self.txt_spring_table.textChanged.connect(self._spring_table_edited)
         return page
@@ -2283,6 +2675,28 @@ class MotionController(QObject):
         self.sp_steps.setFixedWidth(110)
         self.sp_steps.setToolTip("Time steps (frames) of the motion")
         form.addRow("Steps:", self.sp_steps)
+        self.cb_forces = QComboBox()
+        self.cb_forces.addItem("Statics (every frame in balance)", "static")
+        self.cb_forces.addItem("Dynamics (mass and inertia)", "dynamic")
+        self.cb_forces.setToolTip("Statics: every frame is a balance of springs, weight and drivers.\n"
+                                  "Dynamics: the parts have the mass and inertia of their solids and "
+                                  "materials; the motion starts at rest in the assembled position\n"
+                                  "(without friction, stops and impacts).")
+        form.addRow("Forces:", self.cb_forces)
+        self.cb_gravity = QComboBox()
+        for key, (title, _direction) in GRAVITY.items():
+            self.cb_gravity.addItem(title, key)
+        self.cb_gravity.setToolTip("Weight of the moving parts (9.81 m/s²), from their solids and materials")
+        form.addRow("Gravity:", self.cb_gravity)
+        self.sp_substeps = QSpinBox()
+        self.sp_substeps.setRange(0, 2000)
+        self.sp_substeps.setSpecialValueText("auto")
+        self.sp_substeps.setKeyboardTracking(False)
+        self.sp_substeps.setFixedWidth(110)
+        self.sp_substeps.setToolTip("Dynamics: time steps between two frames. auto = about "
+                                    f"{DYNAMICS_PER_PERIOD} per cycle of the fastest spring swing")
+        self._substeps_label = QLabel("Time steps:")
+        form.addRow(self._substeps_label, self.sp_substeps)
         self.lst_ground = QListWidget()
         self.lst_ground.setFixedHeight(80)
         self.lst_ground.setToolTip("Fixed parts (the frame of the mechanism); without one, the "
@@ -2298,6 +2712,9 @@ class MotionController(QObject):
             widget.toggled.connect(self._settings_edited)
         self.sp_duration.valueChanged.connect(self._settings_edited)
         self.sp_steps.valueChanged.connect(self._settings_edited)
+        self.sp_substeps.valueChanged.connect(self._settings_edited)
+        self.cb_forces.currentIndexChanged.connect(self._settings_edited)
+        self.cb_gravity.currentIndexChanged.connect(self._settings_edited)
         return box
 
     # ── data access ───────────────────────────────────────────────────────────
@@ -2411,6 +2828,11 @@ class MotionController(QObject):
             study = self.study()
             self.sp_duration.setValue(study["duration_s"])
             self.sp_steps.setValue(study["steps"])
+            self.cb_forces.setCurrentIndex(max(0, self.cb_forces.findData(study.get("forces", "static"))))
+            self.cb_gravity.setCurrentIndex(max(0, self.cb_gravity.findData(study.get("gravity", "none"))))
+            self.sp_substeps.setValue(int(study.get("substeps", 0)))
+            for widget in (self._substeps_label, self.sp_substeps):
+                widget.setVisible(study.get("forces") == "dynamic")
             self.chk_rigid.setChecked(study["alignments_rigid"])
             self.chk_interference.setChecked(study["interference"])
             self.lst_ground.clear()
@@ -2695,6 +3117,9 @@ class MotionController(QObject):
             data = component_spring(component, self._objects())
             if data is not None and (data["kind"] == "torsion") == angle:
                 self.cb_spring_part.addItem(component["name"], component["name"])
+            magnet = component_magnet(component, self._objects()) if linear else None
+            if magnet is not None and magnet.get("role") == "core":
+                self.cb_spring_part.addItem(f"{component['name']} (electromagnet)", component["name"])
         self.cb_spring_part.setCurrentIndex(max(0, self.cb_spring_part.findData(spring.get("part", ""))))
         has_parts = self.cb_spring_part.count() > 1
         for widgets, show in (((self._spring_ends_label, self.lbl_spring_ends, self._spring_min_label,
@@ -2715,6 +3140,8 @@ class MotionController(QObject):
                                         else "Free position:")
         self.sp_spring_free.setSuffix("°" if angle else " mm")
         self.sp_spring_free.setValue(spring["free_value"])
+        self.sp_spring_damping.setSuffix(" N·mm·s/°" if angle else " N·s/mm")
+        self.sp_spring_damping.setValue(spring.get("damping", 0.0))
         self.sp_spring_preload.setSuffix(f" {force_unit}")
         self.sp_spring_preload.setValue(spring["preload"])
         self.sp_spring_preload.setToolTip(
@@ -2746,6 +3173,22 @@ class MotionController(QObject):
     def _objects(self):
         """The objects of the open project (for parts made with the Spring tool)."""
         return getattr(getattr(self.dialog, "_window", None), "state", {}).get("objects", [])
+
+    def _magnet_standoff(self, spring, gap):
+        """Points picked right on the pole and the armature would meet when the magnet closes,
+        and a force between two points needs a direction: move the first point back along the
+        line (into its part), so the two stay apart. The line of the force stays the same."""
+        ends = self._spring_points(spring, assembled=True)
+        if ends is None:
+            return
+        length = float(np.linalg.norm(ends[1] - ends[0]))
+        need = max(5.0, 5.0 * gap)
+        if length < 1e-9 or length - gap >= need:
+            return
+        moved = ends[0] - (ends[1] - ends[0]) / length * (need - (length - gap))
+        component = cad.assembly_component(self.dialog.assembly, spring["a"]) if spring["a"] != WORLD else None
+        spring["a_point"] = [float(x) for x in (moved if component is None else
+                                                cad.assembly_local_point(component, moved))]
 
     def _spring_length(self, spring):
         """Assembled length (mm) of a spring between two points, or None."""
@@ -2844,6 +3287,7 @@ class MotionController(QObject):
         spring["free"] = self.cb_spring_free.currentData()
         spring["free_value"] = float(self.sp_spring_free.value())
         spring["preload"] = float(self.sp_spring_preload.value())
+        spring["damping"] = float(self.sp_spring_damping.value())
         spring["min_length"] = float(self.sp_spring_min.value())
         spring["max_length"] = float(self.sp_spring_max.value())
         self._edited()
@@ -2876,10 +3320,24 @@ class MotionController(QObject):
         spring["part"] = name or ""
         component = cad.assembly_component(self.dialog.assembly, name) if name else None
         data = component_spring(component, self._objects()) if component is not None else None
+        magnet = component_magnet(component, self._objects()) if component is not None else None
         status = None
+        if not name and spring.get("magnet"):
+            spring.update(magnet=False, table=[], min_length=0.0, rate=1.0)
         if data is not None:
+            spring["magnet"] = False
             apply_spring_data(spring, data)
             status = f"{spring['name']}: values of {name} ({spring_data_text(data)})"
+        elif magnet is not None and spring["kind"] == "linear":
+            try:
+                self._magnet_standoff(spring, float(magnet["gap"]))
+                opened, closed = apply_magnet_data(spring, magnet, self._spring_length(spring) or 0.0)
+                status = (f"{spring['name']}: pull of {name} — {opened:.3g} N at the assembled gap of "
+                          f"{magnet['gap']:.3g} mm, {closed:.3g} N closed (as a force table; untick the "
+                          "spring to switch the magnet off)")
+            except (ValueError, TypeError, AttributeError) as ex:
+                spring["part"] = ""
+                status = f"⚠ {ex}"
         self._edited(status)
         self._fill_tree()
         self._show_page()
@@ -2951,6 +3409,11 @@ class MotionController(QObject):
         study = self.study()
         study["duration_s"] = float(self.sp_duration.value())
         study["steps"] = int(self.sp_steps.value())
+        study["forces"] = self.cb_forces.currentData() or "static"
+        study["gravity"] = self.cb_gravity.currentData() or "none"
+        study["substeps"] = int(self.sp_substeps.value())
+        for widget in (self._substeps_label, self.sp_substeps):
+            widget.setVisible(study["forces"] == "dynamic")
         study["alignments_rigid"] = self.chk_rigid.isChecked()
         study["interference"] = self.chk_interference.isChecked()
         study["ground"] = [self.lst_ground.item(row).text() for row in range(self.lst_ground.count())
@@ -3733,10 +4196,14 @@ class MotionController(QObject):
                                        ("spring", name, "value"))
             for name, data in result.get("driver_forces", {}).items():
                 force = "torque" if data["unit"] == "N·m" else "force"
-                self.cb_series.addItem(f"{name} — {force} to hold the springs", ("driver", name, None))
+                self.cb_series.addItem(f"{name} — {force} " + ("needed" if result.get("dynamic") else
+                                                               "to hold the load"),
+                                       ("driver", name, None))
                 self.cb_series.addItem(f"{name} — {force} over its stroke", ("stroke", name, None))
             if result.get("springs"):
                 self.cb_series.addItem("Spring energy", ("energy", None, None))
+            if result.get("dynamic"):
+                self.cb_series.addItem("Energy (springs, weight, motion)", ("energies", None, None))
         self.cb_series.blockSignals(False)
         self._update_plot()
 
@@ -3774,6 +4241,14 @@ class MotionController(QObject):
                 self.plot.set_data(times, [(name, data["force"][:valid])], data["unit"])
         elif kind == "energy":
             self.plot.set_data(times, [("Spring energy", result["energy"][:valid])], "mJ")
+        elif kind == "energies":
+            curves = [("Motion", result["kinetic"][:valid])]
+            if result.get("springs"):
+                curves.append(("Springs", result["energy"][:valid]))
+            if np.isfinite(result["weight"][:valid]).any():
+                curves.append(("Weight", result["weight"][:valid]))
+            curves.append(("Sum", sum(np.nan_to_num(values) for _name, values in curves)))
+            self.plot.set_data(times, curves, "mJ")
         if kind not in ("joint", "trace"):
             if self._frame is not None:
                 self.plot.set_cursor(float(result["times"][self._frame]))
@@ -3991,11 +4466,17 @@ class MotionController(QObject):
             header += [f"{name} {data['units'][0]}", f"{name} {data['units'][1]}"]
             columns += [data["value"][:valid], data["force"][:valid]]
         for name, data in result.get("driver_forces", {}).items():
-            header.append(f"{name} holds {data['unit']}")
+            header.append(f"{name} {'needs' if result.get('dynamic') else 'holds'} {data['unit']}")
             columns.append(data["force"][:valid])
         if result.get("springs"):
             header.append("Spring energy mJ")
             columns.append(result["energy"][:valid])
+        if result.get("dynamic"):
+            header.append("Kinetic energy mJ")
+            columns.append(result["kinetic"][:valid])
+        if "weight" in result and np.isfinite(result["weight"][:valid]).any():
+            header.append("Weight energy mJ")
+            columns.append(result["weight"][:valid])
         clash = [", ".join(sorted(result["clash_frames"].get(k, ()))) for k in range(valid)]
         import csv
         try:

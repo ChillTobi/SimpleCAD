@@ -89,7 +89,7 @@ import ctypes
 import SimpleCAD as cad        # the running application (SimpleCAD.load_addon registers it)
 
 ADDON_TITLE = "Simulation"
-ADDON_VERSION = "2.10"          # add-on release, shown in SimpleCAD's Help → About
+ADDON_VERSION = "2.11"          # add-on release, shown in SimpleCAD's Help → About
 THERMAL_FORMAT = "simplecad-thermal-study"
 THERMAL_EXTENSION = ".thml"
 THERMAL_DEFAULT_NAME = "Untitled"
@@ -1124,6 +1124,38 @@ BOLT_GRADES = {"4.6": (240.0, 400.0, 210000.0), "4.8": (340.0, 420.0, 210000.0),
                "8.8": (640.0, 800.0, 210000.0), "10.9": (940.0, 1040.0, 210000.0),
                "12.9": (1100.0, 1220.0, 210000.0), "A2-70": (450.0, 700.0, 200000.0),
                "A4-80": (600.0, 800.0, 200000.0)}
+
+
+def study_heat_from_coils(study, objects, result=None):
+    """Coil losses of the electromagnets in the study (Phase 7e-3): every coil made with
+    SimpleCAD's Electromagnet tool gets its I²R loss as the power of its body. With a voltage
+    drive the copper resistance, and so the loss, follows the coil temperature: taken from
+    `result` (the last solved result: the coil body's mean) when there is one, else the ambient.
+    Solve and apply again until the power stays. Returns [(component name, power W, coil
+    temperature °C used, resistance Ω, insulation limit °C)] and messages."""
+    means = {}
+    for entry in (result or {}).get("bodies", []) if isinstance(result, dict) else []:
+        if entry.get("mean") is not None:
+            means[entry["name"]] = float(entry["mean"])
+    ambient = float(study["settings"].get("ambient_c", 25.0))
+    rows, messages = [], []
+    for component in study["components"]:
+        if component.get("kind") != "project" or not component.get("bodies"):
+            continue
+        source = cad.assembly_find_source(component.get("source_name"), objects)
+        data = (source or {}).get("magnet")
+        if not data or data.get("role") != "coil":
+            continue
+        body = component["bodies"][0]
+        temperature = means.get(body["name"], ambient)
+        coil = cad.magnet_coil(dict(data, temperature=temperature))
+        body["power_w"] = float(coil["power"])
+        limit = cad.MAGNET_INSULATION[data.get("insulation", "B")]
+        rows.append((component["name"], coil["power"], temperature, coil["resistance"], limit))
+        if body["name"] in means and means[body["name"]] > limit:
+            messages.append(f"⚠ {component['name']}: {means[body['name']]:.0f} °C is above its insulation "
+                            f"class {data.get('insulation', 'B')} ({limit:.0f} °C)")
+    return rows, messages
 
 
 def study_bolts_from_screws(study, objects):
@@ -15970,7 +16002,28 @@ class ThermalDialog(QDialog):
                               "class and the preload of its joint check; the screw itself is hidden "
                               "and left out of the mesh")
             self.condition_menu.setToolTipsVisible(True)
+        else:
+            action = self.condition_menu.addAction("Heat from the coils", self._heat_from_coils)
+            action.setToolTip("Every coil made with the Electromagnet tool gets its loss (I²R) as "
+                              "its power. With a voltage drive the loss follows the coil temperature "
+                              "of the last result: solve and apply again until it stays")
+            self.condition_menu.setToolTipsVisible(True)
         self._update_condition_action(mode)
+
+    def _heat_from_coils(self):
+        if self._worker is not None:
+            return
+        result = self._result if isinstance(getattr(self, "_result", None), dict) else None
+        rows, messages = study_heat_from_coils(self.study, self._window.state["objects"], result)
+        if not rows:
+            self._set_status("No coils found: add the coil of an electromagnet made with the "
+                             "Electromagnet tool to the study.")
+            return
+        self._rebuild_tree()
+        self._changed()
+        self._set_status(" · ".join(
+            [f"{name}: {power:.3g} W ({resistance:.4g} Ω at {temperature:.0f} °C)"
+             for name, power, temperature, resistance, _limit in rows] + messages))
 
     def _bolts_from_screws(self):
         if self._worker is not None:

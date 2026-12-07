@@ -84,7 +84,7 @@ ol.steps li{margin-bottom:6px}
 <div class="layout">
 
 <nav>
-  <div class="brand"><img src="../icons/cad_app_dark.png" alt=""><div><b>SimpleCAD</b><span>User documentation · v2.1b · Simulation 2.10</span></div></div>
+  <div class="brand"><img src="../icons/cad_app_dark.png" alt=""><div><b>SimpleCAD</b><span>User documentation · v2.1b · Simulation 2.11</span></div></div>
   <ol>
     <li><a href="#intro">Introduction</a></li>
     <li><a href="#install">Installation &amp; start</a></li>
@@ -94,7 +94,7 @@ ol.steps li{margin-bottom:6px}
     <li><a href="#sketcher">Sketcher</a>
       <ol><li><a href="#sk-plane">Starting a sketch</a></li><li><a href="#sk-modes">Modes</a></li><li><a href="#sk-draw">Drawing tools</a></li><li><a href="#sk-edit">Editing geometry</a></li><li><a href="#sk-group">Groups &amp; arrays</a></li><li><a href="#sk-constraints">Constraints</a></li><li><a href="#sk-references">References &amp; Sketch Explorer</a></li><li><a href="#sk-finish">Accepting a sketch</a></li></ol></li>
     <li><a href="#features">3-D features</a>
-      <ol><li><a href="#f-surface">Surface</a></li><li><a href="#f-cutsurface">Cut Surface</a></li><li><a href="#f-extrude">Extrusion</a></li><li><a href="#f-ring">Ring Extrusion</a></li><li><a href="#f-draft">Angle Extrusion</a></li><li><a href="#f-bridge">Bridge / Merge</a></li><li><a href="#f-chamfer">Chamfer &amp; Fillet</a></li><li><a href="#f-gear">Gear generator</a></li><li><a href="#f-thread">Thread generator</a></li><li><a href="#f-spring">Spring generator</a></li><li><a href="#f-fastener">Fasteners &amp; joint check</a></li><li><a href="#f-pump">Water pump</a></li><li><a href="#f-measure">Measure</a></li></ol></li>
+      <ol><li><a href="#f-surface">Surface</a></li><li><a href="#f-cutsurface">Cut Surface</a></li><li><a href="#f-extrude">Extrusion</a></li><li><a href="#f-ring">Ring Extrusion</a></li><li><a href="#f-draft">Angle Extrusion</a></li><li><a href="#f-bridge">Bridge / Merge</a></li><li><a href="#f-chamfer">Chamfer &amp; Fillet</a></li><li><a href="#f-gear">Gear generator</a></li><li><a href="#f-thread">Thread generator</a></li><li><a href="#f-spring">Spring generator</a></li><li><a href="#f-fastener">Fasteners &amp; joint check</a></li><li><a href="#f-magnet">Electromagnets &amp; relays</a></li><li><a href="#f-pump">Water pump</a></li><li><a href="#f-measure">Measure</a></li></ol></li>
     <li><a href="#manage">Managing objects</a></li>
     <li><a href="#io">Import &amp; export</a></li>
     <li><a href="#drawing">Technical Drawing</a></li>
@@ -435,6 +435,24 @@ python build.py --platform linux --venv</code></pre>
 </ul>
 <div class="note">A simplified check after VDI 2230. Not included: fatigue under changing loads, creep of plastics (a warning reminds you), bending of the screw and loads off the screw axis. The strength of threads in printed parts depends strongly on the printer and the build direction; the values are typical ones. Checked against hand calculations and the textbook formula for the stiffness of clamped parts (Shigley, within 0.02 %).</div>
 
+<h3 id="f-magnet"><img src="../icons/electric_coil.png" alt="" width="24"> Electromagnets &amp; relays</h3>
+<p>The <b>Electromagnet</b> tool designs a coil that pulls on a piece of iron: a plunger solenoid, a relay, a holding magnet. It works with a <b>magnetic circuit</b> — coil, iron path and air gap like a battery, wires and a resistor — not with a field simulation. That is quick and shows what matters: the force against the air gap, the current, the power and whether the iron saturates.</p>
+<ul>
+  <li><b>Shape</b>: plunger solenoid (a plunger pulled into the coil against a fixed pole, inside a steel tube), U-yoke relay (round core, L-shaped yoke, armature that rocks on the yoke's edge), E-I core (the I bar is the armature) and pot magnet (holding magnet with a disc armature). <b>Insert</b> creates three parts at the origin: <i>core</i>, <i>coil</i> (with its bobbin) and <i>armature</i>, the armature at the open air gap. The path lengths and areas of the calculation are those of the solids.</li>
+  <li><b>Core material</b>: steel 1010, pure iron, silicon steel, ferrite, each with a magnetisation curve that levels off at saturation, or no core (an air coil: flux density and inductance only, no force).</li>
+  <li><b>Coil</b>: wire diameter and turns (or as many as fit the winding space; the enamel thickness comes from a table). The tool gives layers, wire length, copper mass, fill factor and the resistance at the coil temperature. <b>Drive</b>: a voltage (the current follows from the resistance, so a warm coil draws less) or a current.</li>
+  <li><b>Air gap (open)</b> and <b>Rest gap (closed)</b>: the rest gap is the non-magnetic gap that stays when the armature lies on the pole (a shim, plating); it limits the holding force and lets the armature drop off again.</li>
+  <li><b>Fringing</b> and <b>Leakage</b> are the two corrections of a circuit model: the field bulges out at the gap (the pole seems larger by factor × gap on every side), and some flux bypasses the gap (core flux ÷ gap flux, a usual value per shape). Set fringing to 0 and leakage to 1 for the plain textbook formula.</li>
+  <li><b>Results</b>: the curve of <b>force against gap</b>, force, flux and inductance (turns² ÷ reluctance) open and closed, the flux density of every iron section with a saturation warning, current, power, current density, and the ampere-turns a <b>target force</b> needs.</li>
+  <li><b>Return spring</b>: with its force in the open position and its rate, the spring line is drawn into the force curve and the tool gives the <b>pull-in</b> voltage (the magnet must beat the spring at every gap on the way), the <b>drop-out</b> voltage (it just holds the closed spring) and the force left over when closed.</li>
+  <li><b>Switching time</b> (voltage drive): how long the armature takes to start and to close after switching on. The current rises in the inductance, which grows as the gap closes, while the armature moves with its mass against the spring. Eddy currents in solid iron and friction are left out, so real magnets are slower; take it as a lower bound.</li>
+  <li><b>Temperature</b>: a rough coil temperature when left on in still air (the whole magnet's outside gives off the loss at 12 W/m²K) against the insulation class. The Thermal study gives the real value.</li>
+  <li><b>In Motion</b>: add core, coil and armature to an assembly — coil and armature are put on the core, the coil is aligned to it. Give the armature a joint (slider, or a hinge for the relay), add a <b>Spring between two points</b> from the pole to the armature and choose the core under <b>Values of</b>: the spring becomes the magnet's pull, a force table over the gap with a stop where the armature lies on the pole. With a return spring the study shows whether the armature pulls in; untick the magnet to see it drop off. With Forces = Dynamics the armature moves with its mass (the current is taken as already flowing).</li>
+  <li><b>In Thermal</b>: <i>Face condition ▾ → Heat from the coils</i> gives every coil its loss I²R as power. With a voltage drive the loss depends on the coil temperature: solve, apply again (it takes the coil's temperature from the result), and repeat until the power stays; a coil above its insulation class is flagged.</li>
+  <li><b>Limits</b>: expect about ±20–30 % on the force, mostly from fringing and leakage; odd shapes need a field solver. No eddy currents, hysteresis, AC or shading rings, no permanent magnets. The relay's armature is treated as closing parallel to the pole.</li>
+  <li>Checked against hand calculation: resistance and power of the coil; the force of a plunger solenoid (3 % without corrections, within 25 % with the usual fringing and leakage); inductance = turns² ÷ reluctance within 1 %; the pull-in voltage against a spring (the curves touch after a third of the way) within 3 %; in Motion the armature closes just above that voltage and not below; the armature starts to move when the current, rising with L/R, reaches the value that beats the spring (3 %); the temperature estimate lies within 25 % of a Thermal study of a block with the same outside.</li>
+</ul>
+
 <h3 id="f-pump"><img src="../icons/pump.png" alt="" width="24"> Water pump</h3>
 <p>The <b>Pump</b> tool builds a working centrifugal pump as separate bodies: housing, lid, impeller and, with a motor, a motor mount (plus a magnet rotor for a magnetic drive) or, with bearings, a bearing housing. They are placed side by side for printing, or assembled. The panel shows a live preview and a rough performance estimate. To change a generated pump later, use <i>Edit</i> on any of its parts.</p>
 <div class="table-wrap"><table>
@@ -577,16 +595,28 @@ python build.py --platform linux --venv</code></pre>
   <li>Checked against theory: crank-slider and four-bar positions agree with the analytic solutions to better than 10<sup>−8</sup>; gear trains and a rack and pinion follow the tooth ratio exactly.</li>
 </ul>
 <h4 id="mo-springs">Springs and static forces</h4>
-<p>Springs add forces to a motion study. Every frame is a <b>static equilibrium</b>: nothing has mass, so the result shows where the mechanism rests and what force holds it there, not how fast it gets there.</p>
+<p>Springs add forces to a motion study. With <b>Forces = Statics</b> (the default) every frame is a <b>static equilibrium</b>: nothing has inertia, so the result shows where the mechanism rests and what force holds it there, not how fast it gets there. For speeds and swings see <a href="#mo-dynamics">Dynamics</a>.</p>
 <ul>
   <li><b>Spring ▾ → Spring between two points</b>: click a point on one part and a point on another (a corner, an edge midpoint, a hole rim or a surface). It is drawn as a coil that stretches with the motion: blue while it pushes, grey when relaxed, red while it pulls.</li>
   <li><b>Spring ▾ → Spring on a joint</b>: select a joint first. A torsion spring on a hinge (rate in N·mm/°) or a spring along a slider (N/mm).</li>
   <li><b>Rate</b> and <b>Relaxed</b>: relaxed as assembled (no force in the assembled position), a free length / angle, or a preload at the assembled position. <b>Shortest</b> is the coil-bind length: below it the spring acts as a stiff stop and a warning is shown; <b>Longest</b> only warns. A <b>table</b> of length and force (one pair per line) replaces the rate, for progressive or gas springs.</li>
-  <li><b>Values of</b>: takes the rate, the free length and the shortest length from a part made with the <a href="#f-spring">Spring tool</a> (compression and extension springs for a spring between points, torsion springs for a joint).</li>
+  <li><b>Values of</b>: takes the rate, the free length and the shortest length from a part made with the <a href="#f-spring">Spring tool</a> (compression and extension springs for a spring between points, torsion springs for a joint). The core of an <a href="#f-magnet">electromagnet</a> turns a spring between two points into the magnet's pull on its armature.</li>
   <li><b>Driver force</b>: for each driver the results give the force (slider) or torque (hinge) it needs to hold the springs at every position — the size of the motor or the hand force. Plot it over time or <b>over its stroke</b>.</li>
   <li><b>Free parts settle</b>: degrees of freedom no driver holds move to where the spring energy is smallest, at every step. A study with springs and <b>no driver</b> shows the mechanism settling from the assembled position into its rest position (the motion in between is only a blend; the last frame is the equilibrium).</li>
   <li>Results and plots: length and force of each spring, torque of joint springs, driver forces, and the spring energy; all are in the CSV export. With over-centre (toggle) mechanisms the mechanism stays in the rest position next to the one before, as in reality without a push.</li>
-  <li><b>Limits</b>: no mass, gravity, friction or damping, so no speeds or vibrations from springs; only springs produce forces. Dampers and springs with moving coils are not modelled. Checked against hand calculation: the driver torque of a spring-loaded lever agrees to 10<sup>−6</sup>, and a lever between a coil spring and a torsion spring comes to rest exactly where their moments balance.</li>
+  <li><b>Limits</b> of the statics: no inertia, friction or damping, so no speeds or vibrations from springs. Springs with moving coils are not modelled. Checked against hand calculation: the driver torque of a spring-loaded lever agrees to 10<sup>−6</sup>, and a lever between a coil spring and a torsion spring comes to rest exactly where their moments balance.</li>
+</ul>
+<h4 id="mo-dynamics">Gravity, mass and dynamics</h4>
+<p>Under <b>Settings</b> a motion study can take the weight and the inertia of the parts into account. Mass, centre of gravity and inertia come from the solids of each part and the density of their materials (aluminium when a solid has none); the summary lists the moving mass.</p>
+<ul>
+  <li><b>Gravity</b>: the direction the weight acts in (−Z, −Y, … or none). With Statics it is one more load: the driver force includes holding the weight, free parts hang where weight and springs balance.</li>
+  <li><b>Forces = Dynamics</b>: the parts have mass and inertia. The motion starts <b>at rest in the assembled position</b> (driven joints start with the speed of their driver) and then follows springs, weight, dampers and drivers: a mass swings on its spring, a pendulum swings, a flap falls shut. A study without any driver is allowed.</li>
+  <li><b>Damping</b> (spring page): a damper beside the spring, in N·s/mm (on a turning joint N·mm·s/°). A rate of 0 makes a pure damper. Dampers act only in Dynamics.</li>
+  <li><b>Driver force</b> now includes what speeds the parts up and slows them down: the torque for a motor that has to follow the given motion.</li>
+  <li><b>Time steps</b>: the steps between two frames. <i>auto</i> picks about 60 per cycle of the fastest spring swing (4 to 200 per frame); raise Steps or Time steps when a fast swing looks ragged or loses energy.</li>
+  <li>Results: plot <b>Energy (springs, weight, motion)</b> to see the energy move between spring, height and speed; the sum stays level without dampers and drivers. Kinetic and weight energy are in the CSV export.</li>
+  <li><b>Not included</b>: friction, stops at joint limits (a limit only warns), impacts and contact between parts, the speed and torque limits of a real motor, flexible parts. Fast spinning bodies (gyroscopes) are only approximate.</li>
+  <li>Checked against theory: a mass on a spring swings with 2π·√(m/k) within 1 %, a bar pendulum let go level matches the large-angle period within 0.5 %, a damped swing decays with the analytic ratio, and the torque of a driver that swings a bar equals inertia × angular acceleration.</li>
 </ul>
 </section>
 
@@ -669,6 +699,7 @@ python build.py --platform linux --venv</code></pre>
 <tr><td><b>Extrusion on a face</b></td><td>Click a face of a part, then choose a <i>rectangle</i> (U × V) or <i>circle</i> footprint, its offset from the face centre (U follows X where possible, else Y; V is at right angles), the height, power and material. <b>Out of the face</b> creates a component sitting on the face; <b>Into the body</b> creates a heat zone inside the body in the body's own material (e.g. a die area inside a package).</td></tr>
 <tr><td><b>Component package</b></td><td>An electronic package with a junction model (see <a href="#th-pcb">PCB import &amp; packages</a>). It is placed on the selected board, or at the origin.</td></tr>
 <tr><td><b>Power of a body</b></td><td>Any imported body can produce heat itself; no extra geometry needed.</td></tr>
+<tr><td><b>Heat from the coils</b></td><td><i>Face condition ▾ → Heat from the coils</i>: every coil made with the <a href="#f-magnet">Electromagnet tool</a> gets its loss I²R as its power, at the coil temperature of the last result (see there).</td></tr>
 </table></div>
 <p>Heat sources are shown in orange. Where a placed heat source overlaps a body, the heat source wins. The size of a placed block or cylinder can be changed later in its properties.</p>
 

@@ -1,5 +1,5 @@
 """Springs: the Spring tool's design values and solid, and springs in motion studies
-(driver force, static equilibrium). Run with: python -m unittest tests.test_motion"""
+(driver force, static equilibrium) and dynamics (mass, inertia, gravity, dampers). Run with: python -m unittest tests.test_motion"""
 import math
 import os
 import sys
@@ -179,6 +179,101 @@ class MotionSprings(unittest.TestCase):
         self.assertTrue(any("coil bind" in text.lower() or "shortest" in text.lower()
                             for text in result["messages"] + result["summary"]),
                         result["messages"] + result["summary"])
+
+
+MASS = 100 * 10 * 5 * 2.7e-9                    # the aluminium lever in t (N·s²/mm)
+
+
+def body(kind, springs=(), gravity="none", forces="dynamic", steps=200, duration=1.0, driver=None):
+    """The lever box on one joint about / along Z at the origin."""
+    assembly = cad.assembly_new()
+    part = cad.assembly_add_component(assembly, "Part", "import", [box((ARM, 10, 5), (ARM / 2, 0, 0))])
+    part["position"] = [0.0, 0.0, 0.0]
+    study = mo.study_new()
+    ref = {"origin": [0, 0, 0], "axis": [0, 0, 1], "perp": [1, 0, 0], "label": ""}
+    study["joints"].append({"name": "J", "kind": kind, "enabled": True, "base": mo.WORLD,
+                            "moving": "Part", "base_ref": dict(ref), "moving_ref": dict(ref),
+                            "angle_limits": None, "slide_limits": None})
+    study["springs"] += list(springs)
+    if driver is not None:
+        study["drivers"].append(dict({"name": "Motor", "kind": "speed", "enabled": True, "joint": "J",
+                                      "coord": "angle", "speed": 10.0, "amplitude": 0, "period": 1,
+                                      "table": []}, **driver))
+    study.update(forces=forces, gravity=gravity, duration_s=duration)
+    study = mo.study_settings(study)
+    study["steps"] = steps
+    return mo.run_study(assembly, study)
+
+
+def hanging_spring(**values):
+    spring = mo.spring_new("linear", "S")
+    spring.update(a=mo.WORLD, a_point=[50, 0, 100.0], b="Part", b_point=[50, 0, 0], rate=RATE,
+                  free="value", free_value=80.0, **values)
+    return spring
+
+
+def crossings(times, values):
+    """Times at which a curve rises through the middle of its range."""
+    y = values - (values.max() + values.min()) / 2
+    return [times[i] - y[i] * (times[i + 1] - times[i]) / (y[i + 1] - y[i])
+            for i in range(len(y) - 1) if y[i] < 0 <= y[i + 1]]
+
+
+class MotionDynamics(unittest.TestCase):
+    def test_mass_properties(self):
+        solid = box((100, 10, 5), (50, 0, 0))
+        volume, centre, inertia = mo.mesh_mass_properties(solid["vertices"], solid["triangles"])
+        self.assertAlmostEqual(volume, 5000.0, places=6)
+        np.testing.assert_allclose(centre, [50, 0, 0], atol=1e-9)
+        np.testing.assert_allclose(np.diag(inertia), [5000 * (10 ** 2 + 5 ** 2) / 12,
+                                                      5000 * (100 ** 2 + 5 ** 2) / 12,
+                                                      5000 * (100 ** 2 + 10 ** 2) / 12], rtol=1e-9)
+        mass, _centre, _inertia = mo.component_mass({"bodies": [solid]})
+        self.assertAlmostEqual(mass, MASS, places=12)
+
+    def test_mass_on_a_spring(self):
+        result = body("slider", [hanging_spring()], duration=0.2)
+        slide = result["coords"]["J"]["slide"]
+        period = float(np.mean(np.diff(crossings(result["times"], slide))))
+        self.assertAlmostEqual(period, 2 * math.pi * math.sqrt(MASS / RATE), delta=0.01 * period)
+        self.assertAlmostEqual(slide.max(), 40.0, delta=0.5)      # twice the 20 mm stretch
+        whole = result["energy"] + result["kinetic"]
+        self.assertLess(abs(whole[-1] - whole[0]), 0.05 * whole[0])
+
+    def test_pendulum(self):
+        result = body("revolute", gravity="-y", duration=2.0, steps=400)
+        angle = result["coords"]["J"]["angle"]
+        self.assertAlmostEqual(angle.min(), -180.0, delta=0.5)    # let go level: swings to level
+        inertia = MASS * (100 ** 2 + 10 ** 2) / 12 + MASS * 50 ** 2
+        small = 2 * math.pi * math.sqrt(inertia / (MASS * mo.GRAVITY_MM_S2 * 50))
+        period = float(np.mean(np.diff(crossings(result["times"], angle))))
+        self.assertAlmostEqual(period, 1.180341 * small, delta=0.005 * period)   # 90° swings
+
+    def test_damper(self):
+        damping = 0.001                                           # N·s/mm
+        result = body("slider", [hanging_spring(damping=damping)], duration=0.1, steps=400)
+        slide = result["coords"]["J"]["slide"] - 20.0
+        peaks = [slide[i] for i in range(1, len(slide) - 1) if slide[i - 1] < slide[i] >= slide[i + 1]]
+        zeta = damping / (2 * math.sqrt(RATE * MASS))
+        decay = math.exp(-2 * math.pi * zeta / math.sqrt(1 - zeta ** 2))
+        self.assertAlmostEqual(peaks[1] / peaks[0], decay, delta=0.03)
+        self.assertAlmostEqual(peaks[2] / peaks[1], decay, delta=0.03)
+
+    def test_weight_on_a_driver(self):
+        result = body("revolute", gravity="-y", forces="static", steps=9, duration=9.0, driver={})
+        for k in (0, 6, 9):                                       # 0°, 60°, 90°
+            moment = MASS * mo.GRAVITY_MM_S2 * 50 * math.cos(math.radians(10.0 * k)) / 1000.0
+            self.assertAlmostEqual(result["driver_forces"]["Motor"]["force"][k], moment, places=7)
+
+    def test_driver_speeds_the_part_up(self):
+        result = body("revolute", steps=200, duration=1.0,
+                      driver={"kind": "oscillate", "amplitude": 30.0, "period": 1.0})
+        times, angle = result["times"], np.radians(result["coords"]["J"]["angle"])
+        inertia = MASS * (100 ** 2 + 10 ** 2) / 12 + MASS * 50 ** 2
+        torque = inertia * np.gradient(np.gradient(angle, times), times) / 1000.0
+        got = result["driver_forces"]["Motor"]["force"]
+        self.assertGreater(np.abs(torque[20:180]).max(), 5e-4)
+        np.testing.assert_allclose(got[20:180], torque[20:180], atol=0.03 * np.abs(torque).max())
 
 
 if __name__ == "__main__":

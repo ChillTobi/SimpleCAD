@@ -577,7 +577,7 @@ python build.py --platform linux --venv</code></pre>
   <li>Checked against theory: crank-slider and four-bar positions agree with the analytic solutions to better than 10<sup>−8</sup>; gear trains and a rack and pinion follow the tooth ratio exactly.</li>
 </ul>
 <h4 id="mo-springs">Springs and static forces</h4>
-<p>Springs add forces to a motion study. Every frame is a <b>static equilibrium</b>: nothing has mass, so the result shows where the mechanism rests and what force holds it there, not how fast it gets there.</p>
+<p>Springs add forces to a motion study. With <b>Forces = Statics</b> (the default) every frame is a <b>static equilibrium</b>: nothing has inertia, so the result shows where the mechanism rests and what force holds it there, not how fast it gets there. For speeds and swings see <a href="#mo-dynamics">Dynamics</a>.</p>
 <ul>
   <li><b>Spring ▾ → Spring between two points</b>: click a point on one part and a point on another (a corner, an edge midpoint, a hole rim or a surface). It is drawn as a coil that stretches with the motion: blue while it pushes, grey when relaxed, red while it pulls.</li>
   <li><b>Spring ▾ → Spring on a joint</b>: select a joint first. A torsion spring on a hinge (rate in N·mm/°) or a spring along a slider (N/mm).</li>
@@ -586,7 +586,19 @@ python build.py --platform linux --venv</code></pre>
   <li><b>Driver force</b>: for each driver the results give the force (slider) or torque (hinge) it needs to hold the springs at every position — the size of the motor or the hand force. Plot it over time or <b>over its stroke</b>.</li>
   <li><b>Free parts settle</b>: degrees of freedom no driver holds move to where the spring energy is smallest, at every step. A study with springs and <b>no driver</b> shows the mechanism settling from the assembled position into its rest position (the motion in between is only a blend; the last frame is the equilibrium).</li>
   <li>Results and plots: length and force of each spring, torque of joint springs, driver forces, and the spring energy; all are in the CSV export. With over-centre (toggle) mechanisms the mechanism stays in the rest position next to the one before, as in reality without a push.</li>
-  <li><b>Limits</b>: no mass, gravity, friction or damping, so no speeds or vibrations from springs; only springs produce forces. Dampers and springs with moving coils are not modelled. Checked against hand calculation: the driver torque of a spring-loaded lever agrees to 10<sup>−6</sup>, and a lever between a coil spring and a torsion spring comes to rest exactly where their moments balance.</li>
+  <li><b>Limits</b> of the statics: no inertia, friction or damping, so no speeds or vibrations from springs. Springs with moving coils are not modelled. Checked against hand calculation: the driver torque of a spring-loaded lever agrees to 10<sup>−6</sup>, and a lever between a coil spring and a torsion spring comes to rest exactly where their moments balance.</li>
+</ul>
+<h4 id="mo-dynamics">Gravity, mass and dynamics</h4>
+<p>Under <b>Settings</b> a motion study can take the weight and the inertia of the parts into account. Mass, centre of gravity and inertia come from the solids of each part and the density of their materials (aluminium when a solid has none); the summary lists the moving mass.</p>
+<ul>
+  <li><b>Gravity</b>: the direction the weight acts in (−Z, −Y, … or none). With Statics it is one more load: the driver force includes holding the weight, free parts hang where weight and springs balance.</li>
+  <li><b>Forces = Dynamics</b>: the parts have mass and inertia. The motion starts <b>at rest in the assembled position</b> (driven joints start with the speed of their driver) and then follows springs, weight, dampers and drivers: a mass swings on its spring, a pendulum swings, a flap falls shut. A study without any driver is allowed.</li>
+  <li><b>Damping</b> (spring page): a damper beside the spring, in N·s/mm (on a turning joint N·mm·s/°). A rate of 0 makes a pure damper. Dampers act only in Dynamics.</li>
+  <li><b>Driver force</b> now includes what speeds the parts up and slows them down: the torque for a motor that has to follow the given motion.</li>
+  <li><b>Time steps</b>: the steps between two frames. <i>auto</i> picks about 60 per cycle of the fastest spring swing (4 to 200 per frame); raise Steps or Time steps when a fast swing looks ragged or loses energy.</li>
+  <li>Results: plot <b>Energy (springs, weight, motion)</b> to see the energy move between spring, height and speed; the sum stays level without dampers and drivers. Kinetic and weight energy are in the CSV export.</li>
+  <li><b>Not included</b>: friction, stops at joint limits (a limit only warns), impacts and contact between parts, the speed and torque limits of a real motor, flexible parts. Fast spinning bodies (gyroscopes) are only approximate.</li>
+  <li>Checked against theory: a mass on a spring swings with 2π·√(m/k) within 1 %, a bar pendulum let go level matches the large-angle period within 0.5 %, a damped swing decays with the analytic ratio, and the torque of a driver that swings a bar equals inertia × angular acceleration.</li>
 </ul>
 </section>
 

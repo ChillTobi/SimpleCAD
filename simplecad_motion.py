@@ -1,6 +1,7 @@
 """
 SimpleCAD Motion — optional add-on: motion studies of mechanisms in the Assembly window
-(kinematics: how parts move, without forces).
+(kinematics: how parts move; and the statics of springs: their forces, the force a driver needs
+to hold them, and where parts no driver holds come to rest).
 
 SimpleCAD shows the "Motion" button in the Assembly toolbar only while this file sits next to
 SimpleCAD.py (or is bundled into the executable). Motion is a mode of the Assembly window: the
@@ -16,6 +17,14 @@ drivers, trace points, settings, results) and a time slider sits under the 3-D v
     (ratio from the Gear tool's teeth when the parts were made with it), screw (lead) or a
     ratio of your own.
   * Drivers move a joint: constant speed, oscillation, or a position over time (table / CSV).
+  * Springs pull or push between two points of two parts, or act on a joint (torsion spring,
+    spring along a slider): rate, free length or preload, shortest / longest length, or a
+    force table; a part made with the Spring tool gives its values. Each frame is a static
+    equilibrium: the drivers move their joints, the degrees of freedom no driver holds settle
+    where the spring energy is smallest (modified Newton in the free directions of the joint
+    equations), and the force or torque each driver needs comes from the multipliers of the
+    driver equations. Without a driver the study shows the mechanism settling into its rest
+    position. No mass, gravity, friction or damping.
   * Enabled alignments of the assembly hold their two parts together during the motion
     (unless a joint connects the same two parts).
   * Solver: each moving part has a position and an orientation; the joint equations are solved
@@ -43,7 +52,7 @@ from OpenGL import GL as gl
 import SimpleCAD as cad
 
 ADDON_TITLE = "Motion"
-ADDON_VERSION = "1.0"
+ADDON_VERSION = "1.1"
 
 # ── data ──────────────────────────────────────────────────────────────────────
 JOINT_KINDS = {           # kind: (title, joint coordinates, needs an axis)
@@ -82,6 +91,13 @@ COUPLING_KINDS = {"gear": "Gear pair", "belt": "Belt / chain", "rack": "Rack and
 DRIVER_KINDS = {"speed": "Constant speed", "oscillate": "Oscillation",
                 "table": "Position over time (table)"}
 COORD_UNITS = {"angle": "°", "slide": "mm"}
+SPRING_KINDS = {"linear": "Spring between two points",
+                "joint": "Spring on a joint (torsion spring, or along a slider)"}
+SPRING_FREE = {"assembled": "Relaxed as assembled (no force there)",
+               "value": "Free length / angle",
+               "preload": "Preload at the assembled position"}
+SPRING_STOP = 1000.0             # × the spring rate: stiffness of a spring at coil bind
+SPRING_COLORS = ((0.3, 0.6, 1.0), (0.75, 0.8, 0.85), (1.0, 0.35, 0.25))   # pushes, relaxed, pulls
 PLAYBACK_SPEEDS = (0.25, 0.5, 1.0, 2.0, 4.0)
 TRACE_COLORS = ((1.0, 0.85, 0.2), (0.35, 0.9, 1.0), (1.0, 0.45, 0.8), (0.5, 1.0, 0.45),
                 (1.0, 0.6, 0.3), (0.75, 0.6, 1.0))
@@ -92,7 +108,7 @@ INTERFERENCE_SHARE = 1e-3      # overlap volume (share of the smaller part) that
 
 def study_new(name="Motion 1"):
     return {"name": name, "joints": [], "couplings": [], "drivers": [], "traces": [],
-            "ground": [], "duration_s": 2.0, "steps": 120, "interference": True,
+            "springs": [], "ground": [], "duration_s": 2.0, "steps": 120, "interference": True,
             "alignments_rigid": True}
 
 
@@ -178,12 +194,77 @@ def study_settings(data):
                                 "enabled": bool(item.get("enabled", True)),
                                 "component": str(item.get("component", "")),
                                 "point": _vec(item.get("point")), "label": str(item.get("label", ""))})
+    for item in data.get("springs", []):
+        if isinstance(item, dict) and item.get("kind") in SPRING_KINDS:
+            study["springs"].append(spring_settings(item))
     study["ground"] = [str(name) for name in data.get("ground", []) if isinstance(name, str)]
     study["duration_s"] = _num(data.get("duration_s"), 2.0, 1e-4)
     study["steps"] = int(_num(data.get("steps"), 120, 1, 10000))
     study["interference"] = bool(data.get("interference", True))
     study["alignments_rigid"] = bool(data.get("alignments_rigid", True))
     return study
+
+
+def spring_new(kind, name):
+    """A spring of a study. Linear: between a point of part `a` and a point of part `b` (local
+    coordinates; "" = fixed in space), rate N/mm, lengths mm, forces N (+ = stretched, it pulls
+    its ends together). On a joint: along the joint's coordinate, rate N·mm/° (angle) or N/mm
+    (slide), free value ° or mm, preload N·m or N (+ pushes the joint towards larger values)."""
+    return {"name": name, "kind": kind, "enabled": True,
+            "a": WORLD, "a_point": [0.0, 0.0, 0.0], "a_label": "",
+            "b": WORLD, "b_point": [0.0, 0.0, 0.0], "b_label": "",
+            "joint": "", "coord": "angle",
+            "rate": 1.0, "free": "assembled", "free_value": 0.0, "preload": 0.0,
+            "min_length": 0.0, "max_length": 0.0,       # coil bind / longest (0 = none)
+            "table": [],                               # [[length or value, force]] instead of the rate
+            "part": ""}                                # the Spring-tool part the values came from
+
+
+def spring_settings(data):
+    """A validated spring."""
+    spring = spring_new(data["kind"], str(data.get("name", "Spring")))
+    spring["enabled"] = bool(data.get("enabled", True))
+    for key in ("a", "b", "joint", "a_label", "b_label", "part"):
+        spring[key] = str(data.get(key, ""))
+    for key in ("a_point", "b_point"):
+        spring[key] = _vec(data.get(key))
+    spring["coord"] = "slide" if data.get("coord") == "slide" else "angle"
+    spring["rate"] = _num(data.get("rate"), 1.0, 0.0)
+    spring["free"] = data.get("free") if data.get("free") in SPRING_FREE else "assembled"
+    spring["free_value"] = _num(data.get("free_value"), 0.0)
+    spring["preload"] = _num(data.get("preload"), 0.0)
+    spring["min_length"] = _num(data.get("min_length"), 0.0, 0.0)
+    spring["max_length"] = _num(data.get("max_length"), 0.0, 0.0)
+    table = []
+    for row in data.get("table") or []:
+        try:
+            row = [float(row[0]), float(row[1])]
+        except (TypeError, ValueError, IndexError):
+            continue
+        if all(math.isfinite(x) for x in row):
+            table.append(row)
+    spring["table"] = sorted(table)
+    return spring
+
+
+def spring_law(spring, x):
+    """(force dV/dx, energy V) of a runtime spring at the length / joint value x: its rate about
+    the free value, or its table (straight beyond its ends); stiff below the coil-bind length."""
+    table = spring["table"]
+    if table is not None:
+        xs, fs = table
+        i = int(np.clip(np.searchsorted(xs, x) - 1, 0, len(xs) - 2))
+        slope = (fs[i + 1] - fs[i]) / (xs[i + 1] - xs[i])
+        force = fs[i] + slope * (x - xs[i])
+        energy = spring["table_energy"][i] + 0.5 * (fs[i] + force) * (x - xs[i])
+    else:
+        force = spring["k"] * (x - spring["x0"])
+        energy = 0.5 * spring["k"] * (x - spring["x0"]) ** 2
+    low = spring["min"]
+    if low is not None and x < low:
+        force += spring["k_stop"] * (x - low)
+        energy += 0.5 * spring["k_stop"] * (x - low) ** 2
+    return force, energy
 
 
 _CHECKED = []          # motion data objects already validated (edited in place afterwards)
@@ -229,6 +310,10 @@ def rename_component(assembly, old, new):
         for trace in study.get("traces", []):
             if trace.get("component") == old:
                 trace["component"] = new
+        for spring in study.get("springs", []):
+            for key in ("a", "b", "part"):
+                if spring.get(key) == old:
+                    spring[key] = new
         study["ground"] = [new if name == old else name for name in study.get("ground", [])]
 
 
@@ -243,6 +328,9 @@ def remove_component(assembly, name):
                               if c.get("a") not in gone and c.get("b") not in gone]
         study["drivers"] = [d for d in study.get("drivers", []) if d.get("joint") not in gone]
         study["traces"] = [t for t in study.get("traces", []) if t.get("component") != name]
+        study["springs"] = [s for s in study.get("springs", [])
+                            if not (s["kind"] == "linear" and name in (s.get("a"), s.get("b")))
+                            and not (s["kind"] == "joint" and s.get("joint") in gone)]
         study["ground"] = [g for g in study.get("ground", []) if g != name]
 
 
@@ -257,6 +345,21 @@ def _rodrigues(phi):
         return np.eye(3) + _skew(phi)
     k = _skew(phi / angle)
     return np.eye(3) + math.sin(angle) * k + (1.0 - math.cos(angle)) * k @ k
+
+
+def _rotation_vector(R):
+    """The rotation vector (axis × angle) of a rotation matrix."""
+    angle = math.acos(min(1.0, max(-1.0, (float(np.trace(R)) - 1.0) / 2.0)))
+    axis = np.array([R[2, 1] - R[1, 2], R[0, 2] - R[2, 0], R[1, 0] - R[0, 1]])
+    norm = float(np.linalg.norm(axis))
+    if norm < 1e-12:
+        if angle < 1e-6:
+            return np.zeros(3)
+        # a half turn: the axis from the symmetric part
+        column = int(np.argmax(np.diag(R)))
+        axis = (R[:, column] + np.eye(3)[column])
+        return axis / max(float(np.linalg.norm(axis)), 1e-12) * angle
+    return axis / norm * angle
 
 
 def _orthonormalise(R):
@@ -535,6 +638,48 @@ def auto_ratio(assembly, study, coupling):
                                                ", opposite directions")
 
 
+def component_spring(component, objects):
+    """Spring data of a component that is a part made with the Spring tool (looked up in the
+    project's objects), or None."""
+    if not component or component.get("kind") != "project":
+        return None
+    source = cad.assembly_find_source(component.get("source_name"), objects)
+    return (source or {}).get("spring") or None
+
+
+def spring_data_text(data):
+    if data["kind"] == "torsion":
+        return f"{data['rate']:.4g} N·mm/°"
+    return f"{data['rate']:.4g} N/mm, free length {data['free_length']:.4g} mm"
+
+
+def apply_spring_data(spring, data):
+    """Give a spring of a study the values of a part made with the Spring tool."""
+    spring["rate"] = float(data["rate"])
+    if data["kind"] == "torsion":
+        return
+    spring["free"], spring["free_value"] = "value", float(data["free_length"])
+    spring["min_length"] = float(data.get("solid_length") or 0.0)
+    spring["max_length"] = float(data.get("max_length") or 0.0)
+
+
+def coil_points(a, b, radius, turns=7, lead=0.12):
+    """A coil from a to b (n, 3) for the view: straight ends, a helix in between."""
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    d = b - a
+    length = float(np.linalg.norm(d))
+    if length < 1e-9:
+        return np.array([a, b])
+    axis = d / length
+    u = _perpendicular(axis)
+    v = np.cross(axis, u)
+    s = np.linspace(0.0, 1.0, 16 * turns + 1)
+    phase = 2.0 * math.pi * turns * s
+    helix = a + axis * (lead + (1.0 - 2.0 * lead) * s)[:, None] * length + \
+        radius * (np.cos(phase)[:, None] * u + np.sin(phase)[:, None] * v)
+    return np.vstack([a, a + axis * lead * length, helix, b - axis * lead * length, b])
+
+
 # ── the solver ────────────────────────────────────────────────────────────────
 class MotionError(Exception):
     pass
@@ -575,6 +720,12 @@ class Mechanism:
         ground = [name for name in study.get("ground", []) if name in components]
         if not ground:
             ground = [joints[0]["base"]]
+        # a part that only carries the end of a spring (no joint, no alignment) stands still
+        for spring in study.get("springs", []):
+            if spring.get("enabled", True) and spring["kind"] == "linear":
+                for name in (spring["a"], spring["b"]):
+                    if name in components and name not in involved and name not in ground:
+                        ground.append(name)
         self.ground = set(ground) | {WORLD}
         for name in ground:
             if name not in involved:
@@ -682,6 +833,67 @@ class Mechanism:
                 raw = self._angle(joint)[0]
                 self.state[joint["name"]] = (raw, raw)
         self.start = {joint["name"]: self.coords(joint) for joint in self.joints}
+        # springs: a force law over a length (two points) or over a joint coordinate
+        self.springs = []
+        for spring in study.get("springs", []):
+            if not spring.get("enabled", True):
+                continue
+            entry = {"name": spring["name"], "kind": spring["kind"], "table": None,
+                     "min": None, "max": None}
+            if spring["kind"] == "linear":
+                if spring["a"] not in self.index or spring["b"] not in self.index or \
+                        spring["a"] == spring["b"]:
+                    self.messages.append(f"Spring '{spring['name']}' is left out: it needs two "
+                                         "different parts of the study.")
+                    continue
+                entry.update(a=self.index[spring["a"]], b=self.index[spring["b"]],
+                             pa=np.asarray(spring["a_point"], float),
+                             pb=np.asarray(spring["b_point"], float), unit=1.0,
+                             units=("mm", "N"))
+                entry["min"] = spring["min_length"] if spring["min_length"] > 0 else None
+                entry["max"] = spring["max_length"] if spring["max_length"] > 0 else None
+            else:
+                joint = self.by_name.get(spring["joint"])
+                if joint is None or spring["coord"] not in JOINT_KINDS[joint["kind"]][1]:
+                    self.messages.append(f"Spring '{spring['name']}' is left out: its joint is "
+                                         "missing or cannot move that way.")
+                    continue
+                angle = spring["coord"] == "angle"
+                # shown: ° and N·m; inside: radians and N·mm
+                entry.update(joint=joint, coord=spring["coord"],
+                             unit=math.pi / 180.0 if angle else 1.0,
+                             units=("°", "N·m") if angle else ("mm", "N"))
+            unit = entry["unit"]
+            force_unit = 1000.0 if entry["units"][1] == "N·m" else 1.0
+            entry["k"] = spring["rate"] / unit                # N/mm, or N·mm/rad
+            assembled = self._spring_value(entry)
+            if len(spring["table"]) >= 2:
+                xs = np.array([row[0] for row in spring["table"]], float) * unit
+                fs = np.array([row[1] for row in spring["table"]], float) * force_unit
+                if (np.diff(xs) <= 0).any():
+                    raise MotionError(f"Spring '{spring['name']}': the table needs rising "
+                                      "lengths / values.")
+                entry["table"] = (xs, fs)
+                entry["table_energy"] = np.concatenate(
+                    [[0.0], np.cumsum(0.5 * (fs[1:] + fs[:-1]) * np.diff(xs))])
+                entry["k"] = max(float(np.abs(np.diff(fs) / np.diff(xs)).max()), 1e-12)
+            elif entry["k"] <= 0:
+                self.messages.append(f"Spring '{spring['name']}' is left out: its rate is zero.")
+                continue
+            if spring["free"] == "value":
+                entry["x0"] = spring["free_value"] * unit
+            elif spring["free"] == "preload":
+                # linear: + = stretched; on a joint: + pushes towards larger values
+                sign = 1.0 if spring["kind"] == "linear" else -1.0
+                entry["x0"] = assembled - sign * spring["preload"] * force_unit / entry["k"]
+            else:
+                entry["x0"] = assembled
+            if spring["kind"] == "linear" and entry["table"] is None and entry["x0"] <= 0:
+                raise MotionError(f"Spring '{spring['name']}': its free length would be "
+                                  f"{entry['x0']:.4g} mm (less preload or a higher rate).")
+            entry["k_stop"] = SPRING_STOP * entry["k"]
+            entry["force_unit"] = force_unit
+            self.springs.append(entry)
 
     @staticmethod
     def _unit(v):
@@ -784,23 +996,7 @@ class Mechanism:
             if kind in ("slider", "fixed"):          # no turning about the axis
                 add(float(eb @ n2), [(b, n2 @ self._jdir(eb)), (a, eb @ self._jdir(n2))])
 
-        def coordinate(joint, coord):
-            """(value, [(part, gradient)], scale) of a joint coordinate."""
-            a, b = joint["a"], joint["b"]
-            if coord == "slide":
-                oa, ob, ua, _ub, _ea, _eb = self._world(joint)
-                d = ob - oa
-                return float(d @ ua), [(b, ua @ self._jpoint(b, ob)),
-                                       (a, -ua @ self._jpoint(a, oa) + d @ self._jdir(ua))], 1.0 / L
-            raw, (s, c, ua, ea, eb) = self._angle(joint)
-            last_raw, last = self.state[joint["name"]]
-            value = last + _wrap(raw - last_raw)
-            r2 = max(s * s + c * c, 1e-300)
-            g_ua = c * np.cross(ea, eb) / r2
-            g_ea = (c * np.cross(eb, ua) - s * eb) / r2
-            g_eb = (c * np.cross(ua, ea) - s * ea) / r2
-            return value, [(a, g_ua @ self._jdir(ua) + g_ea @ self._jdir(ea)),
-                           (b, g_eb @ self._jdir(eb))], 1.0
+        coordinate = self._coordinate
 
         for coupling in self.couplings:
             qa, ga, _sa = coordinate(coupling["a"], coupling["a_coord"])
@@ -826,6 +1022,139 @@ class Mechanism:
         if not rows:
             return np.zeros(0), np.zeros((0, 6 * self.n))
         return np.asarray(values, float), np.vstack(rows)
+
+    def _coordinate(self, joint, coord):
+        """(value, [(part, gradient)], scale) of a joint coordinate."""
+        L = self.L
+        a, b = joint["a"], joint["b"]
+        if coord == "slide":
+            oa, ob, ua, _ub, _ea, _eb = self._world(joint)
+            d = ob - oa
+            return float(d @ ua), [(b, ua @ self._jpoint(b, ob)),
+                                   (a, -ua @ self._jpoint(a, oa) + d @ self._jdir(ua))], 1.0 / L
+        raw, (s, c, ua, ea, eb) = self._angle(joint)
+        last_raw, last = self.state[joint["name"]]
+        value = last + _wrap(raw - last_raw)
+        r2 = max(s * s + c * c, 1e-300)
+        g_ua = c * np.cross(ea, eb) / r2
+        g_ea = (c * np.cross(eb, ua) - s * eb) / r2
+        g_eb = (c * np.cross(ua, ea) - s * ea) / r2
+        return value, [(a, g_ua @ self._jdir(ua) + g_ea @ self._jdir(ea)),
+                       (b, g_eb @ self._jdir(eb))], 1.0
+
+    # springs -----------------------------------------------------------------------------
+    def _spring_value(self, spring, gradient=False):
+        """The length (mm) or joint value (rad / mm) of a spring; with `gradient` also its
+        derivative by the unknowns [(part, (6,))]."""
+        if spring["kind"] == "joint":
+            value, parts, _scale = self._coordinate(spring["joint"], spring["coord"])
+            return (value, parts) if gradient else value
+        a, b = spring["a"], spring["b"]
+        xa = self.R[a] @ spring["pa"] + self.t[a]
+        xb = self.R[b] @ spring["pb"] + self.t[b]
+        d = xb - xa
+        length = float(np.linalg.norm(d))
+        if not gradient:
+            return length
+        u = d / max(length, 1e-12)
+        return length, [(b, u @ self._jpoint(b, xb)), (a, -u @ self._jpoint(a, xa))]
+
+    def spring_ends(self, spring):
+        """World end points of a spring between two points."""
+        return (self.R[spring["a"]] @ spring["pa"] + self.t[spring["a"]],
+                self.R[spring["b"]] @ spring["pb"] + self.t[spring["b"]])
+
+    def spring_energy(self, gradient=True):
+        """(energy N·mm, its derivative by the unknowns) of all springs."""
+        energy, g = 0.0, np.zeros(6 * self.n)
+        for spring in self.springs:
+            if gradient:
+                value, parts = self._spring_value(spring, True)
+            else:
+                value = self._spring_value(spring)
+            force, own = spring_law(spring, value)
+            energy += own
+            if gradient:
+                for i, grad in parts:
+                    if i in self.unknown:
+                        k = 6 * self.unknown[i]
+                        g[k:k + 6] += force * grad
+        return energy, g
+
+    def _free_directions(self, time_value):
+        """Orthonormal directions (6n × m) of the unknowns the joints, couplings and drivers
+        leave free."""
+        f, J = self.equations(time_value)
+        if not len(f):
+            return np.eye(6 * self.n)
+        _u, sigma, vt = np.linalg.svd(J, full_matrices=True)
+        rank = int((sigma > 1e-8 * max(1.0, sigma[0])).sum())
+        return vt[rank:].T
+
+    def _snapshot(self):
+        return [r.copy() for r in self.R], [t.copy() for t in self.t]
+
+    def _restore(self, snapshot):
+        self.R = [r.copy() for r in snapshot[0]]
+        self.t = [t.copy() for t in snapshot[1]]
+
+    def settle(self, time_value, iterations=80):
+        """Move along the free directions to where the spring energy is lowest (a Newton
+        iteration on the free directions, each step put back onto the joints; a negative
+        curvature — beyond an over-centre point — is followed downhill). True when settled."""
+        if not self.springs:
+            return True
+        scale = max(sum(abs(spring_law(s, self._spring_value(s))[0]) + s["k"] * 1e-3 * self.L
+                        for s in self.springs), 1e-12)
+        h = 1e-6 * self.L
+        for _iteration in range(iterations):
+            N = self._free_directions(time_value)
+            if not N.shape[1]:
+                return True
+            energy, g = self.spring_energy()
+            reduced = N.T @ g
+            if float(np.abs(reduced).max()) < 1e-9 * scale:
+                return True
+            here = self._snapshot()
+            H = np.zeros((N.shape[1], N.shape[1]))
+            for i in range(N.shape[1]):               # curvature along the free directions
+                self.apply(h * N[:, i])
+                H[:, i] = (N.T @ self.spring_energy()[1] - reduced) / h
+                self._restore(here)
+            values, vectors = np.linalg.eigh(0.5 * (H + H.T))
+            floor = max(1e-6 * float(np.abs(values).max()), 1e-9 * scale / self.L)
+            dz = -vectors @ ((vectors.T @ reduced) / np.maximum(np.abs(values), floor))
+            dx = N @ dz
+            largest = float(np.abs(dx).max())
+            if largest > 0.1 * self.L:
+                dx *= 0.1 * self.L / largest
+            moved = False
+            for _halving in range(30):
+                self.apply(dx)
+                ok, _error, _its = self.solve(time_value)
+                if ok and self.spring_energy(False)[0] < energy - 1e-15 * abs(energy):
+                    moved = True
+                    break
+                self._restore(here)
+                dx = 0.5 * dx
+            if not moved:
+                return float(np.abs(reduced).max()) < 1e-5 * scale
+        return False
+
+    def driver_forces(self, time_value):
+        """The force (N) or torque (N·mm) every driver needs along its joint coordinate to hold
+        the springs at the current position: {driver name: value}."""
+        if not self.springs or not self.drivers:
+            return {}
+        f, J = self.equations(time_value)
+        _energy, g = self.spring_energy()
+        # ∇V + Jᵀλ = 0; the driver rows come last, the driver holds with −λ along its coordinate
+        multipliers = np.linalg.lstsq(J.T, -g, rcond=None)[0]
+        out = {}
+        for driver, value in zip(self.drivers, multipliers[len(f) - len(self.drivers):]):
+            scale = 1.0 / self.L if driver["coord"] == "slide" else 1.0
+            out[driver["name"]] = -float(value) * scale
+        return out
 
     def target(self, driver, time_value):
         """The driven joint coordinate (radians / mm) at a time."""
@@ -900,7 +1229,11 @@ class Mechanism:
             lines.append(f"{redundant} redundant equation{'s' if redundant != 1 else ''} (usual for "
                          "planar linkages made of hinges)")
         ok = True
-        if not self.drivers:
+        if self.springs:
+            lines[0] += f", {len(self.springs)} spring{'s' if len(self.springs) != 1 else ''}"
+        if not self.drivers and self.springs and dof > 0:
+            lines.append("No driver: the mechanism settles into its rest position under the springs.")
+        elif not self.drivers:
             lines.append("⚠ No driver: add one to a joint (Driver in the Motion toolbar).")
             ok = False
         elif effective < len(self.drivers):
@@ -909,7 +1242,8 @@ class Mechanism:
             ok = False
         if free > 0 and self.drivers:
             lines.append(f"{free} degree{'s' if free != 1 else ''} of freedom not driven: those parts "
-                         "stay as still as possible.")
+                         + ("settle where the springs balance." if self.springs else
+                            "stay as still as possible."))
         if dof == 0:
             lines.append("⚠ The mechanism cannot move (0 degrees of freedom).")
             ok = False
@@ -945,6 +1279,36 @@ class Mechanism:
         valid = 0
         previous = None
         sigma0 = None
+        spring_series = {sp["name"]: {"value": np.full(len(times), np.nan),
+                                      "force": np.full(len(times), np.nan), "units": sp["units"]}
+                         for sp in self.springs}
+        spring_ends = {sp["name"]: np.full((len(times), 2, 3), np.nan)
+                       for sp in self.springs if sp["kind"] == "linear"}
+        driver_series = {d["name"]: np.full(len(times), np.nan) for d in self.drivers} \
+            if self.springs else {}
+        energy_series = np.full(len(times), np.nan)
+        spring_hits, unsettled = {}, None
+        settling = not self.drivers and bool(self.springs)
+        path = None
+        if settling:
+            # no driver: from the assembled position into the rest position, shown as a
+            # steady move between the two (each frame put back onto the joints)
+            ok, error, _its = self.solve(None)
+            if not ok:
+                raise MotionError("The joints do not fit the assembled position (residual "
+                                  f"{error:.2g}). Check the joints and the alignments.")
+            first = self._snapshot()
+            if not self.settle(None, iterations=400):
+                messages.append("⚠ The mechanism did not come to rest: the springs find no "
+                                "balance (the last position is shown).")
+            last = self._snapshot()
+            self._restore(first)
+            path = [(_rotation_vector(last[0][i] @ first[0][i].T),
+                     (last[0][i] @ self.pivot[i] + last[1][i]) - (first[0][i] @ self.pivot[i] + first[1][i]))
+                    for i in range(len(self.components))]
+            time_of = lambda value: None
+        else:
+            time_of = lambda value: value
         for k, time_value in enumerate(times):
             if cancelled is not None and cancelled():
                 raise MotionCancelled()
@@ -957,7 +1321,18 @@ class Mechanism:
                     centre = 2.0 * (R2[j] @ self.pivot[i] + t2[j]) - (R1[j] @ self.pivot[i] + t1[j])
                     self.R[i] = _orthonormalise(turn @ R2[j])
                     self.t[i] = centre - self.R[i] @ self.pivot[i]
-            ok, error, _its = self.solve(time_value)
+            if settling:
+                share = k / max(len(times) - 1, 1)
+                share = share * share * (3.0 - 2.0 * share)          # eases in and out
+                for i in self.unknown:
+                    turn, shift = path[i]
+                    centre = first[0][i] @ self.pivot[i] + first[1][i] + share * shift
+                    self.R[i] = _rodrigues(share * turn) @ first[0][i]
+                    self.t[i] = centre - self.R[i] @ self.pivot[i]
+            ok, error, _its = self.solve(time_of(time_value))
+            if ok and self.springs and not settling and not self.settle(time_value) and \
+                    unsettled is None:
+                unsettled = time_value
             if not ok:
                 if k == 0:
                     raise MotionError("The joints do not fit the assembled position (residual "
@@ -968,10 +1343,31 @@ class Mechanism:
                 break
             if k == 0 and any(float(np.linalg.norm(self.t[i] - self.t0[i])) > 1e-6 * self.L
                               for i in movers):
-                messages.append("The parts were moved slightly to fit the joints at the start.")
+                messages.append("The parts that no driver holds settle under the springs at the "
+                                "start." if self.springs and analysis["free"] > 0 else
+                                "The parts were moved slightly to fit the joints at the start.")
             self.accept()
+            for sp in self.springs:
+                value = self._spring_value(sp)
+                force = spring_law(sp, value)[0]
+                # shown: mm and N (+ = stretched), or the joint value and the force / torque
+                # the spring puts on the joint (+ towards larger values)
+                spring_series[sp["name"]]["value"][k] = value / sp["unit"]
+                spring_series[sp["name"]]["force"][k] = \
+                    (force if sp["kind"] == "linear" else -force) / sp["force_unit"]
+                if sp["kind"] == "linear":
+                    spring_ends[sp["name"]][k] = self.spring_ends(sp)
+                    for key, beyond in (("min", sp["min"] is not None and value < sp["min"] - 1e-9),
+                                        ("max", sp["max"] is not None and value > sp["max"] + 1e-9)):
+                        if beyond and (sp["name"], key) not in spring_hits:
+                            spring_hits[(sp["name"], key)] = time_value
+            if self.springs:
+                energy_series[k] = self.spring_energy(False)[0]
+                for name, value in self.driver_forces(time_value).items():
+                    driver = next(d for d in self.drivers if d["name"] == name)
+                    driver_series[name][k] = value / (1000.0 if driver["coord"] == "angle" else 1.0)
             # dead point: the driven system becomes singular
-            if analysis["free"] == 0:
+            if analysis["free"] == 0 and not settling:
                 f, J = self.equations(time_value)
                 if J.shape[0] >= J.shape[1] and J.shape[1]:
                     sigma = np.linalg.svd(J, compute_uv=False)[J.shape[1] - 1]
@@ -1003,6 +1399,14 @@ class Mechanism:
         if dead_point is not None:
             messages.append(f"⚠ Near a dead point at t = {dead_point:.4g} s: the driver can hardly "
                             "move the mechanism there (e.g. a crank-slider driven from the slider).")
+        for (name, key), when in spring_hits.items():
+            messages.append(f"⚠ Spring '{name}' " + ("is pressed to its shortest length (coil bind)"
+                                                     if key == "min" else
+                                                     "is stretched beyond its longest length") +
+                            (f" at t = {when:.4g} s." if not settling else "."))
+        if unsettled is not None:
+            messages.append(f"⚠ At t = {unsettled:.4g} s the parts that no driver holds found no "
+                            "balance under the springs: check the result there.")
         summary = [f"Motion study '{study['name']}': {analysis['text']}",
                    f"{valid - 1} of {steps} time steps over {times[valid - 1]:.4g} s solved in "
                    f"{time.perf_counter() - started:.1f} s"]
@@ -1018,6 +1422,34 @@ class Mechanism:
                     unit = COORD_UNITS[coord]
                     summary.append(f"Joint '{name}' {coord}: {np.nanmin(good):.4g} … {np.nanmax(good):.4g} {unit}"
                                    f" (range {np.nanmax(good) - np.nanmin(good):.4g} {unit})")
+        for sp in self.springs:
+            data = spring_series[sp["name"]]
+            good, force = data["value"][:valid], data["force"][:valid]
+            if not len(good) or not np.isfinite(good).any():
+                continue
+            unit, force_unit = sp["units"]
+            what = "length" if sp["kind"] == "linear" else f"on joint '{sp['joint']['name']}'"
+            summary.append(
+                f"Spring '{sp['name']}' {what}: {np.nanmin(good):.4g} … {np.nanmax(good):.4g} {unit}, "
+                f"force {np.nanmin(force):.4g} … {np.nanmax(force):.4g} {force_unit}"
+                .replace("force", "torque" if force_unit == "N·m" else "force") +
+                (f" (free length {sp['x0']:.4g} mm)" if sp["kind"] == "linear" and sp["table"] is None
+                 else ""))
+        for driver in self.drivers:
+            series = driver_series.get(driver["name"])
+            if series is None or not np.isfinite(series[:valid]).any():
+                continue
+            unit = "N·m" if driver["coord"] == "angle" else "N"
+            good = series[:valid]
+            peak = int(np.nanargmax(np.abs(good)))
+            summary.append(f"Driver '{driver['name']}' holds the springs with {np.nanmin(good):.4g} … "
+                           f"{np.nanmax(good):.4g} {unit} (largest {good[peak]:.4g} {unit} at "
+                           f"t = {times[peak]:.4g} s; without friction or inertia)")
+        if self.springs and valid:
+            summary.append(f"Spring energy: {energy_series[0]:.4g} → {energy_series[valid - 1]:.4g} mJ"
+                           if settling else
+                           f"Spring energy: {np.nanmin(energy_series[:valid]):.4g} … "
+                           f"{np.nanmax(energy_series[:valid]):.4g} mJ")
         for name, path in trace_paths.items():
             good = path[:valid]
             if len(good) > 1:
@@ -1030,6 +1462,12 @@ class Mechanism:
                 "coords": coords, "traces": trace_paths,
                 "trace_colors": {t["name"]: TRACE_COLORS[n % len(TRACE_COLORS)]
                                  for n, (t, _i, _p) in enumerate(traces)},
+                "springs": spring_series, "spring_ends": spring_ends,
+                "driver_forces": {name: {"force": series,
+                                         "unit": "N·m" if next(d for d in self.drivers if d["name"] == name)
+                                         ["coord"] == "angle" else "N"}
+                                  for name, series in driver_series.items()},
+                "energy": energy_series, "settling": settling,
                 "analysis": analysis, "interference": [], "clash_frames": {},
                 "summary": summary, "messages": messages,
                 "seconds": time.perf_counter() - started}
@@ -1193,15 +1631,24 @@ class MotionPlot(QWidget):
         super().__init__(parent)
         self.setMinimumHeight(170)
         self._times, self._curves, self._unit, self._cursor = None, [], "", None
+        self._clock, self._x_unit = None, "s"
 
-    def set_data(self, times, curves, unit):
-        self._times = None if times is None else np.asarray(times, float)
+    def set_data(self, times, curves, unit, x=None, x_unit="s"):
+        """Curves over time, or over `x` (one value per time, e.g. a joint position: force over
+        stroke); the cursor and clicks stay times."""
+        self._clock = None if times is None else np.asarray(times, float)
+        self._times = self._clock if x is None or times is None else np.asarray(x, float)
+        self._x_unit = "s" if x is None else x_unit
         self._curves = [(name, np.asarray(values, float), _PLOT_COLORS[i % len(_PLOT_COLORS)])
                         for i, (name, values) in enumerate(curves)]
         self._unit = unit
         self.update()
 
     def set_cursor(self, value):
+        """The cursor at a time (shown at the x value of that time)."""
+        if value is not None and self._clock is not None and len(self._clock) and \
+                self._times is not self._clock:
+            value = float(self._times[int(np.argmin(np.abs(self._clock - value)))])
         self._cursor = value
         self.update()
 
@@ -1223,7 +1670,10 @@ class MotionPlot(QWidget):
         low, high = (float(values.min()), float(values.max())) if len(values) else (0.0, 1.0)
         pad = max(1e-9, 0.06 * (high - low)) if high > low else max(1.0, abs(high) * 0.1)
         low, high = low - pad, high + pad
-        t0, t1 = float(self._times[0]), float(self._times[-1]) or 1.0
+        finite = self._times[np.isfinite(self._times)]
+        t0, t1 = (float(finite.min()), float(finite.max())) if len(finite) else (0.0, 1.0)
+        if t1 <= t0:
+            t1 = t0 + 1.0
         x_of = lambda t: frame.left() + (t - t0) / max(t1 - t0, 1e-12) * frame.width()
         y_of = lambda v: frame.bottom() - (v - low) / max(high - low, 1e-12) * frame.height()
         font = QFont(self.font()); font.setPointSizeF(max(7.0, font.pointSizeF() - 1.0))
@@ -1240,13 +1690,14 @@ class MotionPlot(QWidget):
                              f"{shown:.3g}")
         for fraction in (0.0, 0.5, 1.0):
             t = t0 + (t1 - t0) * fraction
-            text = f"{t:.3g} s"
+            text = f"{t:.3g} {self._x_unit}"
             x = min(max(x_of(t) - metrics.horizontalAdvance(text) / 2, frame.left() - 4),
                     self.width() - metrics.horizontalAdvance(text) - 4)
             painter.drawText(QPointF(x, frame.bottom() + metrics.ascent() + 3), text)
         for name, curve, colour in self._curves:
             painter.setPen(QPen(QColor(colour), 1.8))
-            points = [QPointF(x_of(t), y_of(v)) for t, v in zip(self._times, curve) if np.isfinite(v)]
+            points = [QPointF(x_of(t), y_of(v)) for t, v in zip(self._times, curve)
+                      if np.isfinite(v) and np.isfinite(t)]
             if len(points) > 1:
                 painter.drawPolyline(QPolygonF(points))
         if self._cursor is not None:
@@ -1269,7 +1720,12 @@ class MotionPlot(QWidget):
         if self._times is not None and len(self._times) > 1 and event.buttons() & Qt.LeftButton:
             frame = self._frame()
             fraction = min(1.0, max(0.0, (event.pos().x() - frame.left()) / frame.width()))
-            self.timeClicked.emit(float(self._times[0] + fraction * (self._times[-1] - self._times[0])))
+            finite = self._times[np.isfinite(self._times)]
+            if not len(finite):
+                return
+            value = float(finite.min() + fraction * (finite.max() - finite.min()))
+            index = int(np.nanargmin(np.abs(self._times - value)))
+            self.timeClicked.emit(float(self._clock[index]))
 
     mouseMoveEvent = mousePressEvent
 
@@ -1427,6 +1883,20 @@ class MotionController(QObject):
                                   toolTip="Driver — a motor on the selected joint (constant speed, "
                                           "oscillation or a table)")
         self.act_driver.triggered.connect(lambda _c=False: self._add_driver())
+        self.spring_menu = QMenu("Spring", d)
+        act = self.spring_menu.addAction(SPRING_KINDS["linear"],
+                                         lambda _c=False: self._start_pick("spring"))
+        act.setToolTip("A coil spring between a point on one part and a point on another: click "
+                       "the two points (a corner, an edge midpoint, a hole rim or a surface).")
+        act = self.spring_menu.addAction(SPRING_KINDS["joint"], lambda _c=False: self._add_joint_spring())
+        act.setToolTip("A spring that acts on a joint: a torsion spring on a hinge, or a spring "
+                       "along a slider. Select the joint first.")
+        self.spring_menu.setToolTipsVisible(True)
+        self.act_spring = QAction(self._icon("spring.png"), "Spring", d,
+                                  toolTip="Spring — between two points or on a joint. The results "
+                                          "give its force, the force each driver needs to hold it, "
+                                          "and parts no driver holds settle where the springs balance")
+        self.act_spring.setMenu(self.spring_menu)
         self.act_trace = QAction(self._icon("trace_point.png"), "Trace point", d,
                                  toolTip="Trace point — pick a point on a part; its path is drawn "
                                          "and plotted")
@@ -1453,14 +1923,14 @@ class MotionController(QObject):
                                                "trace point (Motion tab)")
         self.act_remove_item.triggered.connect(lambda _c=False: self._remove_item())
         self.act_remove_item.setEnabled(False)
-        self._motion_actions = (self.act_joint, self.act_coupling, self.act_driver, self.act_trace,
-                                self.act_remove_item, self.act_compute, self.act_reset,
+        self._motion_actions = (self.act_joint, self.act_coupling, self.act_driver, self.act_spring,
+                                self.act_trace, self.act_remove_item, self.act_compute, self.act_reset,
                                 self.act_apply, self.act_export_motion)
         # Motion mode swaps the toolbar row: the motion tools stand where the assembly tools
         # are (after Undo / Redo); the Motion switch comes last
         before = self._toolbar_item(toolbar, d.act_measure)
-        for act in (self.act_joint, self.act_coupling, self.act_driver, self.act_trace,
-                    self.act_remove_item, None, self.act_compute, self.act_reset, self.act_apply,
+        for act in (self.act_joint, self.act_coupling, self.act_driver, self.act_spring,
+                    self.act_trace, self.act_remove_item, None, self.act_compute, self.act_reset, self.act_apply,
                     self.act_export_motion, None):
             if act is None:
                 toolbar.insertSeparator(before) if before is not None else toolbar.addSeparator()
@@ -1471,7 +1941,8 @@ class MotionController(QObject):
         toolbar.addAction(self.act_motion)
         cad.enlarge_toolbar_icons(toolbar)                # the same large buttons as the others
         for button in toolbar.findChildren(QToolButton):
-            if button.defaultAction() in (self.act_joint, self.act_coupling, self.act_export_motion):
+            if button.defaultAction() in (self.act_joint, self.act_coupling, self.act_spring,
+                                          self.act_export_motion):
                 button.setPopupMode(QToolButton.InstantPopup)
         self._tidy_separators()
         # playback bar under the view
@@ -1546,6 +2017,7 @@ class MotionController(QObject):
         self.pages.addWidget(self._coupling_page())      # 2
         self.pages.addWidget(self._driver_page())        # 3
         self.pages.addWidget(self._trace_page())         # 4
+        self.pages.addWidget(self._spring_page())        # 5
         layout.addWidget(self.pages)
         layout.addWidget(self._settings_box())
         self.lbl_dof = _hint("")
@@ -1567,6 +2039,8 @@ class MotionController(QObject):
         self.cb_quantity = QComboBox()
         for key, title in (("position", "Position"), ("speed", "Speed"), ("acceleration", "Acceleration")):
             self.cb_quantity.addItem(title, key)
+        self.cb_quantity.setToolTip("Position, speed or acceleration of a joint or trace point "
+                                    "(forces are plotted as they are)")
         for combo in (self.cb_series, self.cb_quantity):
             combo.currentIndexChanged.connect(lambda _i: self._update_plot())
         plot_row.addWidget(self.cb_series, 1)
@@ -1730,6 +2204,70 @@ class MotionController(QObject):
                           "acceleration."))
         return page
 
+    def _spring_page(self):
+        page, form = self._form()
+        self.lbl_spring_name = QLabel()
+        form.addRow("<b>Spring</b>", self.lbl_spring_name)
+        self.lbl_spring_ends = QLabel()
+        self.lbl_spring_ends.setWordWrap(True)
+        self._spring_ends_label = QLabel("Between:")
+        form.addRow(self._spring_ends_label, self.lbl_spring_ends)
+        self.cb_spring_joint = QComboBox()
+        self._spring_joint_label = QLabel("Joint:")
+        form.addRow(self._spring_joint_label, self.cb_spring_joint)
+        self.cb_spring_coord = QComboBox()
+        self.cb_spring_coord.addItem("Turning (torsion spring)", "angle")
+        self.cb_spring_coord.addItem("Sliding (along the joint)", "slide")
+        self._spring_coord_label = QLabel("Acts on:")
+        form.addRow(self._spring_coord_label, self.cb_spring_coord)
+        self.cb_spring_part = QComboBox()
+        self.cb_spring_part.setToolTip("Take the rate, the free length and the shortest length "
+                                       "from a part made with the Spring tool")
+        self._spring_part_label = QLabel("Values of:")
+        form.addRow(self._spring_part_label, self.cb_spring_part)
+        self.sp_spring_rate = _spin(0.0, 1e9, " N/mm", 0.1, 4, 130)
+        self.sp_spring_rate.setToolTip("Spring rate: force per mm of stretch (a torsion spring: "
+                                       "torque in N·mm per degree)")
+        form.addRow("Rate:", self.sp_spring_rate)
+        self.cb_spring_free = QComboBox()
+        for key, title in SPRING_FREE.items():
+            self.cb_spring_free.addItem(title, key)
+        form.addRow("Relaxed:", self.cb_spring_free)
+        self.sp_spring_free = _spin(-1e7, 1e7, " mm", 1.0, 3, 130)
+        self._spring_free_label = QLabel("Free length:")
+        form.addRow(self._spring_free_label, self.sp_spring_free)
+        self.sp_spring_preload = _spin(-1e9, 1e9, " N", 1.0, 3, 130)
+        self._spring_preload_label = QLabel("Preload:")
+        form.addRow(self._spring_preload_label, self.sp_spring_preload)
+        self.sp_spring_min = _spin(0.0, 1e7, " mm", 1.0, 3, 130)
+        self.sp_spring_min.setSpecialValueText("none")
+        self.sp_spring_min.setToolTip("Shortest length (coil bind): below it the spring is a stiff "
+                                      "stop and a warning is shown. 0 = none")
+        self._spring_min_label = QLabel("Shortest:")
+        form.addRow(self._spring_min_label, self.sp_spring_min)
+        self.sp_spring_max = _spin(0.0, 1e7, " mm", 1.0, 3, 130)
+        self.sp_spring_max.setSpecialValueText("none")
+        self.sp_spring_max.setToolTip("Longest length (e.g. the hook limit of an extension "
+                                      "spring): beyond it a warning is shown. 0 = none")
+        self._spring_max_label = QLabel("Longest:")
+        form.addRow(self._spring_max_label, self.sp_spring_max)
+        self.txt_spring_table = QPlainTextEdit()
+        self.txt_spring_table.setFont(QFont("Consolas", 8))
+        self.txt_spring_table.setFixedHeight(70)
+        self.txt_spring_table.setPlaceholderText("optional: length mm, force N — one pair per line\n"
+                                                 "(a progressive or gas spring; replaces the rate)")
+        form.addRow("Table:", self.txt_spring_table)
+        self.lbl_spring_hint = _hint("")
+        form.addRow(self.lbl_spring_hint)
+        for widget in (self.cb_spring_joint, self.cb_spring_coord, self.cb_spring_free):
+            widget.currentIndexChanged.connect(self._spring_edited)
+        self.cb_spring_part.activated.connect(self._spring_part_chosen)
+        for widget in (self.sp_spring_rate, self.sp_spring_free, self.sp_spring_preload,
+                       self.sp_spring_min, self.sp_spring_max):
+            widget.valueChanged.connect(self._spring_edited)
+        self.txt_spring_table.textChanged.connect(self._spring_table_edited)
+        return page
+
     def _settings_box(self):
         box = QWidget()
         form = QFormLayout(box)
@@ -1776,7 +2314,7 @@ class MotionController(QObject):
                 return None
             kind, name = self._selection
         collection = {"joint": "joints", "coupling": "couplings", "driver": "drivers",
-                      "trace": "traces"}[kind]
+                      "trace": "traces", "spring": "springs"}[kind]
         return next((item for item in self.study()[collection] if item["name"] == name), None)
 
     def _edited(self, status=None):
@@ -1899,6 +2437,8 @@ class MotionController(QObject):
                        lambda c: f"{c['name']}  ·  {c['a']} → {c['b']}"),
                       ("driver", "Drivers", study["drivers"],
                        lambda d: f"{d['name']}  ·  {self._driver_text(d)} on {d['joint']}"),
+                      ("spring", "Springs", study["springs"],
+                       lambda sp: f"{sp['name']}  ·  {self._spring_text(sp)}"),
                       ("trace", "Trace points", study["traces"],
                        lambda t: f"{t['name']}  ·  on {t['component']}"))
             font = QFont(self.tree.font()); font.setItalic(True)
@@ -1922,6 +2462,15 @@ class MotionController(QObject):
                 self.tree.setCurrentItem(selected)
         finally:
             self._loading = was
+
+    @staticmethod
+    def _spring_text(spring):
+        if spring["kind"] == "joint":
+            unit = "N·mm/°" if spring["coord"] == "angle" else "N/mm"
+            return f"{spring['rate']:g} {unit} on {spring['joint']}"
+        rate = f"table, {len(spring['table'])} points" if len(spring["table"]) >= 2 else \
+            f"{spring['rate']:g} N/mm"
+        return f"{rate}, {spring['a'] or 'World'} – {spring['b'] or 'World'}"
 
     @staticmethod
     def _driver_text(driver):
@@ -1991,7 +2540,8 @@ class MotionController(QObject):
         self.act_remove_item.setIcon(icon)
         self.btn_remove.setIcon(icon)
         self.act_remove_item.setToolTip(f"Remove {self._selection[1]}" if kind else
-                                        "Remove the selected joint, coupling, driver or trace point")
+                                        "Remove the selected joint, coupling, driver, spring or "
+                                        "trace point")
 
     def _on_tree_changed(self, item, _column):
         if self._loading:
@@ -2010,11 +2560,13 @@ class MotionController(QObject):
         kind, name = self._selection
         study = self.study()
         collection = {"joint": "joints", "coupling": "couplings", "driver": "drivers",
-                      "trace": "traces"}[kind]
+                      "trace": "traces", "spring": "springs"}[kind]
         study[collection] = [item for item in study[collection] if item["name"] != name]
         if kind == "joint":
             study["couplings"] = [c for c in study["couplings"] if name not in (c["a"], c["b"])]
             study["drivers"] = [d for d in study["drivers"] if d["joint"] != name]
+            study["springs"] = [sp for sp in study["springs"]
+                                if not (sp["kind"] == "joint" and sp["joint"] == name)]
         self._selection = None
         self._edited(f"Removed {name}")
         self._fill_tree()
@@ -2112,12 +2664,106 @@ class MotionController(QObject):
                                   "sin(2π t / period).",
                      "table": "The joint position at each time (counted from where the joint was "
                               "made), linear in between."}[kind_])
+            elif kind == "spring":
+                self._set_page(5)
+                self._show_spring(entry)
             else:
                 self._set_page(4)
                 self.lbl_trace_name.setText(entry["name"])
                 self.lbl_trace_part.setText(f"{entry['component']} ({entry.get('label') or 'point'})")
         finally:
             self._loading = False
+
+    def _show_spring(self, spring):
+        """Fill the spring page (called while loading)."""
+        linear = spring["kind"] == "linear"
+        angle = not linear and spring["coord"] == "angle"
+        unit, force_unit = ("mm", "N") if not angle else ("°", "N·m")
+        self.lbl_spring_name.setText(spring["name"])
+        self.lbl_spring_ends.setText(
+            f"{spring['a'] or WORLD_TITLE} ({spring.get('a_label') or 'point'})\n"
+            f"{spring['b'] or WORLD_TITLE} ({spring.get('b_label') or 'point'})")
+        self.cb_spring_joint.clear()
+        for joint in self.study()["joints"]:
+            if JOINT_KINDS[joint["kind"]][1]:
+                self.cb_spring_joint.addItem(joint["name"], joint["name"])
+        self.cb_spring_joint.setCurrentIndex(max(0, self.cb_spring_joint.findData(spring["joint"])))
+        self.cb_spring_coord.setCurrentIndex(self.cb_spring_coord.findData(spring["coord"]))
+        self.cb_spring_part.clear()
+        self.cb_spring_part.addItem("—", "")
+        for component in self.dialog.assembly["components"]:
+            data = component_spring(component, self._objects())
+            if data is not None and (data["kind"] == "torsion") == angle:
+                self.cb_spring_part.addItem(component["name"], component["name"])
+        self.cb_spring_part.setCurrentIndex(max(0, self.cb_spring_part.findData(spring.get("part", ""))))
+        has_parts = self.cb_spring_part.count() > 1
+        for widgets, show in (((self._spring_ends_label, self.lbl_spring_ends, self._spring_min_label,
+                                self.sp_spring_min, self._spring_max_label, self.sp_spring_max), linear),
+                              ((self._spring_joint_label, self.cb_spring_joint,
+                                self._spring_coord_label, self.cb_spring_coord), not linear),
+                              ((self._spring_part_label, self.cb_spring_part), has_parts),
+                              ((self._spring_free_label, self.sp_spring_free), spring["free"] == "value"),
+                              ((self._spring_preload_label, self.sp_spring_preload),
+                               spring["free"] == "preload")):
+            for widget in widgets:
+                widget.setVisible(show)
+        self.sp_spring_rate.setSuffix(" N·mm/°" if angle else " N/mm")
+        self.sp_spring_rate.setValue(spring["rate"])
+        self.sp_spring_rate.setEnabled(len(spring["table"]) < 2)
+        self.cb_spring_free.setCurrentIndex(self.cb_spring_free.findData(spring["free"]))
+        self._spring_free_label.setText("Free length:" if linear else "Free angle:" if angle
+                                        else "Free position:")
+        self.sp_spring_free.setSuffix("°" if angle else " mm")
+        self.sp_spring_free.setValue(spring["free_value"])
+        self.sp_spring_preload.setSuffix(f" {force_unit}")
+        self.sp_spring_preload.setValue(spring["preload"])
+        self.sp_spring_preload.setToolTip(
+            "Force of the spring in the assembled position: + = stretched (it pulls its ends "
+            "together), − = pressed (it pushes them apart)" if linear else
+            "Force / torque of the spring on the joint in the assembled position: + pushes the "
+            "joint towards larger values")
+        self.sp_spring_min.setValue(spring["min_length"])
+        self.sp_spring_max.setValue(spring["max_length"])
+        if self.txt_spring_table.toPlainText().strip() != self._table_text(spring["table"]):
+            self.txt_spring_table.setPlainText(self._table_text(spring["table"]))
+        self.txt_spring_table.setPlaceholderText(
+            f"optional: {'length mm' if linear else 'joint value ' + unit}, "
+            f"{'force' if force_unit == 'N' else 'torque'} {force_unit} — one pair per line\n"
+            "(a progressive or gas spring; replaces the rate)")
+        text = ""
+        if linear:
+            length = self._spring_length(spring)
+            if length is not None:
+                text = f"Assembled length {length:.4g} mm. "
+            text += ("Force = rate × (length − free length): + when stretched. A spring pressed "
+                     "below its shortest length acts as a stop.")
+        else:
+            text = ("The spring acts on the joint's own motion; its value counts from where the "
+                    "joint was made" + (" (1 N·m/rad = 17.45 N·mm/°)." if angle else "."))
+        self.lbl_spring_hint.setText(text + " Springs act without mass or friction: the motion "
+                                     "is a sequence of rest positions.")
+
+    def _objects(self):
+        """The objects of the open project (for parts made with the Spring tool)."""
+        return getattr(getattr(self.dialog, "_window", None), "state", {}).get("objects", [])
+
+    def _spring_length(self, spring):
+        """Assembled length (mm) of a spring between two points, or None."""
+        ends = self._spring_points(spring, assembled=True)
+        return None if ends is None else float(np.linalg.norm(ends[1] - ends[0]))
+
+    def _spring_points(self, spring, assembled=False):
+        """World end points of a spring between two points (as shown, or as assembled)."""
+        names = {c["name"]: c for c in self.dialog.assembly["components"]}
+        out = []
+        for key in ("a", "b"):
+            name = spring[key]
+            if name != WORLD and name not in names:
+                return None
+            R, t = (np.eye(3), np.zeros(3)) if name == WORLD else \
+                component_pose(names[name]) if assembled else self._pose(name)
+            out.append(R @ np.asarray(spring[key + "_point"], float) + t)
+        return out
 
     def _set_page(self, index):
         """Show one property page; the others take no room (the stack fits the shown page)."""
@@ -2180,6 +2826,81 @@ class MotionController(QObject):
         driver["amplitude"] = float(self.sp_driver_amplitude.value())
         driver["period"] = float(self.sp_driver_period.value())
         self._edited()
+        self._fill_tree()
+        self._show_page()
+
+    def _spring_edited(self, *_args):
+        spring = self._item()
+        if self._loading or spring is None or self._selection[0] != "spring":
+            return
+        if spring["kind"] == "joint":
+            spring["joint"] = self.cb_spring_joint.currentData() or spring["joint"]
+            joint = next((j for j in self.study()["joints"] if j["name"] == spring["joint"]), None)
+            coord = self.cb_spring_coord.currentData()
+            if joint is not None and coord not in JOINT_KINDS[joint["kind"]][1]:
+                coord = JOINT_KINDS[joint["kind"]][1][0]
+            spring["coord"] = coord
+        spring["rate"] = float(self.sp_spring_rate.value())
+        spring["free"] = self.cb_spring_free.currentData()
+        spring["free_value"] = float(self.sp_spring_free.value())
+        spring["preload"] = float(self.sp_spring_preload.value())
+        spring["min_length"] = float(self.sp_spring_min.value())
+        spring["max_length"] = float(self.sp_spring_max.value())
+        self._edited()
+        self._fill_tree()
+        self._show_page()
+
+    def _spring_table_edited(self):
+        spring = self._item()
+        if self._loading or spring is None or self._selection[0] != "spring":
+            return
+        table = []
+        for line in self.txt_spring_table.toPlainText().replace(";", ",").splitlines():
+            parts = [p for p in line.replace("\t", ",").split(",") if p.strip()]
+            try:
+                table.append([float(parts[0]), float(parts[1])])
+            except (ValueError, IndexError):
+                continue
+        if sorted(table) != spring["table"]:
+            spring["table"] = sorted(table)
+            self.sp_spring_rate.setEnabled(len(table) < 2)
+            self._edited()
+            self._fill_tree()
+
+    def _spring_part_chosen(self, _index):
+        """Take over the values of a part made with the Spring tool."""
+        spring = self._item()
+        name = self.cb_spring_part.currentData()
+        if self._loading or spring is None or self._selection[0] != "spring":
+            return
+        spring["part"] = name or ""
+        component = cad.assembly_component(self.dialog.assembly, name) if name else None
+        data = component_spring(component, self._objects()) if component is not None else None
+        status = None
+        if data is not None:
+            apply_spring_data(spring, data)
+            status = f"{spring['name']}: values of {name} ({spring_data_text(data)})"
+        self._edited(status)
+        self._fill_tree()
+        self._show_page()
+
+    def _add_joint_spring(self):
+        if not self.active:
+            self.set_active(True)
+        joints = self._movable_joints()
+        if not joints:
+            self.dialog._set_status("Spring on a joint: make a revolute, slider or cylindrical "
+                                    "joint first")
+            return
+        chosen = self._item() if self._selection and self._selection[0] == "joint" else None
+        joint = chosen if chosen is not None and JOINT_KINDS[chosen["kind"]][1] else joints[0]
+        names = {sp["name"] for sp in self.study()["springs"]}
+        spring = spring_new("joint", unique_name(names, "Spring"))
+        spring.update(joint=joint["name"], coord=JOINT_KINDS[joint["kind"]][1][0],
+                      rate=10.0 if JOINT_KINDS[joint["kind"]][1][0] == "angle" else 1.0)
+        self.study()["springs"].append(spring)
+        self._selection = ("spring", spring["name"])
+        self._edited(f"{spring['name']} on {joint['name']}: set its rate in the Motion tab")
         self._fill_tree()
         self._show_page()
 
@@ -2261,7 +2982,10 @@ class MotionController(QObject):
         self.view.alignment_picking = True
         self.view.set_measure_mode(True)
         self.view.measure_clear()
-        if purpose == "trace":
+        if purpose == "spring":
+            d._set_status("Spring: click its two ends — a corner, an edge midpoint, a hole rim or a "
+                          "surface on one part, then on another part (Esc cancels)")
+        elif purpose == "trace":
             d._set_status("Trace point: click a corner, an edge, a hole rim or a surface on the part "
                           "whose path you want to see (Esc cancels)")
         elif purpose == "space":
@@ -2354,6 +3078,38 @@ class MotionController(QObject):
                          f"in place ({joint['moving_ref']['label']})" + added_driver +
                          (f" — {note}" if note else ""))
             self._fill_tab()
+            return
+        if purpose == "spring":
+            first = picks[0]["entry"].get("_component")
+            if first is None:
+                self.view.measure_clear()
+                d._set_status("Spring: click a point on a part")
+                return
+            if len(picks) == 1:
+                d._set_status(f"Spring: first end on {first['name']} — now click the other end on "
+                              "another part")
+                return
+            second = picks[1]["entry"].get("_component")
+            if second is None or second is first:
+                self.view._meas_sel.pop()
+                self.view.update()
+                d._set_status("Spring: the other end must be on a different part")
+                return
+            names = {sp["name"] for sp in study["springs"]}
+            spring = spring_new("linear", unique_name(names, "Spring"))
+            for key, component, item in (("a", first, picks[0]), ("b", second, picks[1])):
+                point, _axis, label = reference_of(item)
+                spring[key] = component["name"]
+                spring[key + "_point"] = [float(x) for x in cad.assembly_local_point(component, point)]
+                spring[key + "_label"] = label
+            study["springs"].append(spring)
+            self._end_pick()
+            self._selection = ("spring", spring["name"])
+            length = self._spring_length(spring) or 0.0
+            self._edited(f"{spring['name']}: {first['name']} – {second['name']}, {length:.4g} mm long "
+                         "as assembled — set its rate and free length in the Motion tab")
+            self._fill_tree()
+            self._show_page()
             return
         if self._pick["purpose"] == "trace":
             item = picks[0]
@@ -2970,6 +3726,17 @@ class MotionController(QObject):
                                            ("joint", name, coord))
             for name in result["traces"]:
                 self.cb_series.addItem(f"{name} — path", ("trace", name, None))
+            for name, data in result.get("springs", {}).items():
+                force = "torque" if data["units"][1] == "N·m" else "force"
+                self.cb_series.addItem(f"{name} — {force}", ("spring", name, "force"))
+                self.cb_series.addItem(f"{name} — {'length' if data['units'][0] == 'mm' and name in result['spring_ends'] else 'joint value'}",
+                                       ("spring", name, "value"))
+            for name, data in result.get("driver_forces", {}).items():
+                force = "torque" if data["unit"] == "N·m" else "force"
+                self.cb_series.addItem(f"{name} — {force} to hold the springs", ("driver", name, None))
+                self.cb_series.addItem(f"{name} — {force} over its stroke", ("stroke", name, None))
+            if result.get("springs"):
+                self.cb_series.addItem("Spring energy", ("energy", None, None))
         self.cb_series.blockSignals(False)
         self._update_plot()
 
@@ -2990,6 +3757,27 @@ class MotionController(QObject):
                 out = np.gradient(out, times) if len(out) > 1 else out * 0.0
             return out
         order = {"position": 0, "speed": 1, "acceleration": 2}[quantity]
+        self.cb_quantity.setEnabled(kind in ("joint", "trace"))
+        if kind == "spring":
+            data = result["springs"][name]
+            self.plot.set_data(times, [(name, data[coord][:valid])],
+                               data["units"][1 if coord == "force" else 0])
+        elif kind in ("driver", "stroke"):
+            data = result["driver_forces"][name]
+            driver = next((dr for dr in self.study()["drivers"] if dr["name"] == name), None)
+            stroke = None if driver is None else \
+                result["coords"].get(driver["joint"], {}).get(driver["coord"])
+            if kind == "stroke" and stroke is not None:
+                self.plot.set_data(times, [(name, data["force"][:valid])], data["unit"],
+                                   x=stroke[:valid], x_unit=COORD_UNITS[driver["coord"]])
+            else:
+                self.plot.set_data(times, [(name, data["force"][:valid])], data["unit"])
+        elif kind == "energy":
+            self.plot.set_data(times, [("Spring energy", result["energy"][:valid])], "mJ")
+        if kind not in ("joint", "trace"):
+            if self._frame is not None:
+                self.plot.set_cursor(float(result["times"][self._frame]))
+            return
         if kind == "joint":
             unit = COORD_UNITS[coord]
             values = result["coords"][name][coord][:valid]
@@ -3042,6 +3830,7 @@ class MotionController(QObject):
                         gl.glBegin(gl.GL_POINTS)
                         gl.glVertex3f(*[float(x) for x in path[frame]])
                         gl.glEnd()
+            self._paint_springs(size)
             if self._pick is not None and self._pick["purpose"] in ("joint", "space", "axis"):
                 length = 0.6 * size
                 chosen = self._pick.get("axis_ref")
@@ -3109,6 +3898,62 @@ class MotionController(QObject):
         finally:
             gl.glPopAttrib()
 
+    def _spring_colour(self, name):
+        """Colour of a spring by its force at the shown frame: blue pushes, red pulls."""
+        result, frame = self._result, self._frame
+        data = (result or {}).get("springs", {}).get(name) if frame is not None else None
+        if data is None:
+            return SPRING_COLORS[1]
+        force = data["force"][:result["valid"]]
+        largest = float(np.nanmax(np.abs(force))) if np.isfinite(force).any() else 0.0
+        if largest <= 0 or not np.isfinite(force[frame]):
+            return SPRING_COLORS[1]
+        share = min(1.0, abs(float(force[frame])) / largest)
+        target = SPRING_COLORS[2] if force[frame] > 0 else SPRING_COLORS[0]
+        return tuple((1.0 - share) * c0 + share * c1 for c0, c1 in zip(SPRING_COLORS[1], target))
+
+    def _paint_springs(self, size):
+        """Every spring as a coil between its ends (a spiral or a short coil at its joint)."""
+        study = self.study()
+        selected = self._selection[1] if self._selection and self._selection[0] == "spring" else None
+        joints = {j["name"]: j for j in study["joints"]}
+        names = {c["name"] for c in self.dialog.assembly["components"]} | {WORLD}
+        for spring in study["springs"]:
+            if not spring.get("enabled", True):
+                continue
+            if spring["kind"] == "linear":
+                ends = self._spring_points(spring)
+                if ends is None:
+                    continue
+                points = coil_points(ends[0], ends[1], 0.025 * size)
+            else:
+                joint = joints.get(spring["joint"])
+                if joint is None or joint["base"] not in names:
+                    continue
+                R, t = self._pose(joint["base"])
+                ref = joint["base_ref"]
+                origin = R @ np.asarray(ref["origin"], float) + t
+                axis = R @ np.asarray(ref["axis"], float)
+                perp = R @ np.asarray(ref["perp"], float)
+                if spring["coord"] == "angle":
+                    side = np.cross(axis, perp)
+                    angles = np.linspace(0.0, 5.0 * math.pi, 60)
+                    radius = (0.012 + 0.03 * angles / angles[-1]) * size
+                    points = origin + radius[:, None] * (np.cos(angles)[:, None] * perp +
+                                                         np.sin(angles)[:, None] * side)
+                else:
+                    points = coil_points(origin - 0.08 * size * axis, origin + 0.08 * size * axis,
+                                         0.02 * size)
+            colour = self._spring_colour(spring["name"])
+            for outline in (True, False):
+                gl.glLineWidth((6.5 if spring["name"] == selected else 5.0) if outline else
+                               (3.5 if spring["name"] == selected else 2.2))
+                gl.glColor3f(*((0.07, 0.08, 0.09) if outline else colour))
+                gl.glBegin(gl.GL_LINE_STRIP)
+                for point in points:
+                    gl.glVertex3f(*[float(x) for x in point])
+                gl.glEnd()
+
     # ── export ────────────────────────────────────────────────────────────────
     def _export_base(self):
         path = getattr(self.dialog._window, "_assembly_file", None)
@@ -3142,6 +3987,15 @@ class MotionController(QObject):
                 if valid > 1 else path_points * 0
             header += [f"{name} {axis} mm" for axis in "XYZ"] + [f"{name} speed mm/s"]
             columns += [path_points[:, n] for n in range(3)] + [np.linalg.norm(velocity, axis=1)]
+        for name, data in result.get("springs", {}).items():
+            header += [f"{name} {data['units'][0]}", f"{name} {data['units'][1]}"]
+            columns += [data["value"][:valid], data["force"][:valid]]
+        for name, data in result.get("driver_forces", {}).items():
+            header.append(f"{name} holds {data['unit']}")
+            columns.append(data["force"][:valid])
+        if result.get("springs"):
+            header.append("Spring energy mJ")
+            columns.append(result["energy"][:valid])
         clash = [", ".join(sorted(result["clash_frames"].get(k, ()))) for k in range(valid)]
         import csv
         try:

@@ -20590,6 +20590,276 @@ def bearing_mesh(bearing, segments=64):
         [tuple(int(i) for i in tri) for tri in np.asarray(mesh.tri_verts)]
 
 
+# ── springs (Spring tool) ─────────────────────────────────────────────────────
+# Round-wire coil springs: the rate and the checks follow from the geometry (the usual design
+# formulas, e.g. EN 13906 / Shigley); the solid is the wire swept along its coil.
+SPRING_TYPES = {"compression": "Compression spring", "extension": "Extension spring (hooks)",
+                "torsion": "Torsion spring (legs)"}
+SPRING_ENDS = {"ground": "Closed and ground", "closed": "Closed (not ground)", "open": "Open"}
+# material: (title, G MPa, E MPa, tensile strength Rm ≈ A / d^m with d in mm, allowed shear and
+# bending stress as shares of Rm for a static load without presetting, density g/cm³)
+SPRING_MATERIALS = {
+    "music": ("Music wire (EN 10270-1 SH / ASTM A228)", 81500.0, 206000.0, 2211.0, 0.145, 0.45, 0.78),
+    "hard": ("Hard-drawn spring steel (ASTM A227)", 80000.0, 200000.0, 1783.0, 0.190, 0.45, 0.78),
+    "stainless": ("Stainless steel 302 (1.4310)", 69000.0, 193000.0, 1867.0, 0.146, 0.35, 0.61),
+    "bronze": ("Phosphor bronze (CuSn6)", 41400.0, 103000.0, 1000.0, 0.064, 0.35, 0.61),
+}
+SPRING_DEFAULT = {"kind": "compression", "material": "music", "wire_d": 1.0, "coil_d": 10.0,
+                  "turns": 8.0, "free_length": 30.0, "ends": "ground", "leg_length": 20.0}
+SPRING_DEAD_PITCH = 1.03          # pitch of touching coils as a multiple of the wire diameter
+
+
+def spring_parameters(data):
+    """Validated parameters of a spring (SPRING_DEFAULT filled in)."""
+    data = data if isinstance(data, dict) else {}
+    p = dict(SPRING_DEFAULT)
+    if data.get("kind") in SPRING_TYPES:
+        p["kind"] = data["kind"]
+    if data.get("material") in SPRING_MATERIALS:
+        p["material"] = data["material"]
+    if data.get("ends") in SPRING_ENDS:
+        p["ends"] = data["ends"]
+    for key, low, high in (("wire_d", 0.05, 50.0), ("coil_d", 0.2, 1000.0), ("turns", 1.0, 500.0),
+                           ("free_length", 0.1, 10000.0), ("leg_length", 0.0, 1000.0)):
+        try:
+            value = float(data.get(key, p[key]))
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(value):
+            p[key] = min(high, max(low, value))
+    return p
+
+
+def spring_design(parameters):
+    """Rate and checks of a spring from its geometry: {"kind", "rate" (N/mm; torsion N·mm/°),
+    "free_length", "solid_length", "max_length", "max_force" (N; torsion: N·mm), "max_stroke"
+    (mm; torsion: °), "stress_solid", "allowed", "index", "wire_length", "mass_g", "pitch",
+    "total_turns", "warnings": [...]}. Raises ValueError when it cannot be built."""
+    p = spring_parameters(parameters)
+    kind, d, D, n = p["kind"], p["wire_d"], p["coil_d"], p["turns"]
+    title, G, E, A, m, shear_share, bend_share = SPRING_MATERIALS[p["material"]]
+    if D <= d * 1.5:
+        raise ValueError("The coil diameter (wire centre to wire centre) must be more than 1.5 × "
+                         "the wire diameter.")
+    C = D / d                                           # spring index
+    strength = A / d ** m                               # tensile strength of the wire, MPa
+    warnings = []
+    if C < 4:
+        warnings.append(f"Spring index D/d = {C:.3g}: below 4 the wire is hard to coil and cracks easily.")
+    elif C > 16:
+        warnings.append(f"Spring index D/d = {C:.3g}: above 16 the spring is floppy and tangles.")
+    density = 8.8 if p["material"] == "bronze" else 7.85
+    out = {"kind": kind, "index": C, "strength": strength, "material": title, "warnings": warnings}
+    if kind == "torsion":
+        # bending of the wire: k = E d⁴ / (64 D n) per radian of twist of the legs
+        rate = E * d ** 4 / (64.0 * D * n) * math.pi / 180.0          # N·mm per degree
+        Ki = (4.0 * C * C - C - 1.0) / (4.0 * C * (C - 1.0))          # stress at the inside of the coil
+        allowed = bend_share * strength
+        max_torque = allowed * math.pi * d ** 3 / (32.0 * Ki)
+        body = (n + 1.0) * d * SPRING_DEAD_PITCH
+        wire = n * math.pi * D + 2.0 * p["leg_length"]
+        out.update(rate=rate, free_length=body, solid_length=0.0, max_length=0.0,
+                   max_force=max_torque, max_stroke=max_torque / rate, allowed=allowed,
+                   stress_solid=allowed, pitch=d * SPRING_DEAD_PITCH, total_turns=n,
+                   wire_length=wire)
+        if max_torque / rate < 10.0:
+            warnings.append(f"The wire yields after only {max_torque / rate:.3g}° of twist.")
+    else:
+        rate = G * d ** 4 / (8.0 * D ** 3 * n)                       # N/mm
+        Kw = (4.0 * C - 1.0) / (4.0 * C - 4.0) + 0.615 / C           # Wahl factor
+        allowed = shear_share * strength
+        force_allowed = allowed * math.pi * d ** 3 / (8.0 * D * Kw)
+        if kind == "compression":
+            L0, ends = p["free_length"], p["ends"]
+            dead = {"ground": 2.0, "closed": 2.0, "open": 0.0}[ends]
+            end_height = {"ground": 2.0, "closed": 3.0, "open": 1.0}[ends] * d
+            total = n + dead
+            solid = total * d if ends == "ground" else (total + 1.0) * d
+            pitch = (L0 - end_height) / n
+            if pitch <= d * 1.05:
+                raise ValueError(f"The free length is too short for {n:g} active turns of "
+                                 f"{d:g} mm wire: at least {end_height + 1.05 * d * n + 0.01:.4g} mm.")
+            stroke = L0 - solid
+            force_solid = rate * stroke
+            stress = Kw * 8.0 * force_solid * D / (math.pi * d ** 3)
+            out.update(rate=rate, free_length=L0, solid_length=solid, max_length=0.0,
+                       max_force=min(force_solid, force_allowed),
+                       max_stroke=min(stroke, force_allowed / rate), allowed=allowed,
+                       stress_solid=stress, pitch=pitch, total_turns=total,
+                       wire_length=total * math.sqrt((math.pi * D) ** 2 + pitch ** 2))
+            if stress > allowed:
+                warnings.append(f"Pressed solid the wire is stressed beyond the allowed "
+                                f"{allowed:.0f} MPa ({stress:.0f} MPa): it takes a set. Keep the "
+                                f"stroke below {force_allowed / rate:.3g} mm, or use thicker wire, "
+                                "more turns or a shorter free length.")
+            if L0 / D > 4.0:
+                warnings.append(f"Free length / coil diameter = {L0 / D:.3g}: a spring this slender "
+                                "buckles sideways when pressed; guide it on a rod or in a bore.")
+            if pitch > 0.5 * D:
+                warnings.append("The pitch is more than half the coil diameter: an unusually open coil.")
+        else:
+            # inside the two hooks: the body plus a loop of the coil's diameter on each side
+            L0 = n * d * SPRING_DEAD_PITCH + 2.0 * D + 1.2 * d
+            out.update(rate=rate, free_length=L0, solid_length=0.0,
+                       max_length=L0 + force_allowed / rate, max_force=force_allowed,
+                       max_stroke=force_allowed / rate, allowed=allowed, stress_solid=allowed,
+                       pitch=d * SPRING_DEAD_PITCH, total_turns=n,
+                       wire_length=n * math.pi * D + 2.0 * (2.0 * math.pi * 0.5 * D + D))
+            warnings.append("Close-wound extension springs usually carry an initial tension the "
+                            "coiling leaves in them; it is not included (the force starts at 0).")
+    out["mass_g"] = out["wire_length"] * math.pi * d * d / 4.0 * density / 1000.0
+    return out
+
+
+def spring_text(parameters, design=None):
+    """The results of spring_design as text lines."""
+    p = spring_parameters(parameters)
+    r = design or spring_design(p)
+    d, D = p["wire_d"], p["coil_d"]
+    lines = [f"Outside Ø {D + d:.4g} mm, inside Ø {D - d:.4g} mm, spring index D/d = {r['index']:.3g}",
+             f"{r['material']}: tensile strength ≈ {r['strength']:.0f} MPa at Ø {d:g} mm"]
+    if r["kind"] == "torsion":
+        lines += [f"Rate: {r['rate']:.4g} N·mm/° ({r['rate'] * 180.0 / math.pi / 1000.0:.4g} N·m/rad)",
+                  f"Largest twist: {r['max_stroke']:.3g}° at {r['max_force'] / 1000.0:.4g} N·m "
+                  f"(bending stress {r['allowed']:.0f} MPa)",
+                  f"Body length {r['free_length']:.4g} mm, {p['turns']:g} turns"]
+    elif r["kind"] == "compression":
+        lines += [f"Rate: {r['rate']:.4g} N/mm",
+                  f"Free length {r['free_length']:.4g} mm, solid height {r['solid_length']:.4g} mm, "
+                  f"pitch {r['pitch']:.4g} mm, {r['total_turns']:g} turns in all",
+                  f"Largest stroke: {r['max_stroke']:.4g} mm at {r['max_force']:.4g} N "
+                  f"(shear stress pressed solid {r['stress_solid']:.0f} MPa, allowed {r['allowed']:.0f} MPa)"]
+    else:
+        lines += [f"Rate: {r['rate']:.4g} N/mm",
+                  f"Free length inside the hooks {r['free_length']:.4g} mm",
+                  f"Largest length: {r['max_length']:.4g} mm at {r['max_force']:.4g} N "
+                  f"(shear stress {r['allowed']:.0f} MPa)"]
+    lines.append(f"Wire length ≈ {r['wire_length']:.4g} mm, mass ≈ {r['mass_g']:.3g} g")
+    return lines
+
+
+def spring_data(parameters):
+    """What a spring part carries ("spring"): its parameters plus the values Motion uses."""
+    p = spring_parameters(parameters)
+    r = spring_design(p)
+    return dict(p, rate=r["rate"], solid_length=r["solid_length"], max_length=r["max_length"],
+                max_force=r["max_force"], max_stroke=r["max_stroke"],
+                free_length=r["free_length"])
+
+
+def _spring_path(p, design, per_turn=40):
+    """Centre line of the wire (n, 3), axis +Z from z = 0: the coil with its end coils, the
+    hooks of an extension spring or the legs of a torsion spring."""
+    kind, d, R, n = p["kind"], p["wire_d"], p["coil_d"] / 2.0, p["turns"]
+    dead = d * SPRING_DEAD_PITCH
+
+    def helix(turns, z_of):
+        count = max(8, int(round(per_turn * turns)))
+        angle = np.linspace(0.0, 2.0 * math.pi * turns, count + 1)
+        return np.stack([R * np.cos(angle), R * np.sin(angle), z_of(angle / (2.0 * math.pi))], axis=1)
+
+    if kind == "compression":
+        L0, ends = design["free_length"], p["ends"]
+        if ends == "open":
+            pitch = design["pitch"]
+            return helix(n, lambda t: 0.5 * d + pitch * t)
+        # one touching coil at each end, the active coils between them
+        z0 = 0.0 if ends == "ground" else 0.5 * d
+        rise = (L0 - 2.0 * z0 - 2.0 * dead) / n
+        if rise <= dead:
+            raise ValueError("The free length is too short for this number of turns.")
+
+        def z_of(t):
+            return z0 + np.where(t < 1.0, dead * t,
+                                 np.where(t < 1.0 + n, dead + rise * (t - 1.0),
+                                          dead + rise * n + dead * (t - 1.0 - n)))
+        return helix(n + 2.0, z_of)
+    body = helix(n, lambda t: 0.5 * d + dead * t)
+    if kind == "torsion":
+        leg = p["leg_length"]
+        if leg <= 0:
+            return body
+        steps = np.linspace(1.0, 0.0, 6)[:-1, None]
+        t0 = body[0] - body[1]; t0 /= np.linalg.norm(t0)
+        t1 = body[-1] - body[-2]; t1 /= np.linalg.norm(t1)
+        return np.vstack([body[0] + steps * leg * t0, body, body[-1] + steps[::-1] * leg * t1])
+
+    def hook(end, tangent, up):
+        """A crossover hook: from the coil over to the axis, then a loop in a plane through it."""
+        lift = up * 1.1 * d
+        centre_xy = np.zeros(2)
+        start = np.array([centre_xy[0], centre_xy[1], end[2]]) + np.array([0.0, 0.0, lift])
+        side = np.array([tangent[0], tangent[1], 0.0])
+        side /= np.linalg.norm(side)
+        s = np.linspace(0.0, 1.0, 14)[1:, None]
+        # cubic from the coil end (leaving along its tangent) to the axis (arriving along `side`)
+        reach = 1.2 * R
+        h00, h10 = 2 * s ** 3 - 3 * s ** 2 + 1, s ** 3 - 2 * s ** 2 + s
+        h01, h11 = -2 * s ** 3 + 3 * s ** 2, s ** 3 - s ** 2
+        cross = h00 * end + h10 * reach * tangent + h01 * start + h11 * reach * side
+        phi = np.linspace(0.0, 1.75 * math.pi, 40)[1:, None]
+        loop = start + R * np.sin(phi) * side + np.array([0.0, 0.0, up * R]) * (1.0 - np.cos(phi))
+        return np.vstack([cross, loop])
+    t_end = body[-1] - body[-2]; t_end /= np.linalg.norm(t_end)
+    t_start = body[0] - body[1]; t_start /= np.linalg.norm(t_start)
+    return np.vstack([hook(body[0], t_start, -1.0)[::-1], body, hook(body[-1], t_end, 1.0)])
+
+
+def tube_mesh(path, radius, sides=14):
+    """(vertices, triangles) of a round wire along a path (n, 3): a ring of `sides` points at
+    every path point (the rings turn as little as possible from one to the next), flat ends."""
+    path = np.asarray(path, float)
+    keep = np.concatenate([[True], np.linalg.norm(np.diff(path, axis=0), axis=1) > 1e-9])
+    path = path[keep]
+    tangent = np.gradient(path, axis=0)
+    tangent /= np.linalg.norm(tangent, axis=1)[:, None]
+    normal = np.cross(tangent[0], [0.0, 0.0, 1.0])
+    if np.linalg.norm(normal) < 1e-6:
+        normal = np.cross(tangent[0], [1.0, 0.0, 0.0])
+    normal /= np.linalg.norm(normal)
+    angle = np.linspace(0.0, 2.0 * math.pi, sides, endpoint=False)
+    rings = []
+    for k in range(len(path)):
+        normal = normal - (normal @ tangent[k]) * tangent[k]       # carried along the path
+        normal /= np.linalg.norm(normal)
+        binormal = np.cross(tangent[k], normal)
+        rings.append(path[k] + radius * (np.cos(angle)[:, None] * normal +
+                                         np.sin(angle)[:, None] * binormal))
+    vertices = np.vstack(rings + [path[:1], path[-1:]])
+    count = len(path)
+    triangles = []
+    for k in range(count - 1):
+        a, b = k * sides, (k + 1) * sides
+        for i in range(sides):
+            j = (i + 1) % sides
+            triangles += [(a + i, a + j, b + j), (a + i, b + j, b + i)]
+    first, last = count * sides, count * sides + 1
+    for i in range(sides):
+        j = (i + 1) % sides
+        triangles += [(first, j, i), (last, (count - 1) * sides + i, (count - 1) * sides + j)]
+    return vertices, triangles
+
+
+def spring_mesh(parameters):
+    """(vertices, triangles) of a spring in its own frame: axis +Z, a compression spring from
+    z = 0 to its free length (ground ends are cut flat there)."""
+    p = spring_parameters(parameters)
+    design = spring_design(p)
+    path = _spring_path(p, design)
+    vertices, triangles = tube_mesh(path, 0.5 * p["wire_d"])
+    if p["kind"] == "compression" and p["ends"] == "ground":
+        import manifold3d as m3
+        size = p["coil_d"] + 4.0 * p["wire_d"]
+        wire = m3.Manifold(m3.Mesh(np.asarray(vertices, np.float32), np.asarray(triangles, np.uint32)))
+        box = m3.Manifold.cube([size, size, design["free_length"]]).translate([-0.5 * size, -0.5 * size, 0.0])
+        mesh = (wire ^ box).to_mesh()
+        vertices = np.asarray(mesh.vert_properties)[:, :3].astype(float)
+        triangles = [tuple(int(i) for i in tri) for tri in np.asarray(mesh.tri_verts)]
+        if not len(triangles):
+            raise ValueError("The ground ends could not be cut (try 'Closed (not ground)').")
+    return np.asarray(vertices, float).tolist(), [tuple(int(i) for i in tri) for tri in triangles]
+
+
 # ── tolerance stack-up (Technical Drawing, Phase 5) ────────────────────────────
 def tol_dimension_deviations(nominal, tolerance, general="ISO 2768-m"):
     """(upper, lower) deviation in mm of a dimension: its own tolerance, else the general
@@ -30791,6 +31061,101 @@ class BearingDialog(QDialog):
         self.info.setText("\n".join(lines))
 
 
+class SpringDialog(QDialog):
+    """Spring tool: type, wire, coil and material of a round-wire coil spring, with its rate
+    and checks worked out from the geometry."""
+
+    def __init__(self, parent, parameters=None):
+        super().__init__(parent)
+        self.setWindowTitle("Spring")
+        p = spring_parameters(parameters)
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self.kind = QComboBox()
+        for key, text in SPRING_TYPES.items():
+            self.kind.addItem(text, key)
+        self.material = QComboBox()
+        for key, item in SPRING_MATERIALS.items():
+            self.material.addItem(item[0], key)
+
+        def spin(low, high, value, suffix, step, decimals=2):
+            box = QDoubleSpinBox()
+            box.setRange(low, high); box.setDecimals(decimals); box.setSingleStep(step)
+            box.setSuffix(suffix); box.setValue(value); box.setKeyboardTracking(False)
+            return box
+        self.wire = spin(0.05, 50.0, p["wire_d"], " mm", 0.1)
+        self.coil = spin(0.2, 1000.0, p["coil_d"], " mm", 1.0)
+        self.coil.setToolTip("Mean coil diameter: from wire centre to wire centre (outside "
+                             "diameter − wire diameter)")
+        self.turns = spin(1.0, 500.0, p["turns"], "", 1.0)
+        self.turns.setToolTip("Active turns (the coils that spring); closed ends add one coil each")
+        self.length = spin(0.1, 10000.0, p["free_length"], " mm", 1.0)
+        self.ends = QComboBox()
+        for key, text in SPRING_ENDS.items():
+            self.ends.addItem(text, key)
+        self.leg = spin(0.0, 1000.0, p["leg_length"], " mm", 1.0)
+        self.kind.setCurrentIndex(self.kind.findData(p["kind"]))
+        self.material.setCurrentIndex(self.material.findData(p["material"]))
+        self.ends.setCurrentIndex(self.ends.findData(p["ends"]))
+        self._length_label, self._ends_label, self._leg_label = \
+            QLabel("Free length:"), QLabel("Ends:"), QLabel("Leg length:")
+        form.addRow("Type:", self.kind)
+        form.addRow("Wire material:", self.material)
+        form.addRow("Wire diameter d:", self.wire)
+        form.addRow("Coil diameter D:", self.coil)
+        form.addRow("Active turns n:", self.turns)
+        form.addRow(self._length_label, self.length)
+        form.addRow(self._ends_label, self.ends)
+        form.addRow(self._leg_label, self.leg)
+        layout.addLayout(form)
+        self.info = QLabel()
+        self.info.setTextFormat(Qt.PlainText)
+        self.info.setWordWrap(True)
+        self.info.setMinimumWidth(470)
+        layout.addWidget(self.info)
+        note = QLabel("Strength values are typical for cold-drawn wire and a load that does not "
+                      "change; check them against the wire's data sheet. Fatigue is not checked.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color:#aab2bd;")
+        layout.addWidget(note)
+        self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.buttons.button(QDialogButtonBox.Ok).setText("Insert")
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        layout.addWidget(self.buttons)
+        for box in (self.kind, self.material, self.ends):
+            box.currentIndexChanged.connect(self._update)
+        for box in (self.wire, self.coil, self.turns, self.length, self.leg):
+            box.valueChanged.connect(self._update)
+        _style_dialog_widgets(self)
+        self._update()
+
+    def parameters(self):
+        return spring_parameters({
+            "kind": self.kind.currentData(), "material": self.material.currentData(),
+            "wire_d": self.wire.value(), "coil_d": self.coil.value(), "turns": self.turns.value(),
+            "free_length": self.length.value(), "ends": self.ends.currentData(),
+            "leg_length": self.leg.value()})
+
+    def _update(self, *_):
+        kind = self.kind.currentData()
+        for widgets, show in (((self._length_label, self.length, self._ends_label, self.ends),
+                               kind == "compression"),
+                              ((self._leg_label, self.leg), kind == "torsion")):
+            for widget in widgets:
+                widget.setVisible(show)
+        p = self.parameters()
+        try:
+            design = spring_design(p)
+        except ValueError as ex:
+            self.info.setText(f"⚠ {ex}")
+            self.buttons.button(QDialogButtonBox.Ok).setEnabled(False)
+            return
+        self.buttons.button(QDialogButtonBox.Ok).setEnabled(True)
+        self.info.setText("\n".join(spring_text(p, design) + [""] +
+                                    [f"⚠ {text}" for text in design["warnings"]]).rstrip())
+
+
 class StackupDialog(QDialog):
     """Tolerance stack-up (Phase 5): a chain of dimensions of the sheet (or typed in) with a sign
     each; worst-case and statistical (RSS) totals of the gap and the check against its limits.
@@ -38849,6 +39214,11 @@ class MainWindow(QMainWindow):
                                  "Bearing", self, triggered=self._create_bearing,
                                  toolTip="Bearing - Insert a standard ball, needle or plain bearing; "
                                          "shows its shaft / housing seats (fits, shoulders)")
+        self.act_spring=QAction(QIcon(os.path.join(icon_dir, "spring.png")),
+                                "Spring", self, triggered=self._create_spring,
+                                toolTip="Spring - Generate a compression, extension or torsion "
+                                        "spring from wire and coil diameter, turns and length; "
+                                        "shows its rate, solid height and stress")
         self.act_extrude=QAction(QIcon(os.path.join(icon_dir, "extrusion.png")), "Extrusion", self,
                                  triggered=self._open_extrude_panel,
                                  toolTip="Extrusion — Extrude the selected sketch")
@@ -38885,7 +39255,7 @@ class MainWindow(QMainWindow):
                                  checkable=True,toggled=self._set_measure_mode,
                                  toolTip="Measurement — Click edges and corners to measure")
         tb2.addAction(self.act_gear); tb2.addAction(self.act_thread); tb2.addAction(self.act_pump)
-        tb2.addAction(self.act_bearing)
+        tb2.addAction(self.act_bearing); tb2.addAction(self.act_spring)
         tb2.addAction(self.act_measure)
         tb2.addSeparator()
         view_actions = (
@@ -40788,7 +41158,7 @@ class MainWindow(QMainWindow):
         self.act_new_sketch.setVisible(not in_sk); self.act_extrude.setVisible(not in_sk)
         self.act_surface.setVisible(not in_sk); self.act_gear.setVisible(not in_sk)
         self.act_cut_surface.setVisible(not in_sk)
-        self.act_thread.setVisible(not in_sk); self.act_pump.setVisible(not in_sk); self.act_bearing.setVisible(not in_sk)
+        self.act_thread.setVisible(not in_sk); self.act_pump.setVisible(not in_sk); self.act_bearing.setVisible(not in_sk); self.act_spring.setVisible(not in_sk)
         self.act_ring.setVisible(not in_sk)
         self.act_bridge.setVisible(not in_sk)
         self.act_chamfer.setVisible(not in_sk); self.act_fillet.setVisible(not in_sk)
@@ -40807,7 +41177,7 @@ class MainWindow(QMainWindow):
         self.act_new_sketch.setEnabled(mode==MODE_NORMAL)
         self.act_surface.setEnabled(mode==MODE_NORMAL); self.act_gear.setEnabled(mode==MODE_NORMAL)
         self.act_cut_surface.setEnabled(mode==MODE_NORMAL)
-        self.act_thread.setEnabled(mode==MODE_NORMAL); self.act_pump.setEnabled(mode==MODE_NORMAL); self.act_bearing.setEnabled(mode==MODE_NORMAL)
+        self.act_thread.setEnabled(mode==MODE_NORMAL); self.act_pump.setEnabled(mode==MODE_NORMAL); self.act_bearing.setEnabled(mode==MODE_NORMAL); self.act_spring.setEnabled(mode==MODE_NORMAL)
         self.act_extrude.setEnabled(mode==MODE_NORMAL)
         self.act_ring.setEnabled(mode==MODE_NORMAL)
         self.act_bridge.setEnabled(mode==MODE_NORMAL)
@@ -42040,6 +42410,49 @@ class MainWindow(QMainWindow):
         seat = bearing_seat(bearing, bearing["load_case"])
         self._st(f"{name}: shaft Ø{bearing['d']:g} {seat['shaft']}, housing Ø{bearing['D']:g} "
                  f"{seat['housing']} · move it into place with the placement fields or in the assembly")
+
+    def _create_spring(self, _checked=False):
+        """Spring tool: a compression, extension or torsion spring as a part of its own at the
+        origin (axis +Z). It carries its data ("spring": parameters, rate, free and solid
+        length), which a spring of a motion study can take over."""
+        if self._busy():
+            return
+        dialog = SpringDialog(self, getattr(self, "_last_spring", None))
+        if dialog.exec_() != QDialog.Accepted:
+            return
+        parameters = dialog.parameters()
+        try:
+            data = spring_data(parameters)
+            vertices, triangles = spring_mesh(parameters)
+        except Exception as ex:                       # (manifold3d missing or failing)
+            QMessageBox.critical(self, "Spring", f"The spring could not be built:\n{ex}")
+            return
+        self._last_spring = parameters
+        names = {o["name"] for o in self.state["objects"]}
+        stem = (f"{SPRING_TYPES[data['kind']].split(' (')[0]} {data['wire_d']:g}×"
+                f"{data['coil_d'] + data['wire_d']:g}")
+        name, suffix = stem, 2
+        while name in names:
+            name = f"{stem} ({suffix})"; suffix += 1
+        entry = {
+            "type": "imported", "name": name, "tree_item": None, "parent": None,
+            "visible": True, "opacity": 1.0, "color": (0.72, 0.74, 0.78),
+            "position": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0],
+            "mesh_vertices": vertices, "triangles": triangles, "faces": _mesh_face_records([], triangles),
+            "mesh_faces": [], "source_format": "spring", "fixed_position": False,
+            "solid": (list(vertices), triangles),
+            "material": "Bronze" if data["material"] == "bronze" else "Steel",
+            "spring": data,
+        }
+        self._cache_normals(entry)
+        self.state["objects"].append(entry)
+        self.state["selected"] = entry
+        self._rebuild_tree()
+        self._mark_dirty()
+        self.view3d.update()
+        rate = f"{data['rate']:.4g} N·mm/°" if data["kind"] == "torsion" else f"{data['rate']:.4g} N/mm"
+        self._st(f"{name}: rate {rate} · in the assembly's Motion mode a spring can take over "
+                 "these values (Values of)")
 
     def _new_pump_preview_part(self, role):
         """Temporary profile sketch and extrusion of one pump part, filled by the preview."""
@@ -50457,6 +50870,11 @@ class MainWindow(QMainWindow):
                 if isinstance(od.get("bearing"), dict) and bearing_find(od["bearing"].get("name")):
                     e["bearing"] = dict(bearing_find(od["bearing"]["name"]),
                                         load_case=od["bearing"].get("load_case", "inner_normal"))
+                if isinstance(od.get("spring"), dict):
+                    try:
+                        e["spring"] = spring_data(od["spring"])
+                    except ValueError:
+                        pass
                 if e["source_format"] == "bridge":
                     e["base"] = (world_vertices, triangles, face_records)
                 self._cache_normals(e)
@@ -50602,6 +51020,8 @@ class MainWindow(QMainWindow):
                     d["gear_parameters"]=dict(o["gear_parameters"])
                 if o.get("bearing"):
                     d["bearing"]=dict(o["bearing"])
+                if o.get("spring"):
+                    d["spring"]=dict(o["spring"])
             else:
                 d["height"]=o.get("height", 20.0); d["opacity"]=o.get("opacity", 1.0)
                 d["direction"]=o.get("direction", "one"); d["cut"]=bool(o.get("cut", False)); d["through"]=bool(o.get("through", False))

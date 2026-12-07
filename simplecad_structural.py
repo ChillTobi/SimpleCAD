@@ -24,7 +24,8 @@ of the Thermal window (simplecad_simulation.py loads this file; it has no window
   * supports (fixed, sliding / roller, pinned on a round face, prescribed displacement) remove
     the constrained directions of their nodes exactly (a prescribed displacement moves them by
     its value); loads: force, pressure, torque on faces, remote loads (a force and moment at a
-    point, spread over faces by an RBE3-style coupling), rotation (centrifugal load about the
+    point, spread over faces by an RBE3-style coupling, or with a rigid connection: the
+    face nodes share the six unknowns of the point), rotation (centrifugal load about the
     axis of the picked faces), gravity, thermal expansion (uniform temperature, or the
     temperatures of a Conduction run).
   * bolts: a beam between the couplings of the two ends of the hole (no extra unknowns: the
@@ -820,9 +821,13 @@ def _ties(model, jobs, size, supported):
     return slaves
 
 
-def _reduction(model, constraints, slaves):
+def _reduction(model, constraints, slaves, rigid=()):
     """Sparse T (3 n_nodes × n_reduced) with u = T q: tied nodes follow their masters, supported
-    nodes keep only their free directions."""
+    nodes keep only their free directions. `rigid`: [{"nodes", "point"}], sets of nodes that
+    move as one rigid body: each set shares six unknowns, the translation of its point and the
+    rotation about it (nodes that are tied or supported keep that instead; "columns" is set to
+    the first of the six, "count" to the nodes that follow). Also returns R, R_coarse (R with
+    the rigid columns as their least-squares inverse, for the coarse space) and the ties W."""
     import scipy.sparse as sp
     n = model.n_nodes
     rows, cols, vals = list(range(n)), list(range(n)), [1.0] * n
@@ -850,8 +855,29 @@ def _reduction(model, constraints, slaves):
     # supports: free directions of the independent nodes
     r_rows, r_cols, r_vals, column = [], [], [], 0
     free_bases = {}
+    in_rigid = np.zeros(n, bool)
+    blocks = []                                 # (rows, first column, B, B (BᵀB)⁻¹) of rigid sets
+    for entry in rigid:
+        mine = np.array([int(k) for k in entry["nodes"] if not is_slave[k] and not in_rigid[k]
+                         and int(k) not in constraints], np.int64)
+        entry["columns"], entry["count"] = column, len(mine)
+        if len(mine) < 3:
+            entry["columns"] = None
+            continue
+        in_rigid[mine] = True
+        B = np.zeros((3 * len(mine), 6))        # u = t + θ × r
+        for c in range(3):
+            B[c::3, c] = 1.0
+        B[:, 3:] = -_skew(model.nodes[mine] - np.asarray(entry["point"], float)).reshape(-1, 3)
+        dofs = (3 * mine[:, None] + np.arange(3)).ravel()
+        blocks.append((dofs, column, B, B @ np.linalg.pinv(B.T @ B)))
+        r_rows += list(np.repeat(dofs, 6)); r_cols += list(np.tile(column + np.arange(6), len(dofs)))
+        r_vals += list(B.ravel())
+        column += 6
     for node in independent:
         node = int(node)
+        if in_rigid[node]:
+            continue
         vectors = constraints.get(node)
         if vectors is None:
             basis = np.eye(3)
@@ -864,8 +890,14 @@ def _reduction(model, constraints, slaves):
                     r_rows.append(3 * node + c); r_cols.append(column); r_vals.append(direction[c])
             column += 1
     R = sp.csr_matrix((r_vals, (r_rows, r_cols)), shape=(3 * n, column))
+    R_coarse = R
+    if blocks:
+        R_coarse = R.tolil()
+        for dofs, first, _B, B_inverse in blocks:
+            R_coarse[np.ix_(dofs, first + np.arange(6))] = B_inverse
+        R_coarse = R_coarse.tocsr()
     W3 = sp.kron(W, sp.identity(3, format="csr"), format="csr")
-    return (W3 @ R).tocsr(), R, W3
+    return (W3 @ R).tocsr(), R, R_coarse, W3
 
 
 def _skew(v):
@@ -1532,7 +1564,7 @@ def solve_structural(jobs, settings, progress=None, cancelled=None, conditions=(
 
     constraints, supported, support_entries = {}, set(), []
     constraint_values = {}                  # node → value along each of its constraint vectors
-    load_entries, bolts = [], []
+    load_entries, bolts, rigid_sets = [], [], []
     n_local = 3 if order == 1 else 6
     L_q, w_q = _TRI_QUAD
     N_q = _tri_shape(L_q, order)                                  # (q, n_local)
@@ -1616,6 +1648,12 @@ def solve_structural(jobs, settings, progress=None, cancelled=None, conditions=(
                 np.add.at(f, 3 * coupling["nodes"] + c, nodal[:, c])
             entry.update(resultant=nodal.sum(0), point=point, moment=M / 1000.0,
                          centre=coupling["centre"])
+            if condition.get("remote_rigid"):
+                # rigid: the faces keep their shape and follow the point (six shared unknowns
+                # in the reduction); any loads with this resultant and moment then act alike
+                rigid_sets.append({"nodes": np.unique(model.facet_nodes[facets]), "point": point,
+                                   "entry": entry,
+                                   "bodies": [int(b) for b in np.unique(model.facet_body[facets])]})
             load_entries.append(entry)
             continue
         if kind == "rotation":
@@ -1749,9 +1787,23 @@ def solve_structural(jobs, settings, progress=None, cancelled=None, conditions=(
         by_pair = {frozenset(p[3]): contact_names[separating[frozenset(p[3])][1]] for p in contact_points}
         E_body = [m["E"] for m in mech]
         contact = _contact_set(model, contact_points, by_pair, E_body, size)
-    T_red, R_support, W_ties = _reduction(model, constraints, slaves)
+    T_red, _R_support, R_support, W_ties = _reduction(model, constraints, slaves, rigid_sets)
+    for item in rigid_sets:
+        if item["columns"] is None:
+            messages.append(f"Remote load '{item['entry']['name']}': its faces are held by a "
+                            "support or bonded to another part, so the rigid connection is left "
+                            "out (the load acts as a deformable one).")
+        else:
+            item["entry"]["rigid"] = True
+            item["entry"]["rigid_nodes"] = item["nodes"]
+            if item["count"] < len(item["nodes"]):
+                messages.append(f"Remote load '{item['entry']['name']}': {len(item['nodes']) - item['count']} "
+                                "of its nodes are held by a support or bonded to another part "
+                                "and stay with that; the others move rigidly with the point.")
     links = [link for bolt in bolts for link in bolt["links"]] + \
-        list({tuple(p[3]) for p in contact_points})
+        list({tuple(p[3]) for p in contact_points}) + \
+        [pair for item in rigid_sets if item["columns"] is not None
+         for pair in zip(item["bodies"], item["bodies"][1:])]
     groups = _groups(model, jobs, slaves, links)
     held = {model.vertex_body[n] if n < model.nv else None for n in supported}
     loose = [g for g in groups if not any(b in held for b in g)]
@@ -2181,6 +2233,17 @@ def solve_structural(jobs, settings, progress=None, cancelled=None, conditions=(
                            f"{entry['area_mm2']:.4g} mm²): resultant {_vector_text(F)} N" +
                            (f", moment {_vector_text(entry['moment'])} N·m at "
                             f"{_vector_text(entry['point'])} mm" if entry["kind"] == "remote" else ""))
+            if entry.get("rigid"):
+                # the motion of the point: the rigid motion that fits its faces
+                mine = entry.pop("rigid_nodes")
+                B = np.zeros((3 * len(mine), 6))
+                for c in range(3):
+                    B[c::3, c] = 1.0
+                B[:, 3:] = -_skew(nodes[mine] - entry["point"]).reshape(-1, 3)
+                motion = np.linalg.lstsq(B, u.reshape(-1, 3)[mine].ravel(), rcond=None)[0]
+                entry["point_move"], entry["point_turn"] = motion[:3], np.degrees(motion[3:])
+                summary[-1] += (f"; rigid connection: the point moves by {_vector_text(motion[:3])} "
+                                f"mm and turns by {_vector_text(np.degrees(motion[3:]))}°")
         for bolt in bolt_results:
             summary.append(f"Bolt '{bolt['name']}' ({bolt['size']} {bolt['grade']}, clamped "
                            f"{bolt['clamp']:.3g} mm): preload {bolt['preload']:.4g} N "

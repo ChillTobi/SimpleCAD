@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+.settings
+simplecad_debug.txt
+simplecad_error.txt

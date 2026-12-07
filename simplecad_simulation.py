@@ -64,7 +64,8 @@ board); the results give their junction temperatures.
 Results: temperature map, section view (movable plane; cut faces in temperature colours, in
 airflow results the air temperature or speed with velocity arrows), probes, streamlines, and
 the heat balance of every run. Parameter sweeps run the study for several values of one
-parameter and compare the temperatures. Export: PDF report, CSV tables, image of the view, and
+parameter and compare the temperatures (Structural: stresses, displacements and safety
+factors, or the natural frequencies). Export: PDF report, CSV tables, image of the view, and
 the whole result for ParaView (VTU; a transient run as a .pvd time series).
 Units in the window: mm, W, degrees Celsius; the solvers work in SI units.
 """
@@ -88,7 +89,7 @@ import ctypes
 import SimpleCAD as cad        # the running application (SimpleCAD.load_addon registers it)
 
 ADDON_TITLE = "Simulation"
-ADDON_VERSION = "2.8"           # add-on release, shown in SimpleCAD's Help → About
+ADDON_VERSION = "2.9"           # add-on release, shown in SimpleCAD's Help → About
 THERMAL_FORMAT = "simplecad-thermal-study"
 THERMAL_EXTENSION = ".thml"
 THERMAL_DEFAULT_NAME = "Untitled"
@@ -902,6 +903,7 @@ STRUCTURAL_CONTACT_KINDS = {"bonded": "Bonded", "separating_friction": "Separati
                             "separating_rough": "Separating, no sliding"}
 OPEN_CONTACT_RGB = (1.0, 0.3, 0.95)     # dots where a separating contact has opened
 SLIP_CONTACT_RGB = (1.0, 0.62, 0.1)     # dots where a contact with friction slips
+BUILD_DIRECTION_RGB = (0.95, 0.8, 0.25)  # arrow along the build direction of a 3D-printed body
 TIM_PRESETS = (                       # (name, thickness mm, k W/(m·K)), typical datasheet values
     ("Thermal paste", 0.05, 1.0),
     ("Thermal pad", 0.5, 3.0),
@@ -1166,8 +1168,9 @@ CONDITION_HINTS = {
                     "holds them like a support; the results give the force it takes.",
     "remote": "A force and a moment at a point, e.g. a lever, a hanging load on an arm or a shaft "
               "end beyond the part. They are spread over the faces so that the total force and "
-              "moment are exactly these; the faces stay free to deform. Moments in N·m about "
-              "world X, Y and Z (right-hand rule).",
+              "moment are exactly these; the faces stay free to deform, or with 'Rigid connection' "
+              "keep their shape and move with the point like a stiff bracket. Moments in N·m "
+              "about world X, Y and Z (right-hand rule).",
     "rotation": "The whole parts of the picked faces spin at this speed: each part is pulled outwards "
                 "by its own mass (centrifugal load), e.g. an impeller or a fan wheel. The axis is the "
                 "axis of the picked faces: pick the bore or shaft face of each turning part.",
@@ -1202,6 +1205,7 @@ def condition_new(kind, name):
             # remote load: force N, moment N·m (world axes) at a point (world mm)
             "remote_f": [0.0, 0.0, -100.0], "remote_m": [0.0, 0.0, 0.0],
             "remote_at_centre": True, "remote_point": [0.0, 0.0, 0.0],
+            "remote_rigid": False,          # the faces keep their shape and follow the point
             "rpm": 3000.0,                                          # rotation
             "bolt_size": "M6", "bolt_grade": "8.8", "preload_auto": True, "preload_n": 10000.0}
 
@@ -1224,6 +1228,7 @@ def condition_settings(data):
             condition[key] = [float(v) for v in values]
     for key in ("ux_on", "uy_on", "uz_on", "remote_at_centre", "preload_auto"):
         condition[key] = bool(data.get(key, True))
+    condition["remote_rigid"] = bool(data.get("remote_rigid", False))
     if data.get("bolt_size") in BOLT_SIZES:
         condition["bolt_size"] = data["bolt_size"]
     if data.get("bolt_grade") in BOLT_GRADES:
@@ -8638,8 +8643,11 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
 
 # ── parameter sweeps ──────────────────────────────────────────────────────────
 # A sweep runs the study once per value of one parameter (the study itself stays unchanged)
-# and collects the temperatures of every body and probe; each run's result can be shown.
-SWEEP_PARAMETERS = {   # kind: (title, unit, target: "body" | "part" | "flux" | "contact" | "fan" | None)
+# and collects the temperatures of every body and probe (Structural studies: the highest
+# stress, the largest displacement and the safety factor of every body, or the natural
+# frequencies); each run's result can be shown.
+SWEEP_PARAMETERS = {   # kind: (title, unit, target: "body" | "part" | "flux" | "contact" | "fan" |
+    #                          "load" | "printed" | None)
     "power": ("Power of a body", "W", "body"),
     "material": ("Material of a body", "", "body"),
     "emissivity": ("Emissivity of a body", "", "body"),
@@ -8654,8 +8662,78 @@ SWEEP_PARAMETERS = {   # kind: (title, unit, target: "body" | "part" | "flux" | 
     "coolant_inlet": ("Inlet temperature of a coolant channel", "°C", "coolant"),
     "inlet_speed": ("Inlet speed (airflow)", "m/s", None),
     "cell": ("Cell size (mesh study)", "mm", None),
+    # Structural studies
+    "load": ("Size of a load", "", "load"),
+    "infill": ("Infill of a 3D-printed body", "%", "printed"),
+    "walls": ("Walls of a 3D-printed body", "", "printed"),
+    "expansion_c": ("Temperature (thermal expansion)", "°C", None),
+    "element": ("Element size (mesh study)", "mm", None),
 }
 SWEEP_MAX_RUNS = 50
+# the parameters offered for a Structural study (the others belong to the Thermal solvers)
+STRUCTURAL_SWEEPS = ("load", "material", "position", "infill", "walls", "expansion_c", "element")
+SWEEP_LOAD_KINDS = ("force", "pressure", "torque", "remote", "rotation", "displacement", "bolt")
+# what a Structural sweep can chart over the parameter
+SWEEP_QUANTITIES = {"vm": ("Highest von Mises stress", "MPa"), "disp": ("Largest displacement", "mm"),
+                    "safety": ("Lowest safety factor", "")}
+
+
+def sweep_modes(kind):
+    """The solvers a sweep parameter belongs to: 'structural', 'thermal' or both."""
+    if kind in ("material", "position"):
+        return ("structural", "thermal")
+    return ("structural",) if kind in STRUCTURAL_SWEEPS else ("thermal",)
+
+
+def sweep_load(condition):
+    """(size, unit) of a structural load for a sweep: the length of a force, remote force (a
+    pure remote moment: its length in N·m) or prescribed displacement, else its one value."""
+    kind = condition["kind"]
+    if kind == "force":
+        return float(np.linalg.norm([condition["fx"], condition["fy"], condition["fz"]])), "N"
+    if kind == "pressure":
+        return condition["pressure_mpa"], "MPa"
+    if kind == "torque":
+        return condition["torque_nm"], "N·m"
+    if kind == "remote":
+        force = float(np.linalg.norm(condition["remote_f"]))
+        return (force, "N") if force > 0 else (float(np.linalg.norm(condition["remote_m"])), "N·m")
+    if kind == "rotation":
+        return condition["rpm"], "rpm"
+    if kind == "displacement":
+        return float(np.linalg.norm([condition[key] for key in ("ux", "uy", "uz")
+                                     if condition[key + "_on"]])), "mm"
+    if kind == "bolt":
+        return condition["preload_n"], "N"
+    return 0.0, ""
+
+
+def sweep_load_set(condition, value):
+    """Set the size of a structural load: vectors keep their direction (a remote load keeps
+    the ratio of force and moment)."""
+    kind, value = condition["kind"], float(value)
+    current = sweep_load(condition)[0]
+    if kind in ("force", "remote", "displacement") and current <= 0:
+        raise ThermalError(f"'{condition['name']}' is zero: it has no direction a sweep could "
+                           "scale. Give it a value first.")
+    if kind == "force":
+        for key in ("fx", "fy", "fz"):
+            condition[key] *= value / current
+    elif kind == "pressure":
+        condition["pressure_mpa"] = value
+    elif kind == "torque":
+        condition["torque_nm"] = value
+    elif kind == "remote":
+        for key in ("remote_f", "remote_m"):
+            condition[key] = [v * value / current for v in condition[key]]
+    elif kind == "rotation":
+        condition["rpm"] = max(0.0, value)
+    elif kind == "displacement":
+        for key in ("ux", "uy", "uz"):
+            condition[key] *= value / current
+    elif kind == "bolt":
+        condition["preload_auto"] = False
+        condition["preload_n"] = max(0.0, value)
 
 
 def sweep_new(kind="power"):
@@ -8711,6 +8789,10 @@ def sweep_unit(study, sweep):
     if kind == "contact":
         contact = next((c for c in study.get("contacts", []) if c["name"] == sweep["target"]), None)
         return "mm" if contact is not None and contact["kind"] == "layer" else "K·cm²/W"
+    if kind == "load":
+        condition = next((c for c in study.get("conditions", []) if c["name"] == sweep["target"] and
+                          c["kind"] in SWEEP_LOAD_KINDS), None)
+        return "" if condition is None else sweep_load(condition)[1]
     return SWEEP_PARAMETERS[kind][1]
 
 
@@ -8728,7 +8810,8 @@ def sweep_title(study, sweep):
               "flux": f"Heat flux '{name}'", "fan_flow": f"Volume flow of {name}",
               "coolant_flow": f"Flow rate of '{name}'", "coolant_inlet": f"Inlet temperature of '{name}'",
               "contact": f"Contact '{name}' " + ("thickness" if sweep_unit(study, sweep) == "mm"
-                                                  else "resistance")}
+                                                  else "resistance"),
+              "load": f"Load '{name}'", "infill": f"Infill of {name}", "walls": f"Walls of {name}"}
     title = titles.get(kind, SWEEP_PARAMETERS[kind][0])
     unit = sweep_unit(study, sweep)
     return title + (f" ({unit})" if unit else "")
@@ -8757,7 +8840,19 @@ def sweep_apply(study, sweep, value):
             settings["convection"] = "fixed"
     elif kind == "cell":
         settings["flow_cell_mm" if settings["mode"] == "airflow" else "cell_mm"] = max(1e-3, float(value))
-    elif kind in ("power", "material", "emissivity", "setpoint"):
+    elif kind == "element":
+        settings["struct_mesh_mm"] = max(1e-3, float(value))
+    elif kind == "expansion_c":
+        settings["struct_thermal"] = "uniform"
+        settings["struct_uniform_c"] = float(value)
+    elif kind == "load":
+        condition = next((c for c in copy_["conditions"] if c["name"] == target and
+                          c["kind"] in SWEEP_LOAD_KINDS), None)
+        if condition is None:
+            raise ThermalError(f"The load '{target}' is not in the study (any more).")
+        condition["enabled"] = True
+        sweep_load_set(condition, value)
+    elif kind in ("power", "material", "emissivity", "setpoint", "infill", "walls"):
         if not isinstance(target, list):
             raise ThermalError("Choose the body whose value the sweep changes.")
         part = component(target[0])
@@ -8772,6 +8867,12 @@ def sweep_apply(study, sweep, value):
             body["material"] = str(value)
         elif kind == "emissivity":
             body["emissivity"] = min(1.0, max(0.0, float(value)))
+        elif kind in ("infill", "walls"):
+            printed = print_settings(body.get("print"))
+            if printed is None:
+                raise ThermalError(f"'{target[0]}' is not marked as 3D-printed (any more).")
+            printed[kind] = float(value)
+            body["print"] = print_settings(printed)
         else:
             if body.get("thermostat") is None:
                 raise ThermalError(f"'{target[0]}' has no thermostat whose setpoint could change.")
@@ -8948,9 +9049,11 @@ def run_sweep(study, sweep, progress=None, cancelled=None):
     values = list(sweep["values"])
     if not values:
         raise ThermalError("The sweep has no values.")
-    if study["settings"]["mode"] == "structural":
-        raise ThermalError("Parameter sweeps work for Thermal studies so far (Conduction or "
-                           "Airflow solver).")
+    structural = study["settings"]["mode"] == "structural"
+    if ("structural" if structural else "thermal") not in sweep_modes(sweep["parameter"]):
+        raise ThermalError(f"'{SWEEP_PARAMETERS[sweep['parameter']][0]}' is a parameter of "
+                           f"{'Thermal' if structural else 'Structural'} studies: choose another "
+                           "one, or change the solver.")
     runs = []
     budget = VOLUME_FRAME_BUDGET / max(len(values), 1)
     for number, value in enumerate(values):
@@ -8970,6 +9073,21 @@ def run_sweep(study, sweep, progress=None, cancelled=None):
             result = solve_study(variant, run_progress, cancelled)
         except ThermalError as ex:
             run["error"] = str(ex)
+            runs.append(run)
+            continue
+        if result.get("mode") == "structural":
+            modal = result["analysis"] == "modal"
+            if modal:
+                run["frequencies"] = [float(f) for f in result["frequencies"]]
+            for body in result["bodies"]:
+                run["bodies"][body["name"]] = {"vm": body["vm_max"], "disp": body["disp_max"],
+                                               "safety": body["safety"]}
+            for probe in ([] if modal else variant.get("probes", [])):
+                point = probe_world_point(variant, probe)
+                if point is not None and probe.get("component") is not None:
+                    stress, moved = structural_point(result, point)
+                    run["probes"][probe["name"]] = {"vm": stress, "disp": float(np.linalg.norm(moved))}
+            run["result"] = result
             runs.append(run)
             continue
         transient = result["analysis"] == "transient"
@@ -8998,12 +9116,44 @@ def run_sweep(study, sweep, progress=None, cancelled=None):
         run["result"] = result
         runs.append(run)
     return {"sweep": copy.deepcopy(sweep), "title": sweep_title(study, sweep),
-            "unit": sweep_unit(study, sweep), "runs": runs}
+            "unit": sweep_unit(study, sweep), "runs": runs,
+            "structural": None if not structural else study["settings"]["struct_analysis"]}
+
+
+def _structural_sweep_table(sweep_result, bodies, probes):
+    """Columns and rows of a Structural sweep: per body the highest von Mises stress, the
+    largest displacement and the lowest safety factor (probes: stress and displacement), or
+    the natural frequencies."""
+    runs = sweep_result["runs"]
+    if sweep_result["structural"] == "modal":
+        count = max([len(run.get("frequencies", ())) for run in runs] + [0])
+        columns = [sweep_result["title"]] + [f"Mode {k + 1} Hz" for k in range(count)]
+        rows = [[run["text"]] + [f"{run['frequencies'][k]:.5g}" if k < len(run.get("frequencies", ()))
+                                 else "—" for k in range(count)] for run in runs]
+        return columns, rows
+    columns = [sweep_result["title"]]
+    for name in bodies:
+        columns += [f"{name} max MPa", f"{name} max mm", f"{name} safety"]
+    for name in probes:
+        columns += [f"◉ {name} MPa", f"◉ {name} mm"]
+    rows = []
+    for run in runs:
+        row = [run["text"]]
+        for name in bodies:
+            entry = run["bodies"].get(name, {})
+            row += ["—" if entry.get(key) is None else f"{entry[key]:.4g}"
+                    for key in ("vm", "disp", "safety")]
+        for name in probes:
+            entry = run["probes"].get(name, {})
+            row += ["—" if entry.get(key) is None else f"{entry[key]:.4g}" for key in ("vm", "disp")]
+        rows.append(row)
+    return columns, rows
 
 
 def sweep_table(sweep_result, transient=None):
     """(column titles, rows of texts) of a sweep result: the value, then the maximum (peak in
-    transient runs) of every body and every probe."""
+    transient runs) of every body and every probe. A Structural sweep: stress, displacement
+    and safety factor of every body, or the natural frequencies."""
     runs = sweep_result["runs"]
     bodies, probes = [], []
     for run in runs:
@@ -9013,6 +9163,9 @@ def sweep_table(sweep_result, transient=None):
         for name in run["probes"]:
             if name not in probes:
                 probes.append(name)
+    if sweep_result.get("structural"):
+        columns, rows = _structural_sweep_table(sweep_result, bodies, probes)
+        return columns, rows, bodies, probes
     if transient is None:
         transient = any(run["result"] is not None and run["result"]["analysis"] == "transient"
                         for run in runs)
@@ -9035,9 +9188,10 @@ def sweep_table(sweep_result, transient=None):
     return columns, rows, bodies, probes
 
 
-def sweep_plot_data(sweep_result, max_curves=10):
+def sweep_plot_data(sweep_result, max_curves=10, quantity="vm"):
     """(x values, curves [(name, values)], x labels or None, run order) for a chart of a sweep:
-    the maximum (transient: the peak) of every body and the probes over the parameter."""
+    the maximum (transient: the peak) of every body and the probes over the parameter. A
+    Structural sweep: `quantity` of SWEEP_QUANTITIES per body, or the natural frequencies."""
     runs = sweep_result["runs"]
     transient = any(r["result"] is not None and r["result"]["analysis"] == "transient" for r in runs)
     _columns, _rows, bodies, probes = sweep_table(sweep_result, transient)
@@ -9046,6 +9200,23 @@ def sweep_plot_data(sweep_result, max_curves=10):
     xs = np.arange(len(runs), dtype=float) if categorical else \
         np.array([float(run["value"]) for run in runs])
     order = sorted(range(len(runs)), key=lambda i: xs[i])
+    labels = [runs[i]["text"] for i in order] if categorical or len(runs) <= 12 else None
+    if sweep_result.get("structural"):
+        def series(pick):
+            values = [pick(runs[i]) if i in good else None for i in order]
+            return np.array([np.nan if v is None else v for v in values], float)
+        if sweep_result["structural"] == "modal":
+            count = max([len(run.get("frequencies", ())) for run in runs] + [0])
+            curves = [(f"Mode {k + 1}", series(lambda run, k=k: run["frequencies"][k]
+                                               if k < len(run.get("frequencies", ())) else None))
+                      for k in range(min(count, max_curves))]
+        else:
+            shown = probes[:max_curves // 2] if quantity != "safety" else []
+            curves = [(f"◉ {name}", series(lambda run, name=name: run["probes"].get(name, {}).get(quantity)))
+                      for name in shown]
+            curves += [(name, series(lambda run, name=name: run["bodies"].get(name, {}).get(quantity)))
+                       for name in bodies[:max_curves - len(curves)]]
+        return xs[order], curves, labels, order
     key = "peak" if transient else "max"
     curves = []
     for name in probes[:max_curves // 2]:
@@ -9055,7 +9226,6 @@ def sweep_plot_data(sweep_result, max_curves=10):
     for name in bodies[:max_curves - len(curves)]:
         values = [runs[i]["bodies"].get(name, {}).get(key) if i in good else None for i in order]
         curves.append((name, np.array([np.nan if v is None else v for v in values], float)))
-    labels = [runs[i]["text"] for i in order] if categorical or len(runs) <= 12 else None
     return xs[order], curves, labels, order
 
 
@@ -11314,12 +11484,17 @@ class SweepDialog(QDialog):
         self._study = study
         self._loading = False
         form = QFormLayout(self)
+        structural = study["settings"]["mode"] == "structural"
         form.addRow(_hint("Runs the study once for every value of one parameter (the study itself "
-                          "stays unchanged) and compares the temperatures of all bodies and "
-                          "probes. Each run can be shown afterwards."))
+                          "stays unchanged) and compares " +
+                          ("the stress, displacement and safety factor of all bodies (natural "
+                           "frequencies: the frequencies)" if structural else
+                           "the temperatures of all bodies and probes") +
+                          ". Each run can be shown afterwards."))
         self.cb_parameter = QComboBox()
         for kind, (title, _unit, _target) in SWEEP_PARAMETERS.items():
-            self.cb_parameter.addItem(title, kind)
+            if ("structural" if structural else "thermal") in sweep_modes(kind):
+                self.cb_parameter.addItem(title, kind)
         form.addRow("Parameter:", self.cb_parameter)
         self.cb_target = QComboBox()
         self.lbl_target = QLabel("Of:")
@@ -11404,6 +11579,15 @@ class SweepDialog(QDialog):
             out = [(c["name"], c["name"]) for c in study.get("conditions", []) if c["kind"] == "coolant"]
         elif target == "contact":
             out = [(c["name"], c["name"]) for c in study.get("contacts", [])]
+        elif target == "load":
+            out = [(f"{c['name']} ({CONDITION_KINDS[c['kind']][0]})", c["name"])
+                   for c in study.get("conditions", []) if c["kind"] in SWEEP_LOAD_KINDS]
+        elif target == "printed":
+            for component in study["components"]:
+                for index, body in enumerate(component["bodies"]):
+                    if print_settings(body.get("print")) is not None:
+                        out.append((component["name"] if len(component["bodies"]) == 1 else
+                                    f"{component['name']} / {body['name']}", [component["name"], index]))
         return out
 
     def _current_value(self):
@@ -11420,13 +11604,22 @@ class SweepDialog(QDialog):
                 estimate = estimate_cells(study) if settings["mode"] != "airflow" else None
                 value = estimate[0] if estimate else 1.0
             return value
+        if kind == "element":
+            return settings["struct_mesh_mm"] or structural_auto_size(study)
+        if kind == "expansion_c":
+            return settings["struct_uniform_c"]
         if target is None:
             return None
+        if kind == "load":
+            condition = next((c for c in study["conditions"] if c["name"] == target), None)
+            return None if condition is None else sweep_load(condition)[0]
         if isinstance(target, list):
             component = next((c for c in study["components"] if c["name"] == target[0]), None)
             if component is None or target[1] >= len(component["bodies"]):
                 return None
             body = component["bodies"][target[1]]
+            if kind in ("infill", "walls"):
+                return (print_settings(body.get("print")) or {}).get(kind)
             return {"power": body.get("power_w", 0.0), "emissivity": body.get("emissivity") or
                     (material_properties(body.get("material")) or {}).get("emissivity", 0.9),
                     "setpoint": (body.get("thermostat") or {}).get("setpoint_c")}.get(kind)
@@ -11569,7 +11762,10 @@ class SweepDialog(QDialog):
             problems.append({"setpoint": "No body has a thermostat yet.",
                              "fan_flow": "There is no fan in the study.",
                              "flux": "There is no heat-flux face condition.",
-                             "contact": "There is no contact."}.get(kind, "Nothing to choose."))
+                             "contact": "There is no contact.",
+                             "load": "There is no load, prescribed displacement or bolt yet.",
+                             "infill": "No body is marked as 3D-printed.",
+                             "walls": "No body is marked as 3D-printed."}.get(kind, "Nothing to choose."))
         values = sweep["values"] if sweep else []
         if not values:
             problems.append("No values yet.")
@@ -11780,6 +11976,11 @@ class SweepResultsDialog(QDialog):
         self.table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.table.itemDoubleClicked.connect(lambda _item: self._show())
         layout.addWidget(self.table, 1)
+        self.cb_quantity = QComboBox()          # what the chart of a Structural sweep shows
+        for key, (title, unit) in SWEEP_QUANTITIES.items():
+            self.cb_quantity.addItem(title + (f" ({unit})" if unit else ""), key)
+        self.cb_quantity.currentIndexChanged.connect(lambda _index: self._plot())
+        layout.addWidget(self.cb_quantity)
         self.plot = TimePlot()
         self.plot.setMinimumHeight(240)
         self.plot.timeClicked.connect(self._on_plot_clicked)
@@ -11807,7 +12008,11 @@ class SweepResultsDialog(QDialog):
         failed = [r for r in runs if r["error"]]
         self.lbl_title.setText(
             f"<b>{sweep_result['title']}</b>: {len(runs)} runs" +
-            (" · transient: the highest temperature during each run" if transient else
+            ({"static": " · static: per body the highest von Mises stress, the largest "
+                        "displacement and the lowest safety factor",
+              "modal": " · natural frequencies"}[sweep_result["structural"]]
+             if sweep_result.get("structural") else
+             " · transient: the highest temperature during each run" if transient else
              " · steady state") +
             (f" · <span style='color:#ff6b6b'>{len(failed)} failed</span>" if failed else "") +
             ("<br><span style='color:#ffb454'>The study changed after this sweep.</span>"
@@ -11826,6 +12031,10 @@ class SweepResultsDialog(QDialog):
                 if run["error"]:
                     item.setToolTip(run["error"])
                     item.setForeground(QColor("#ff6b6b"))
+                elif sweep_result.get("structural"):
+                    if columns[column].endswith(" safety") and text != "—" and float(text) < 1.0:
+                        item.setForeground(QColor("#ff6b6b"))
+                        item.setToolTip("Stressed beyond its strength")
                 elif column and column <= len(bodies):
                     entry = run["bodies"].get(bodies[column - 1], {})
                     value = entry.get("peak" if transient else "max")
@@ -11834,8 +12043,13 @@ class SweepResultsDialog(QDialog):
                         item.setToolTip(f"Above the {entry['max_c']:g} °C limit")
                 self.table.setItem(row, column, item)
         self.table.resizeColumnsToContents()
-        # chart: every body's maximum and the probes over the parameter
-        self._xs, curves, labels, self._order = sweep_plot_data(sweep_result)
+        self.cb_quantity.setVisible(sweep_result.get("structural") == "static")
+        self._plot()
+
+    def _plot(self):
+        """The chart: every body's maximum and the probes over the parameter."""
+        self._xs, curves, labels, self._order = sweep_plot_data(
+            self._result, quantity=self.cb_quantity.currentData())
         self.plot.set_data(self._xs, curves, x_labels=labels,
                            x_format=lambda v: f"{v:g}", markers=True)
 
@@ -12371,7 +12585,8 @@ class ThermalDialog(QDialog):
         self.act_sweep = action(
             "settings2.png", "Parameter sweep",
             "Parameter sweep — run the study for several values of one parameter (power, material, "
-            "position, ambient, h, fan flow, cell size …) and compare the temperatures",
+            "position, ambient, h, fan flow, cell size …; Structural: a load, material, position, "
+            "infill, walls, element size …) and compare the results",
             self._open_sweep)
         self.act_sweep_results = QAction("Sweep results", self,
                                          toolTip="Show the table and chart of the last sweep")
@@ -12940,6 +13155,14 @@ class ThermalDialog(QDialog):
         for spin, axis in zip(self.sp_remote_point, "XYZ"):
             spin.setToolTip(f"World {axis} of the point where force and moment act")
             self._condition_rows["remote"] += [spin, put_row(spin, f"Point {axis}:")]
+        self.chk_remote_rigid = QCheckBox("Rigid connection")
+        self.chk_remote_rigid.setToolTip(
+            "Ticked: the faces keep their shape and move and turn with the point, as if a stiff "
+            "bracket or a welded-on arm carried the load (the results give how far the point "
+            "moves and turns). Unticked: the load is only spread over the faces, which stay free "
+            "to deform.")
+        put_row(self.chk_remote_rigid, span=True)
+        self._condition_rows["remote"].append(self.chk_remote_rigid)
         # rotation
         self.sp_rpm = _spin(0.0, 1e6, " rpm", 100.0, decimals=0)
         self.lbl_rotation_axis = value_label()
@@ -12998,7 +13221,7 @@ class ThermalDialog(QDialog):
                      self.sp_rpm, self.sp_preload):
             spin.valueChanged.connect(self._on_condition_edited)
         for check in (self.chk_torque_reverse, self.chk_pin_axial, *self.chk_disp,
-                      self.chk_remote_centre, self.chk_preload_auto):
+                      self.chk_remote_centre, self.chk_remote_rigid, self.chk_preload_auto):
             check.toggled.connect(self._on_condition_edited)
         for box in (self.cb_bolt_size, self.cb_bolt_grade):
             box.currentIndexChanged.connect(self._on_condition_edited)
@@ -14296,7 +14519,8 @@ class ThermalDialog(QDialog):
                      if c[key + "_on"]) + " mm" if any(c[k + "_on"] for k in ("ux", "uy", "uz"))
                  else "no direction ⚠",
                  "remote": lambda c: f"({', '.join(f'{v:g}' for v in c['remote_f'])}) N" + (
-                     f", ({', '.join(f'{v:g}' for v in c['remote_m'])}) N·m" if any(c["remote_m"]) else ""),
+                     f", ({', '.join(f'{v:g}' for v in c['remote_m'])}) N·m" if any(c["remote_m"]) else "") + (
+                     ", rigid" if c.get("remote_rigid") else ""),
                  "rotation": lambda c: f"{c['rpm']:g} rpm",
                  "bolt": lambda c: f"{c['bolt_size']} {c['bolt_grade']}, " + (
                      "usual preload" if c["preload_auto"] else f"{c['preload_n']:g} N")}[kind](condition)
@@ -14784,6 +15008,7 @@ class ThermalDialog(QDialog):
             "pattern": self.cb_print_pattern.currentData()}) if self.chk_print.isChecked() else None
         self._show_properties()
         self._rebuild_tree()
+        self._refresh_overlays()                # the build-direction arrow
         self._changed()
 
     def _on_package_edited(self, *_args):
@@ -15641,6 +15866,7 @@ class ThermalDialog(QDialog):
                 for spin, value in zip(spins, condition[key]):
                     spin.setValue(value)
             self.chk_remote_centre.setChecked(condition["remote_at_centre"])
+            self.chk_remote_rigid.setChecked(condition["remote_rigid"])
             for spin in self.sp_remote_point:
                 spin.setEnabled(not condition["remote_at_centre"])
             self.sp_rpm.setValue(condition["rpm"])
@@ -15733,6 +15959,7 @@ class ThermalDialog(QDialog):
                 if centre is not None:
                     condition["remote_point"] = [float(v) for v in centre]
             condition["remote_at_centre"] = at_centre
+            condition["remote_rigid"] = self.chk_remote_rigid.isChecked()
         elif kind == "rotation":
             condition["rpm"] = float(self.sp_rpm.value())
         elif kind == "bolt":
@@ -15937,6 +16164,22 @@ class ThermalDialog(QDialog):
                     if checked["safety"] is not None and checked["safety"] < 1.0:
                         label += " ⚠"
                 glyphs.append((np.array([a, b]), color, 0.0, label, b))
+        # build direction of the 3D-printed bodies: an arrow out of the body along it
+        for component in self.study["components"]:
+            if not component.get("visible", True):
+                continue
+            for body in component["bodies"]:
+                printed = print_settings(body.get("print"))
+                points = self._world_vertices(component, body) if printed is not None else None
+                if points is None or not len(points):
+                    continue
+                direction = cad._import_rotation_matrix(component["rotation"]) @ \
+                    np.eye(3)["XYZ".index(printed["axis"])]
+                centre = 0.5 * (points.min(0) + points.max(0))
+                start = centre + direction * float(((points - centre) @ direction).max())
+                tip = start + direction * 0.8 * length
+                glyphs.append((np.array([start, tip]), BUILD_DIRECTION_RGB, 0.8 * head,
+                               "Build direction", tip))
         if result is not None:
             for entry in result["reactions"]:
                 F = np.asarray(entry["force"], float)

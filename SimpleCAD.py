@@ -20860,6 +20860,1335 @@ def spring_mesh(parameters):
     return np.asarray(vertices, float).tolist(), [tuple(int(i) for i in tri) for tri in triangles]
 
 
+# ── electromagnets and relays (Phase 7e): coil, magnetic circuit, force against the air gap ──
+MU0 = 4e-7 * math.pi                             # T·m/A
+MAGNET_SHAPES = {"plunger": "Plunger solenoid", "relay": "U-yoke relay (hinged armature)",
+                 "ei": "E-I core", "pot": "Pot magnet"}
+# core material: (title, relative permeability at low flux, saturation flux density T)
+MAGNET_CORES = {"steel1010": ("Steel 1010", 1500.0, 2.05), "iron": ("Pure iron", 5000.0, 2.15),
+                "silicon": ("Silicon steel", 7000.0, 1.95), "ferrite": ("Ferrite (MnZn)", 2300.0, 0.45),
+                "air": ("No core (air coil)", 1.0, 0.0)}
+MAGNET_LEAKAGE = {"plunger": 1.1, "relay": 1.25, "ei": 1.1, "pot": 1.05}    # core flux / gap flux
+MAGNET_INSULATION = {"A": 105.0, "B": 130.0, "F": 155.0, "H": 180.0}        # class: °C
+# enamelled round copper wire, grade 1: bare diameter → typical diameter over the enamel (mm)
+MAGNET_WIRE_TABLE = ((0.05, 0.062), (0.1, 0.121), (0.2, 0.230), (0.315, 0.352), (0.5, 0.548),
+                     (0.71, 0.767), (1.0, 1.068), (1.5, 1.578), (2.0, 2.082), (3.0, 3.09))
+MAGNET_COPPER_OHM_MM = 1.724e-5                  # resistivity at 20 °C in Ω·mm
+MAGNET_COPPER_ALPHA = 0.00393                    # per K
+MAGNET_BOBBIN = 0.8                              # bobbin wall and flange, mm
+MAGNET_CLEARANCE = 0.2                           # plunger to its guide, mm
+MAGNET_HINGE_GAP = 0.03                          # relay armature on its yoke edge, mm
+MAGNET_STILL_AIR_W_M2K = 12.0                    # convection + radiation of a small warm part
+MAGNET_DEFAULT = {"shape": "plunger", "core": "steel1010", "core_d": 8.0, "coil_length": 20.0,
+                  "coil_od": 20.0, "frame_t": 2.0, "gap": 2.0, "residual": 0.05,
+                  "wire_d": 0.2, "turns": 0, "drive": "voltage", "voltage": 12.0, "current": 0.5,
+                  "temperature": 20.0, "fringing": 1.0, "leakage": 0.0, "insulation": "B",
+                  "spring_rate": 0.0, "spring_force": 0.0, "target_force": 0.0}
+
+
+def magnet_parameters(data=None):
+    """Checked parameters of an electromagnet (see MAGNET_DEFAULT). Lengths in mm; `gap` is the
+    air gap of the open position, `residual` the non-magnetic rest gap when closed; `turns` 0
+    fills the winding space; `leakage` 0 takes the usual value of the shape; `spring_force` is
+    the return spring's force in the open position and `spring_rate` its rate."""
+    data = dict(MAGNET_DEFAULT, **(data or {}))
+    p = {"shape": data["shape"] if data["shape"] in MAGNET_SHAPES else "plunger",
+         "core": data["core"] if data["core"] in MAGNET_CORES else "steel1010",
+         "drive": "current" if data["drive"] == "current" else "voltage",
+         "insulation": data["insulation"] if data["insulation"] in MAGNET_INSULATION else "B",
+         "turns": max(0, int(round(float(data["turns"]))))}
+    for key, low, high in (("core_d", 0.5, 1000.0), ("coil_length", 2.0, 2000.0), ("coil_od", 1.0, 2000.0),
+                           ("frame_t", 0.2, 500.0), ("gap", 0.0, 500.0), ("residual", 0.0, 50.0),
+                           ("wire_d", 0.02, 5.0), ("voltage", 0.0, 1e5), ("current", 0.0, 1e4),
+                           ("temperature", -60.0, 300.0), ("fringing", 0.0, 3.0), ("leakage", 0.0, 10.0),
+                           ("spring_rate", 0.0, 1e6), ("spring_force", 0.0, 1e7),
+                           ("target_force", 0.0, 1e7)):
+        value = float(data[key])
+        if not math.isfinite(value):
+            value = float(MAGNET_DEFAULT[key])
+        p[key] = min(max(value, low), high)
+    if 0.0 < p["leakage"] < 1.0:
+        p["leakage"] = 1.0
+    return p
+
+
+def magnet_wire_od(d):
+    """Diameter over the enamel of a round copper wire (grade 1, typical)."""
+    xs, ys = zip(*MAGNET_WIRE_TABLE)
+    if d <= xs[0]:
+        return d * ys[0] / xs[0]
+    if d >= xs[-1]:
+        return d + (ys[-1] - xs[-1])
+    return float(np.interp(d, xs, ys))
+
+
+def magnet_bh(core, h):
+    """Flux density (T) of a core material at the field strength h (A/m): linear at low flux,
+    levelling off at the saturation flux density (an arctangent curve)."""
+    _title, mu_r, saturation = MAGNET_CORES[core]
+    h = np.asarray(h, float)
+    if saturation <= 0:
+        return MU0 * h
+    return MU0 * h + saturation * (2.0 / math.pi) * np.arctan(
+        math.pi * (mu_r - 1.0) * MU0 * h / (2.0 * saturation))
+
+
+_MAGNET_BH_TABLES = {}
+
+
+def magnet_hb(core, b):
+    """Field strength (A/m) a core material needs for the flux density b (T)."""
+    table = _MAGNET_BH_TABLES.get(core)
+    if table is None:
+        h = np.concatenate([[0.0], np.logspace(-1, 7, 600)])
+        table = _MAGNET_BH_TABLES[core] = (magnet_bh(core, h), h)
+    bs, hs = table
+    b = np.asarray(b, float)
+    return np.where(b <= bs[-1], np.interp(b, bs, hs), hs[-1] + (b - bs[-1]) / MU0)
+
+
+def magnet_geometry(parameters):
+    """The magnetic circuit of a shape, from the same dimensions its solids are built with:
+    {"sections": [(name, length mm, area mm², part)] of the iron path, "working": the working
+    air gaps [("round", d) | ("rect", a, b, count) | ("ring", d_in, d_out)], all in series,
+    "parasitic": fixed gaps [(name, length, area)], "window": (inner perimeter, build height,
+    length) of the winding space, "surface": outside area mm² for the cooling estimate}."""
+    p = magnet_parameters(parameters)
+    shape, d, L, ro, t = p["shape"], p["core_d"], p["coil_length"], p["coil_od"] / 2.0, p["frame_t"]
+    wall = MAGNET_BOBBIN
+    pole = math.pi * d * d / 4.0
+    inner = d / 2.0 + wall + (MAGNET_CLEARANCE if shape == "plunger" else 0.0)
+    if shape == "ei":
+        a = b = d
+        window_w = ro - a / 2.0
+        if window_w < wall + 2.0 * p["wire_d"]:
+            raise ValueError("The coil is too thin: make its outside diameter larger than the core.")
+        full = a * b
+        sections = [("Centre limb", L + a / 4.0, full, "core"), ("Back yoke", window_w + 0.75 * a, full, "core"),
+                    ("Outer limbs", L + a / 4.0, full, "core"), ("I bar", window_w + 0.75 * a, full, "armature")]
+        working = [("rect", a, b, 1), ("rect", a / 2.0, b, 2)]
+        parasitic = []
+        perimeter = 2.0 * (a + b) + 2.0 * math.pi * wall
+        build = window_w - wall - 0.3
+        width = 2.0 * a + 2.0 * window_w
+        depth = b + 2.0 * window_w
+        surface = 2.0 * (width * depth + (width + depth) * (L + a))
+        moving = width * b * a / 2.0
+    else:
+        if ro - inner < 2.0 * p["wire_d"]:
+            raise ValueError("The coil is too thin: make its outside diameter larger than the core.")
+        ring = math.pi * ((ro + t) ** 2 - ro ** 2)
+        radial_length = ro + t / 2.0 - d / 4.0
+        radial_area = 2.0 * math.pi * 0.5 * (d / 2.0 + ro + t / 2.0) * t
+        perimeter = 2.0 * math.pi * inner
+        build = ro - inner
+        if shape == "plunger":
+            stop = 0.3 * L
+            sections = [("Plunger", max(L - stop - p["gap"], 0.0) + t / 2.0, pole, "armature"),
+                        ("Fixed pole", stop, pole, "core"), ("Bottom plate", radial_length, radial_area, "core"),
+                        ("Tube", L + t, ring, "core"), ("Top plate", radial_length, radial_area, "core")]
+            working = [("round", d)]
+            parasitic = [("Plunger guide", MAGNET_CLEARANCE, math.pi * d * t)]
+            surface = 2.0 * math.pi * (ro + t) ** 2 + 2.0 * math.pi * (ro + t) * (L + 2.0 * t)
+            moving = pole * ((L - stop) + t + 0.25 * L)
+        elif shape == "pot":
+            sections = [("Centre pole", L, pole, "core"), ("Bottom", radial_length, radial_area, "core"),
+                        ("Wall", L, ring, "core"), ("Armature disc", radial_length, radial_area, "armature")]
+            working = [("round", d), ("ring", 2.0 * ro, 2.0 * (ro + t))]
+            parasitic = []
+            surface = 2.0 * math.pi * (ro + t) ** 2 + 2.0 * math.pi * (ro + t) * (L + t)
+            moving = math.pi * (ro + t) ** 2 * t
+        else:                                        # relay: core, base, upright yoke, armature
+            width = 2.0 * ro
+            reach = ro + 0.5 + t / 2.0
+            sections = [("Core", L, pole, "core"), ("Base", reach, width * t, "core"),
+                        ("Yoke", L, width * t, "core"), ("Armature", reach, width * t, "armature")]
+            working = [("round", d)]
+            parasitic = [("Armature hinge", MAGNET_HINGE_GAP, width * t)]
+            surface = 2.0 * math.pi * ro * L + 2.0 * math.pi * ro * ro + 2.0 * width * (reach + ro) + 2.0 * width * L
+            # a plate rocking on its edge: its inertia as a mass at the pole
+            plate, arm = ro + 0.5 + t + d / 2.0 + 1.0, ro + 0.5 + t
+            moving = plate * width * t * (plate / arm) ** 2 / 3.0
+    length = L - 2.0 * wall
+    if length < 2.0 * p["wire_d"]:
+        raise ValueError("The coil is too short for this wire.")
+    return {"sections": sections, "working": working, "parasitic": parasitic,
+            "window": (perimeter, build, length), "surface": surface, "pole_area": pole,
+            "moving_mass_g": moving * 7.85e-3}               # the steel armature, at the pole
+
+
+def magnet_coil(parameters, geometry=None):
+    """The winding: turns (given, or what fits), layers, wire length, resistance at the coil
+    temperature, copper mass, fill factor, and current, voltage and power of the drive."""
+    p = magnet_parameters(parameters)
+    geometry = geometry or magnet_geometry(p)
+    perimeter, build, length = geometry["window"]
+    d = p["wire_d"]
+    od = magnet_wire_od(d)
+    per_layer = int(length // od)
+    layers_max = int(build // od)
+    fits = per_layer * layers_max
+    if fits < 1:
+        raise ValueError("No turn of this wire fits the winding space.")
+    turns = p["turns"] or fits
+    layers = int(math.ceil(turns / per_layer))
+    mean_turn = perimeter + math.pi * layers * od            # mm
+    wire_length = turns * mean_turn
+    area = math.pi * d * d / 4.0
+    r20 = MAGNET_COPPER_OHM_MM * wire_length / area
+    resistance = r20 * (1.0 + MAGNET_COPPER_ALPHA * (p["temperature"] - 20.0))
+    if p["drive"] == "current":
+        current = p["current"]
+        voltage = current * resistance
+    else:
+        voltage = p["voltage"]
+        current = voltage / resistance
+    return {"turns": turns, "fits": fits, "per_layer": per_layer, "layers": layers,
+            "layers_max": layers_max, "wire_od": od, "wire_length_m": wire_length / 1000.0,
+            "r20": r20, "resistance": resistance, "mass_g": wire_length * area * 8.96e-3,
+            "fill": turns * area / (build * length), "current": current, "voltage": voltage,
+            "power": current * current * resistance, "density": current / area,
+            "ampere_turns": turns * current}
+
+
+def _magnet_gap_reluctance(p, geometry, gap):
+    """Reluctance (A/Wb) of the working gaps in series at an air gap (mm, without the rest
+    gap): each gap's area grows by the fringing at its rim."""
+    g = gap + p["residual"]
+    spread = p["fringing"] * g
+    total = 0.0
+    for item in geometry["working"]:
+        if item[0] == "round":
+            area = math.pi / 4.0 * (item[1] + spread) ** 2
+        elif item[0] == "ring":
+            area = math.pi / 4.0 * ((item[2] + spread) ** 2 - max(item[1] - spread, 0.0) ** 2)
+        else:
+            area = item[3] * (item[1] + spread) * (item[2] + spread)
+        total += g * 1e-3 / (MU0 * area * 1e-6)
+    return total
+
+
+def _magnet_leakage(p):
+    return p["leakage"] if p["leakage"] >= 1.0 else MAGNET_LEAKAGE[p["shape"]]
+
+
+def _magnet_drop(p, geometry, flux):
+    """Ampere-turns the iron path and the fixed gaps take at a gap flux (Wb)."""
+    core_flux = _magnet_leakage(p) * flux
+    lengths = np.array([s[1] for s in geometry["sections"]]) * 1e-3
+    areas = np.array([s[2] for s in geometry["sections"]]) * 1e-6
+    drop = float((magnet_hb(p["core"], core_flux / areas) * lengths).sum())
+    for _name, length, area in geometry["parasitic"]:
+        drop += core_flux * length * 1e-3 / (MU0 * area * 1e-6)
+    return drop
+
+
+def _magnet_force_factor(p, geometry, gap):
+    """dR/dg of the working gaps (A/Wb per m): the force is ½·flux²·dR/dg."""
+    step = 1e-4
+    return (_magnet_gap_reluctance(p, geometry, gap + step) -
+            _magnet_gap_reluctance(p, geometry, gap)) / (step * 1e-3)
+
+
+def magnet_solve(parameters, gap=None, ampere_turns=None, geometry=None):
+    """Flux and force of the magnetic circuit at an air gap (default: the open gap) and a
+    magnetomotive force (default: turns × current of the coil): {"ampere_turns", "flux" (in
+    the gap, Wb), "core_flux", "force" N, "inductance" H, "reluctance" A/Wb (all of it),
+    "gap_reluctance", "sections": [(name, B in T, share of the ampere-turns)],
+    "saturated": names of sections close to saturation}."""
+    p = magnet_parameters(parameters)
+    geometry = geometry or magnet_geometry(p)
+    gap = p["gap"] if gap is None else max(float(gap), 0.0)
+    coil = magnet_coil(p, geometry)
+    if ampere_turns is None:
+        ampere_turns = coil["ampere_turns"]
+    turns = coil["turns"]
+    if p["core"] == "air":
+        perimeter, build, length = geometry["window"]
+        mean_d = (perimeter + math.pi * coil["layers"] * coil["wire_od"]) / math.pi * 1e-3
+        length = length * 1e-3
+        b = MU0 * ampere_turns / math.hypot(length, mean_d)
+        inductance = MU0 * turns ** 2 * (math.pi * mean_d ** 2 / 4.0) / length / (1.0 + 0.45 * mean_d / length)
+        flux = b * math.pi * mean_d ** 2 / 4.0
+        return {"ampere_turns": ampere_turns, "gap": gap, "flux": flux, "core_flux": flux, "force": 0.0,
+                "inductance": inductance, "reluctance": turns ** 2 / inductance,
+                "gap_reluctance": 0.0, "sections": [("Coil centre (air)", b, 1.0)], "saturated": []}
+    gap_reluctance = _magnet_gap_reluctance(p, geometry, gap)
+    areas = np.array([s[2] for s in geometry["sections"]]) * 1e-6
+    saturation = MAGNET_CORES[p["core"]][2]
+    leakage = _magnet_leakage(p)
+    low = 0.0
+    high = ampere_turns / gap_reluctance if gap_reluctance > 0 else \
+        float(areas.min()) * (saturation + MU0 * ampere_turns / 1e-3) / leakage
+    for _ in range(60):
+        flux = 0.5 * (low + high)
+        if _magnet_drop(p, geometry, flux) + flux * gap_reluctance > ampere_turns:
+            high = flux
+        else:
+            low = flux
+    flux = 0.5 * (low + high)
+    core_flux = leakage * flux
+    densities = core_flux / areas
+    fields = magnet_hb(p["core"], densities)
+    sections = [(s[0], float(b), float(h) * s[1] * 1e-3 / max(ampere_turns, 1e-300))
+                for s, b, h in zip(geometry["sections"], densities, fields)]
+    return {"ampere_turns": ampere_turns, "gap": gap, "flux": flux, "core_flux": core_flux,
+            "force": max(0.5 * flux * flux * _magnet_force_factor(p, geometry, gap), 0.0),
+            "inductance": turns ** 2 * core_flux / max(ampere_turns, 1e-300),
+            "reluctance": ampere_turns / max(core_flux, 1e-300), "gap_reluctance": gap_reluctance,
+            "sections": sections,
+            "saturated": [name for name, b, _share in sections if b > 0.85 * saturation]}
+
+
+def magnet_ampere_turns(parameters, force, gap=None, geometry=None):
+    """Ampere-turns needed for a force (N) at an air gap; inf when the core saturates first."""
+    p = magnet_parameters(parameters)
+    geometry = geometry or magnet_geometry(p)
+    if p["core"] == "air":
+        return math.inf
+    gap = p["gap"] if gap is None else max(float(gap), 0.0)
+    if force <= 0:
+        return 0.0
+    flux = math.sqrt(2.0 * force / _magnet_force_factor(p, geometry, gap))
+    areas = np.array([s[2] for s in geometry["sections"]]) * 1e-6
+    if float((_magnet_leakage(p) * flux / areas).max()) > 1.15 * MAGNET_CORES[p["core"]][2]:
+        return math.inf
+    return _magnet_drop(p, geometry, flux) + flux * _magnet_gap_reluctance(p, geometry, gap)
+
+
+def magnet_curve(parameters, count=41, ampere_turns=None, gaps=None):
+    """(gaps mm, forces N) from closed to the open gap (or at the given gaps)."""
+    p = magnet_parameters(parameters)
+    geometry = magnet_geometry(p)
+    if gaps is None:
+        gaps = np.linspace(0.0, max(p["gap"], 1e-3), count)
+    gaps = np.asarray(gaps, float)
+    return gaps, np.array([magnet_solve(p, g, ampere_turns, geometry)["force"] for g in gaps])
+
+
+def magnet_spring_force(parameters, gap):
+    """Force of the return spring at a gap: its force in the open position plus its rate times
+    the way the armature has closed."""
+    p = magnet_parameters(parameters)
+    return p["spring_force"] + p["spring_rate"] * (p["gap"] - np.asarray(gap, float))
+
+
+def magnet_switching(parameters):
+    """Pull-in and drop-out of a magnet against its return spring: {"pull_in", "drop_out" (in V
+    for a voltage drive, in A for a current drive), "pull_in_at" (the gap that needs the most),
+    "unit", "holding" (force closed), "reserve" (holding − spring force closed)} or None
+    without a return spring."""
+    p = magnet_parameters(parameters)
+    if p["spring_force"] <= 0 and p["spring_rate"] <= 0 or p["core"] == "air":
+        return None
+    geometry = magnet_geometry(p)
+    coil = magnet_coil(p, geometry)
+    gaps = np.linspace(0.0, p["gap"], 31)
+    needs = [magnet_ampere_turns(p, float(magnet_spring_force(p, g)), g, geometry) for g in gaps]
+    worst = int(np.argmax(needs))
+    per_unit = coil["turns"] / (coil["resistance"] if p["drive"] == "voltage" else 1.0)
+    holding = magnet_solve(p, 0.0, geometry=geometry)["force"]
+    return {"pull_in": needs[worst] / per_unit, "pull_in_at": float(gaps[worst]),
+            "drop_out": needs[0] / per_unit, "unit": "V" if p["drive"] == "voltage" else "A",
+            "holding": holding, "reserve": holding - float(magnet_spring_force(p, 0.0))}
+
+
+def magnet_switching_time(parameters, mass_g=None, steps=400):
+    """How long the magnet takes to close after the voltage is switched on: the current rises
+    in the inductance (turns × dΦ/dt = U − R·i, the inductance growing as the gap closes) while
+    the armature (its mass in g; default: the steel armature of the shape) moves against the
+    return spring. Returns {"start": s until the pull beats the spring, "close": s until the
+    gap is closed, "times", "currents", "gaps", "mass_g"}, or None when it does not pull in
+    (or without an iron core, or with a current drive). No eddy currents, no friction."""
+    p = magnet_parameters(parameters)
+    if p["core"] == "air" or p["drive"] != "voltage" or p["gap"] <= 0 or p["voltage"] <= 0:
+        return None
+    geometry = magnet_geometry(p)
+    coil = magnet_coil(p, geometry)
+    turns, resistance, voltage = coil["turns"], coil["resistance"], p["voltage"]
+    mass = (geometry["moving_mass_g"] if mass_g is None else float(mass_g)) * 1e-3      # kg
+    if mass <= 0:
+        return None
+    leakage = _magnet_leakage(p)
+    stay = magnet_solve(p, None, geometry=geometry)
+    if stay["force"] <= float(magnet_spring_force(p, p["gap"])):
+        return None                                  # even the full current does not move it
+
+    def rates(state):
+        linkage, gap, speed = state                  # V·s, mm, mm/s
+        flux = linkage / turns / leakage             # in the gap
+        gap = max(gap, 0.0)
+        current = (_magnet_drop(p, geometry, flux) + flux * _magnet_gap_reluctance(p, geometry, gap)) / turns
+        pull = 0.5 * flux * flux * _magnet_force_factor(p, geometry, gap)
+        push = float(magnet_spring_force(p, gap))
+        moving = speed < 0 or pull > push or gap < p["gap"] - 1e-9
+        return np.array([voltage - resistance * current, speed if moving else 0.0,
+                         (push - pull) / mass * 1000.0 if moving else 0.0]), current, pull > push
+    electric = stay["inductance"] / resistance
+    travel = math.sqrt(2.0 * mass * p["gap"] * 1e-3 / max(stay["force"], 1e-9))
+    dt = min(electric, travel) / steps
+    state = np.array([0.0, p["gap"], 0.0])
+    times, currents, gaps, start = [0.0], [0.0], [p["gap"]], None
+    for index in range(200 * steps):
+        first, current, pulls = rates(state)
+        second, _current, _pulls = rates(state + dt * first)
+        new = state + 0.5 * dt * (first + second)
+        if new[1] > p["gap"]:                        # the open stop
+            new[1], new[2] = p["gap"], min(new[2], 0.0)
+        moment = (index + 1) * dt
+        if start is None and pulls:
+            start = index * dt
+        if new[1] <= 0.0:
+            moment = index * dt + dt * state[1] / max(state[1] - new[1], 1e-300)
+            times.append(moment); currents.append(current); gaps.append(0.0)
+            return {"start": start if start is not None else 0.0, "close": float(moment), "mass_g": mass * 1e3,
+                    "times": np.array(times), "currents": np.array(currents), "gaps": np.array(gaps)}
+        state = new
+        times.append(moment); currents.append(current); gaps.append(float(new[1]))
+    return None
+
+
+def magnet_warm(parameters, ambient=20.0):
+    """Rough steady temperature of the coil in still air: the whole magnet's outside gives off
+    the coil loss (12 W/m²K); with a voltage drive the resistance and the loss follow the
+    temperature. Returns (coil temperature °C, power W, current A)."""
+    p = magnet_parameters(parameters)
+    geometry = magnet_geometry(p)
+    temperature = ambient
+    for _ in range(60):
+        coil = magnet_coil(dict(p, temperature=temperature), geometry)
+        new = ambient + coil["power"] / (MAGNET_STILL_AIR_W_M2K * geometry["surface"] * 1e-6)
+        if abs(new - temperature) < 1e-3:
+            break
+        temperature = min(0.5 * (temperature + new), 2000.0)
+    return temperature, coil["power"], coil["current"]
+
+
+def magnet_design(parameters):
+    """All results of the Electromagnet tool: {"coil", "open" and "closed" (magnet_solve at
+    the open gap and closed), "curve" (gaps, forces), "switching", "warm", "target" (ampere-
+    turns for the target force or None), "warnings"}."""
+    p = magnet_parameters(parameters)
+    geometry = magnet_geometry(p)
+    coil = magnet_coil(p, geometry)
+    result = {"parameters": p, "geometry": geometry, "coil": coil,
+              "open": magnet_solve(p, None, geometry=geometry),
+              "closed": magnet_solve(p, 0.0, geometry=geometry),
+              "curve": magnet_curve(p), "switching": magnet_switching(p), "warm": magnet_warm(p),
+              "time": magnet_switching_time(p),
+              "target": magnet_ampere_turns(p, p["target_force"], geometry=geometry)
+              if p["target_force"] > 0 else None}
+    warnings = []
+    if p["turns"] > coil["fits"]:
+        warnings.append(f"{p['turns']} turns do not fit the winding space ({coil['fits']} fit).")
+    if p["core"] == "air":
+        warnings.append("Without a core there is no working gap: the force on a part is not calculated.")
+    for key, where in (("open", "open"), ("closed", "closed")):
+        if result[key]["saturated"]:
+            warnings.append(f"Close to saturation when {where}: " + ", ".join(result[key]["saturated"])
+                            + " (more current hardly adds force).")
+    limit = MAGNET_INSULATION[p["insulation"]]
+    if result["warm"][0] > limit:
+        warnings.append(f"Left on, the coil reaches about {result['warm'][0]:.0f} °C in still air: "
+                        f"above class {p['insulation']} ({limit:.0f} °C). Use it for short pulses only, "
+                        "or lower the power.")
+    switching = result["switching"]
+    if switching is not None:
+        drive = p["voltage"] if p["drive"] == "voltage" else p["current"]
+        if not math.isfinite(switching["pull_in"]):
+            warnings.append("The magnet cannot pull in against this spring: the core saturates first.")
+        elif switching["pull_in"] > drive:
+            warnings.append(f"Does not pull in: it needs {switching['pull_in']:.3g} {switching['unit']}.")
+        elif switching["pull_in"] > 0.8 * drive:
+            warnings.append("Little reserve: pull-in needs more than 80 % of the drive (a warm coil "
+                            "and a low supply voltage may not switch).")
+    result["warnings"] = warnings
+    return result
+
+
+def magnet_text(design):
+    """The results as lines of text."""
+    p, coil, opened, closed = design["parameters"], design["coil"], design["open"], design["closed"]
+    lines = [f"Coil: {coil['turns']} turns in {coil['layers']} layer{'s' if coil['layers'] != 1 else ''} "
+             f"({coil['fits']} fit), {coil['wire_length_m']:.3g} m of wire, {coil['mass_g']:.3g} g copper, "
+             f"fill {100 * coil['fill']:.0f} %",
+             f"Resistance {coil['resistance']:.4g} Ω at {p['temperature']:.0f} °C · {coil['voltage']:.4g} V · "
+             f"{_magnet_si(coil['current'], 'A')} · {coil['power']:.3g} W · {coil['ampere_turns']:.4g} ampere-turns "
+             f"· {coil['density']:.3g} A/mm²"]
+    if p["core"] == "air":
+        lines.append(f"Flux density at the coil centre {1000 * opened['sections'][0][1]:.3g} mT · "
+                     f"inductance {_magnet_si(opened['inductance'], 'H')}")
+    else:
+        lines += [f"Open, gap {p['gap']:.3g} mm: force {opened['force']:.3g} N · flux "
+                  f"{1e6 * opened['flux']:.3g} µWb · inductance {_magnet_si(opened['inductance'], 'H')}",
+                  f"Closed (rest gap {p['residual']:.3g} mm): holding force {closed['force']:.3g} N · "
+                  f"inductance {_magnet_si(closed['inductance'], 'H')}",
+                  "Flux density closed: " + ", ".join(f"{name} {b:.2f} T" for name, b, _s in closed["sections"])]
+    if design["target"] is not None:
+        need = design["target"]
+        lines.append(f"{p['target_force']:.3g} N at the open gap needs " +
+                     ("more than the core can carry (saturation)." if not math.isfinite(need) else
+                      f"{need:.4g} ampere-turns = {_magnet_si(need / coil['turns'], 'A')} "
+                      f"({need / coil['turns'] * coil['resistance']:.3g} V)."))
+    switching = design["switching"]
+    if switching is not None and math.isfinite(switching["pull_in"]):
+        unit = switching["unit"]
+        lines.append(f"Against the spring: pull-in {switching['pull_in']:.3g} {unit} (hardest at a gap of "
+                     f"{switching['pull_in_at']:.3g} mm), drop-out {switching['drop_out']:.3g} {unit}, "
+                     f"closed {switching['reserve']:.3g} N more than the spring")
+    if design.get("time") is not None:
+        timing = design["time"]
+        lines.append(f"Switching on: the armature ({timing['mass_g']:.3g} g) starts after "
+                     f"{1000 * timing['start']:.3g} ms and is closed after {1000 * timing['close']:.3g} ms "
+                     "(without eddy currents and friction: real magnets are slower)")
+    temperature, power, _current = design["warm"]
+    lines.append(f"Left on in still air at 20 °C: coil about {temperature:.0f} °C ({power:.3g} W; a rough "
+                 "estimate — the Thermal study gives the real value)")
+    return lines
+
+
+def _magnet_si(value, unit):
+    for factor, prefix in ((1.0, ""), (1e-3, "m"), (1e-6, "µ")):
+        if abs(value) >= factor:
+            return f"{value / factor:.3g} {prefix}{unit}"
+    return f"{value / 1e-6:.3g} µ{unit}"
+
+
+def magnet_data(parameters):
+    """What the parts of an electromagnet carry ("magnet"): the parameters plus the values other
+    tools use (turns, resistance at 20 °C, force when open and closed)."""
+    design = magnet_design(parameters)
+    return dict(design["parameters"], turns_used=design["coil"]["turns"], r20=design["coil"]["r20"],
+                force_open=design["open"]["force"], force_closed=design["closed"]["force"],
+                inductance_open=design["open"]["inductance"])
+
+
+def magnet_meshes(parameters, segments=64):
+    """The solids of an electromagnet in its own frame (axis +Z, the coil from z = 0 to its
+    length, the armature at the open gap): {"core": (vertices, triangles), "coil", "armature"}
+    (no core and armature without a core material). The relay's armature is tilted about its
+    hinge on the yoke so that its gap over the core is the open gap."""
+    import manifold3d as m3
+    p = magnet_parameters(parameters)
+    magnet_geometry(p)
+    shape, d, L, ro, t, g = p["shape"], p["core_d"], p["coil_length"], p["coil_od"] / 2.0, p["frame_t"], p["gap"]
+    wall, clear = MAGNET_BOBBIN, MAGNET_CLEARANCE
+
+    def cylinder(radius, z0, z1):
+        return m3.Manifold.cylinder(z1 - z0, radius, radius, segments).translate([0.0, 0.0, z0])
+
+    def ring(inner, outer, z0, z1):
+        return cylinder(outer, z0, z1) - cylinder(inner, z0 - 1.0, z1 + 1.0)
+
+    def block(x0, x1, y0, y1, z0, z1):
+        return m3.Manifold.cube([x1 - x0, y1 - y0, z1 - z0]).translate([x0, y0, z0])
+
+    air = p["core"] == "air"
+    core = armature = None
+    if shape == "ei":
+        a = b = d
+        window = ro - a / 2.0
+        half = a / 2.0 + window + a / 2.0
+        coil = block(-(a / 2.0 + window - 0.3), a / 2.0 + window - 0.3, -(b / 2.0 + window - 0.3),
+                     b / 2.0 + window - 0.3, 0.2, L - 0.2) - \
+            block(-(a / 2.0 + 0.1), a / 2.0 + 0.1, -(b / 2.0 + 0.1), b / 2.0 + 0.1, -1.0, L + 1.0)
+        if not air:
+            core = block(-half, half, -b / 2.0, b / 2.0, -a / 2.0, 0.0) + \
+                block(-a / 2.0, a / 2.0, -b / 2.0, b / 2.0, 0.0, L) + \
+                block(-half, -half + a / 2.0, -b / 2.0, b / 2.0, 0.0, L) + \
+                block(half - a / 2.0, half, -b / 2.0, b / 2.0, 0.0, L)
+            armature = block(-half, half, -b / 2.0, b / 2.0, L + g, L + g + a / 2.0)
+    else:
+        inner = d / 2.0 + (clear if shape == "plunger" else 0.1)
+        coil = ring(inner, ro - (0.0 if shape == "relay" else 0.1), 0.1, L - 0.1)
+        if air:
+            pass
+        elif shape == "plunger":
+            stop = 0.3 * L
+            core = cylinder(ro + t, -t, 0.0) + ring(ro, ro + t, 0.0, L) + \
+                ring(d / 2.0 + clear, ro + t, L, L + t) + cylinder(d / 2.0, 0.0, stop)
+            armature = cylinder(d / 2.0, stop + g, stop + g + (L - stop) + t + 0.25 * L)
+        elif shape == "pot":
+            core = cylinder(ro + t, -t, 0.0) + ring(ro, ro + t, 0.0, L) + cylinder(d / 2.0, 0.0, L)
+            armature = cylinder(ro + t, L + g, L + g + t)
+        else:
+            hinge = ro + 0.5                         # inner face of the upright yoke
+            core = cylinder(d / 2.0, 0.0, L) + block(-ro, hinge + t, -ro, ro, -t, 0.0) + \
+                block(hinge, hinge + t, -ro, ro, 0.0, L)
+            reach = hinge + t                        # it rocks on the yoke's outer top edge
+            plate = block(-(reach + d / 2.0 + 1.0), 0.0, -ro, ro, 0.0, t)
+            angle = math.degrees(math.atan2(g, reach))
+            armature = plate.rotate([0.0, angle, 0.0]).translate([reach, 0.0, L])
+
+    def mesh(solid):
+        if solid is None:
+            return None
+        data = solid.to_mesh()
+        vertices = np.asarray(data.vert_properties)[:, :3].astype(float)
+        return vertices.tolist(), [tuple(int(i) for i in tri) for tri in np.asarray(data.tri_verts)]
+    return {"core": mesh(core), "coil": mesh(coil), "armature": mesh(armature)}
+
+
+def magnet_pole_points(parameters):
+    """Where the magnetic pull acts, in the magnet's own frame: (point on the core's pole face,
+    point on the armature opposite it at the open gap)."""
+    p = magnet_parameters(parameters)
+    level = 0.3 * p["coil_length"] if p["shape"] == "plunger" else p["coil_length"]
+    return np.array([0.0, 0.0, level]), np.array([0.0, 0.0, level + p["gap"]])
+
+
+# ── fasteners (Phase 7c): screws, nuts, washers, heat-set inserts and the joint check ────────
+FASTENER_KINDS = {"cap": "Socket head cap screw (ISO 4762)", "hex": "Hex head screw (ISO 4017)",
+                  "countersunk": "Countersunk screw (ISO 10642)", "nut": "Hex nut (ISO 4032)",
+                  "washer": "Washer (ISO 7089)", "insert": "Heat-set insert"}
+FASTENER_SCREWS = ("cap", "hex", "countersunk")
+FASTENER_STANDARDS = {"cap": "ISO 4762", "hex": "ISO 4017", "countersunk": "ISO 10642",
+                      "nut": "ISO 4032", "washer": "ISO 7089", "insert": "Heat-set insert"}
+# per thread diameter: cap screw head Ø and key, hex across flats and head height, countersunk
+# head Ø and key (90°; M2, M2.5 and M24 are outside ISO 10642 and follow its proportions),
+# nut height, washer bore, outside Ø and thickness, clearance hole (ISO 273 medium)
+FASTENER_SIZES = {
+    2.0: (3.8, 1.5, 4.0, 1.4, 4.4, 1.3, 1.6, 2.2, 5.0, 0.3, 2.4),
+    2.5: (4.5, 2.0, 5.0, 1.7, 5.5, 1.5, 2.0, 2.7, 6.0, 0.5, 2.9),
+    3.0: (5.5, 2.5, 5.5, 2.0, 6.72, 2.0, 2.4, 3.2, 7.0, 0.5, 3.4),
+    4.0: (7.0, 3.0, 7.0, 2.8, 8.96, 2.5, 3.2, 4.3, 9.0, 0.8, 4.5),
+    5.0: (8.5, 4.0, 8.0, 3.5, 11.2, 3.0, 4.7, 5.3, 10.0, 1.0, 5.5),
+    6.0: (10.0, 5.0, 10.0, 4.0, 13.44, 4.0, 5.2, 6.4, 12.0, 1.6, 6.6),
+    8.0: (13.0, 6.0, 13.0, 5.3, 17.92, 5.0, 6.8, 8.4, 16.0, 1.6, 9.0),
+    10.0: (16.0, 8.0, 16.0, 6.4, 22.4, 6.0, 8.4, 10.5, 20.0, 2.0, 11.0),
+    12.0: (18.0, 10.0, 18.0, 7.5, 26.88, 8.0, 10.8, 13.0, 24.0, 2.5, 13.5),
+    14.0: (21.0, 12.0, 21.0, 8.8, 30.8, 10.0, 12.8, 15.0, 28.0, 2.5, 15.5),
+    16.0: (24.0, 14.0, 24.0, 10.0, 33.6, 10.0, 14.8, 17.0, 30.0, 3.0, 17.5),
+    20.0: (30.0, 17.0, 30.0, 12.5, 40.32, 12.0, 18.0, 21.0, 37.0, 3.0, 22.0),
+    24.0: (36.0, 19.0, 36.0, 15.0, 48.0, 14.0, 21.5, 25.0, 44.0, 4.0, 26.0)}
+# property classes (ISO 898-1, ISO 3506): yield Rp0.2, tensile strength Rm, proof stress Sp (MPa),
+# Young's modulus (MPa), thermal expansion (1e-6 / K)
+FASTENER_CLASSES = {"4.8": (340.0, 420.0, 310.0, 210000.0, 11.5),
+                    "8.8": (640.0, 800.0, 580.0, 210000.0, 11.5),
+                    "10.9": (940.0, 1040.0, 830.0, 210000.0, 11.5),
+                    "12.9": (1100.0, 1220.0, 970.0, 210000.0, 11.5),
+                    "A2-70": (450.0, 700.0, 450.0, 200000.0, 16.5)}
+FASTENER_LENGTHS = (3, 4, 5, 6, 8, 10, 12, 16, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 80, 90,
+                    100, 110, 120, 130, 140, 150, 160, 180, 200)
+FASTENER_DEFAULT = {"kind": "cap", "size": 6.0, "pitch": 1.0, "length": 20.0, "grade": "8.8"}
+FASTENER_COLOR = (0.62, 0.64, 0.68)
+# materials of the joined parts for the joint check: Young's modulus (MPa), shear strength of a
+# thread cut or formed in it (MPa), allowed pressure under the screw head (MPa), thermal
+# expansion (1e-6 / K), plastic (True: suggest inserts, creep). Typical values; printed parts
+# depend strongly on the printer and the build direction.
+JOINT_MATERIALS = {
+    "Steel": (210000.0, 215.0, 490.0, 11.5, False),
+    "Stainless steel": (200000.0, 300.0, 630.0, 16.5, False),
+    "Aluminium": (70000.0, 155.0, 260.0, 23.5, False),
+    "Brass": (100000.0, 230.0, 380.0, 19.0, False),
+    "Bronze": (110000.0, 240.0, 400.0, 18.0, False),
+    "Copper": (120000.0, 130.0, 220.0, 16.8, False),
+    "FR-4": (22000.0, 130.0, 300.0, 14.0, False),
+    "ABS": (2200.0, 24.0, 40.0, 90.0, True),
+    "PLA": (3300.0, 33.0, 55.0, 68.0, True),
+    "PET": (2100.0, 30.0, 50.0, 60.0, True),
+    "Nylon (PA)": (2700.0, 40.0, 70.0, 85.0, True),
+    "POM": (2800.0, 39.0, 65.0, 110.0, True),
+    "Polycarbonate": (2300.0, 37.0, 62.0, 65.0, True),
+    "ABS (printed)": (1900.0, 14.0, 30.0, 90.0, True),
+    "PLA (printed)": (2800.0, 20.0, 40.0, 68.0, True),
+    "PETG (printed)": (1800.0, 18.0, 35.0, 60.0, True),
+}
+JOINT_THREADS = {"tapped": "Thread in the part", "nut": "Nut", "insert": "Heat-set insert"}
+JOINT_DEFAULT = {
+    "mode": "share",            # "share" of the proof load, "torque" or "preload"
+    "share": 0.6, "torque_nm": 5.0, "preload_n": 5000.0, "k_factor": 0.2, "scatter": 0.25,
+    "thread": "tapped", "clamped": 10.0, "clamped_material": "Aluminium",
+    "engagement": 9.0, "thread_material": "Aluminium", "washer": False,
+    "axial_n": 0.0, "shear_n": 0.0, "slip_friction": 0.15,
+    "assembly_c": 20.0, "cold_c": 20.0, "hot_c": 20.0}
+JOINT_CONE_DEG = 30.0           # half angle of the pressure cone in the clamped parts
+
+
+def fastener_coarse_pitch(size):
+    return float(THREAD_METRIC_COARSE[size])
+
+
+def fastener_pitches(size):
+    """Coarse pitch first, then the fine pitches (ISO 261) of a thread diameter."""
+    return [fastener_coarse_pitch(size)] + [float(p) for d, p in THREAD_METRIC_FINE
+                                            if abs(d - size) < 1e-9]
+
+
+def fastener_parameters(data=None):
+    """Validated parameters of a fastener: kind, size (thread Ø), pitch, length, grade."""
+    data = data or {}
+    p = dict(FASTENER_DEFAULT)
+    if data.get("kind") in FASTENER_KINDS:
+        p["kind"] = data["kind"]
+    try:
+        size = float(data.get("size", p["size"]))
+    except (TypeError, ValueError):
+        size = p["size"]
+    p["size"] = min(FASTENER_SIZES, key=lambda d: abs(d - size))
+    pitches = fastener_pitches(p["size"])
+    try:
+        pitch = float(data.get("pitch", pitches[0]))
+    except (TypeError, ValueError):
+        pitch = pitches[0]
+    p["pitch"] = min(pitches, key=lambda value: abs(value - pitch))
+    try:
+        p["length"] = min(500.0, max(1.0, float(data.get("length", p["length"]))))
+    except (TypeError, ValueError):
+        pass
+    if data.get("grade") in FASTENER_CLASSES:
+        p["grade"] = data["grade"]
+    return p
+
+
+def fastener_thread_length(kind, size, length):
+    """Threaded length of a screw shank: hex head screws (ISO 4017) are threaded to the head,
+    the others carry b = 2 d + 12 mm and are threaded to the head when they are shorter."""
+    return length if kind == "hex" else min(length, 2.0 * size + 12.0)
+
+
+def fastener_data(parameters):
+    """Parameters plus the dimensions of the part: d, pitch, stress area As, pitch and root
+    diameter d2 / d3, head diameter dk (the bearing diameter), head height k, key or across
+    flats s, threaded length, clearance hole, and the designation."""
+    p = fastener_parameters(parameters)
+    kind, d, P = p["kind"], p["size"], p["pitch"]
+    cap_dk, cap_key, hex_s, hex_k, csk_dk, csk_key, nut_m, w_d1, w_d2, w_h, hole = FASTENER_SIZES[d]
+    out = dict(p)
+    out.update(d=d, d2=d - 0.649519 * P, d3=d - 1.226869 * P, D1=d - 1.082532 * P,
+               As=math.pi / 4.0 * (d - 0.9382 * P) ** 2, clearance_hole=hole,
+               washer=(w_d1, w_d2, w_h), nut=(hex_s, nut_m))
+    thread = f"M{d:g}" if abs(P - fastener_coarse_pitch(d)) < 1e-9 else f"M{d:g}×{P:g}"
+    if kind in FASTENER_SCREWS:
+        L = p["length"]
+        if kind == "cap":
+            out.update(dk=cap_dk, k=d, s=cap_key, socket=0.5 * d)
+        elif kind == "hex":
+            out.update(dk=hex_s, k=hex_k, s=hex_s)
+        else:
+            out.update(dk=csk_dk, k=(csk_dk - d) / 2.0, s=csk_key, socket=0.3 * d)
+            if L <= out["k"] + P:
+                raise ValueError(f"A countersunk {thread} screw must be longer than its head "
+                                 f"({out['k']:.2f} mm).")
+        out["thread_length"] = fastener_thread_length(kind, d, L - (out["k"] if kind == "countersunk" else 0.0))
+        if out["thread_length"] < 2.0 * P:
+            raise ValueError("The screw is too short for a thread.")
+        out["name"] = f"{FASTENER_STANDARDS[kind]} {thread}×{L:g} - {p['grade']}"
+        out["label"] = f"{thread}×{L:g}"
+    elif kind == "nut":
+        out.update(s=hex_s, m=nut_m, dk=hex_s)
+        out["name"] = f"ISO 4032 {thread}"
+        out["label"] = f"Nut {thread}"
+    elif kind == "washer":
+        out.update(d1=w_d1, d2=w_d2, h=w_h, dk=w_d2)
+        out["name"] = f"ISO 7089 {d:g}"
+        out["label"] = f"Washer {d:g}"
+    else:
+        if d not in PUMP_INSERTS:
+            raise ValueError("Heat-set inserts are available from M2 to M10.")
+        hole_d, length = PUMP_INSERTS[d]
+        out.update(hole=hole_d, insert_length=length, outside=hole_d + 0.6, dk=hole_d + 0.6)
+        out["name"] = f"Heat-set insert {thread}"
+        out["label"] = f"Insert {thread}"
+    return out
+
+
+def fastener_text(data):
+    """Dimensions of a fastener as text lines."""
+    kind, d, P = data["kind"], data["d"], data["pitch"]
+    if kind in FASTENER_SCREWS:
+        Rp, Rm, Sp, _E, _alpha = FASTENER_CLASSES[data["grade"]]
+        head = {"cap": f"Head Ø {data['dk']:g} × {data['k']:g} mm, hex key {data['s']:g} mm",
+                "hex": f"Head {data['s']:g} mm across flats × {data['k']:g} mm",
+                "countersunk": f"Head Ø {data['dk']:g} × {data['k']:.2f} mm (90°), hex key {data['s']:g} mm"}[kind]
+        full = data["thread_length"] >= data["length"] - (data["k"] if kind == "countersunk" else 0.0) - 1e-9
+        return [data["name"], head,
+                f"Thread {data['thread_length']:g} mm" + (" (to the head)" if full else "") +
+                f", pitch {P:g} mm, stress area {data['As']:.2f} mm²",
+                f"Class {data['grade']}: yield {Rp:g} MPa, tensile {Rm:g} MPa → proof load "
+                f"{Sp * data['As'] / 1000.0:.2f} kN, breaks at {Rm * data['As'] / 1000.0:.2f} kN",
+                f"Clearance hole Ø {data['clearance_hole']:g} mm (ISO 273 medium)"]
+    if kind == "nut":
+        return [data["name"], f"{data['s']:g} mm across flats × {data['m']:g} mm high, pitch {P:g} mm"]
+    if kind == "washer":
+        return [data["name"], f"Ø {data['d1']:g} / {data['d2']:g} × {data['h']:g} mm"]
+    return [data["name"], f"Outside Ø {data['outside']:g} × {data['insert_length']:g} mm",
+            f"Hole in the part: Ø {data['hole']:g} mm, at least {data['insert_length'] + 1.0:g} mm deep "
+            "(typical size: check it against your inserts)"]
+
+
+def _fastener_ring(radius, count):
+    return [(radius, 2.0 * math.pi * k / count) for k in range(count)]
+
+
+def _hex_radius(across_flats, angle):
+    """Radius of a hexagon outline (corners at 0°, 60°, …) in a direction."""
+    return 0.5 * across_flats / math.cos((angle % (math.pi / 3.0)) - math.pi / 6.0)
+
+
+def fastener_mesh(parameters, columns_n=48):
+    """(vertices, triangles) of a fastener in its own coordinates, axis +Z. Screws: the face
+    under the head (countersunk: the top of the head) is at z = 0 and the shank runs to −length.
+    Nuts and washers sit on z = 0 and rise; an insert ends flush at z = 0 and runs down."""
+    data = fastener_data(parameters)
+    kind, d, P = data["kind"], data["d"], data["pitch"]
+    frame = (np.zeros(3), np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0]), np.array([0.0, 0.0, 1.0]))
+    angles = [2.0 * math.pi * k / columns_n for k in range(columns_n)]
+    if kind == "washer":
+        columns = [[(0.0, data["d2"] / 2.0, a), (data["h"], data["d2"] / 2.0, a)] for a in angles]
+        verts, tris, _faces = _polar_columns_solid(frame, columns, data["d1"], "washer")
+        return verts, tris
+    if kind == "nut":
+        s, m = data["s"], data["m"]
+        chamfer = min(0.12 * s, 0.3 * m)
+        columns = []
+        for a in angles:
+            r = _hex_radius(s, a)
+            top = min(r, 0.5 * s / math.cos(math.pi / 6.0) - chamfer)       # corners rounded off
+            columns.append([(0.0, top, a), (min(r - top, 0.5 * m - 1e-3) + 0.0, r, a),
+                            (m - min(r - top, 0.5 * m - 1e-3), r, a), (m, top, a)]
+                           if r - top > 1e-6 else [(0.0, r, a), (m, r, a)])
+        verts, tris, _faces = _polar_columns_solid(frame, columns, data["D1"], "nut")
+        return verts, tris
+    if kind == "insert":
+        R, L = data["outside"] / 2.0, data["insert_length"]
+        groove = 0.12 * data["outside"]
+        columns = [[(-L, R - groove, a), (-L + 0.25 * L, R - groove, a), (-L + 0.25 * L, R, a),
+                    (-0.5 * L, R, a), (-0.5 * L, R - groove, a), (-0.4 * L, R - groove, a),
+                    (-0.4 * L, R, a), (0.0, R, a)] for a in angles]
+        verts, tris, _faces = _polar_columns_solid(frame, columns, data["D1"], "insert")
+        return verts, tris
+    L, k, dk = data["length"], data["k"], data["dk"]
+    depth = 0.613435 * P                                    # ISO profile height of the screw thread
+    z_tip = -L
+    z_thread_end = z_tip + data["thread_length"]            # the thread runs from the tip up to here
+    z_shank_top = -k if kind == "countersunk" else 0.0
+    z_thread_end = min(z_thread_end, z_shank_top - (0.5 * P if z_shank_top - z_thread_end < 0.5 * P else 0.0))
+    chamfer = min(depth, 0.25 * d)
+    profile = thread_profile("ISO")
+    ramp = min(P, (z_thread_end - z_tip) / 2.0)
+    eps = P * 2e-3
+
+    def radius_at(angle, z):
+        phase = (z - z_tip - P * angle / (2.0 * math.pi)) % P
+        weight = min(1.0, (z_thread_end - z) / ramp)
+        r = d / 2.0 - depth * _thread_fraction(min(phase, P - phase), P, profile) * max(weight, 0.0)
+        return min(r, d / 2.0 - chamfer + (z - z_tip))      # the chamfered tip
+
+    columns = []
+    for a in angles:
+        marks = {z_tip + chamfer, z_thread_end - ramp}
+        origin = z_tip + P * a / (2.0 * math.pi)
+        first = math.floor((z_tip - origin) / P) - 1
+        for turn in range(first, first + int((z_thread_end - z_tip) / P) + 3):
+            marks.update(origin + (turn + phase) * P for phase, _ in thread_phases("ISO"))
+        column, last = [(z_tip, d / 2.0 - chamfer, a)], z_tip
+        for z in sorted(marks):
+            if last + eps < z < z_thread_end - eps:
+                column.append((z, radius_at(a, z), a)); last = z
+        column.append((z_thread_end, d / 2.0, a))
+        if z_shank_top - z_thread_end > 1e-6:
+            column.append((z_shank_top, d / 2.0, a))
+        if kind == "countersunk":
+            column.append((0.0, dk / 2.0, a))
+        elif kind == "cap":
+            edge = min(0.08 * dk, 0.3 * k)
+            column += [(0.0, dk / 2.0, a), (k - edge, dk / 2.0, a), (k, dk / 2.0 - edge, a)]
+        else:
+            r = _hex_radius(data["s"], a)
+            top = min(r, 0.5 * data["s"] / math.cos(math.pi / 6.0) - min(0.12 * data["s"], 0.3 * k))
+            column.append((0.0, r, a))
+            if r - top > 1e-6:
+                column.append((k - (r - top), r, a))
+            column.append((k, top, a))
+        columns.append(column)
+    verts, tris, _faces = _polar_columns_solid(frame, columns, 0.0, "screw")
+    if kind != "hex":
+        try:                                                # the hexagon socket
+            import manifold3d as m3
+            top = k if kind == "cap" else 0.0
+            body = m3.Manifold(m3.Mesh(np.asarray(verts, np.float32), np.asarray(tris, np.uint32)))
+            key_r = 0.5 * data["s"] / math.cos(math.pi / 6.0)
+            outline = [[key_r * math.cos(math.radians(60.0 * i)), key_r * math.sin(math.radians(60.0 * i))]
+                       for i in range(6)]
+            socket = m3.Manifold.extrude(m3.CrossSection([outline]), data["socket"] + 1.0) \
+                .translate([0.0, 0.0, top - data["socket"]])
+            mesh = (body - socket).to_mesh()
+            verts = np.asarray(mesh.vert_properties, float)[:, :3].tolist()
+            tris = [tuple(int(i) for i in t) for t in np.asarray(mesh.tri_verts)]
+        except Exception:                                   # (no manifold3d: a plain head)
+            pass
+    return verts, tris
+
+
+def fastener_frame(entry):
+    """(origin, axis) of a fastener part in the project: the centre of its seat (the face under
+    the head; countersunk screws and inserts: flush with the surface) and the direction from
+    the tip to the head."""
+    rotation = _import_rotation_matrix(entry.get("rotation", (0.0, 0.0, 0.0)))
+    return np.asarray(entry.get("position", (0.0, 0.0, 0.0)), float), rotation[:, 2].copy()
+
+
+def fastener_placement(origin, axis):
+    """(position, rotation angles) that put a fastener's seat at `origin`, its axis along `axis`."""
+    axis = _unit(np.asarray(axis, float))
+    matrix = _assembly_rotation_between(np.array([0.0, 0.0, 1.0]), axis)
+    return [float(x) for x in origin], [float(x) for x in _import_euler_angles(matrix)]
+
+
+def fastener_standard_length(needed, longest=None):
+    """The shortest standard length that is at least `needed` (and at most `longest`)."""
+    fitting = [L for L in FASTENER_LENGTHS if L >= needed - 1e-6 and (longest is None or L <= longest + 1e-6)]
+    if fitting:
+        return float(fitting[0])
+    shorter = [L for L in FASTENER_LENGTHS if longest is None or L <= longest + 1e-6]
+    return float(shorter[-1] if shorter else FASTENER_LENGTHS[0])
+
+
+def fastener_engagement(material):
+    """Usual thread engagement in a part, as a multiple of the thread diameter."""
+    E, shear, _pressure, _alpha, plastic = JOINT_MATERIALS.get(material, JOINT_MATERIALS["Aluminium"])
+    return 2.5 if plastic else 1.0 if shear >= 200.0 else 1.5
+
+
+def joint_material(name):
+    """The joint-check material for a project material name (the nearest known one)."""
+    name = str(name or "")
+    if name in JOINT_MATERIALS:
+        return name
+    lower = name.lower()
+    for key in JOINT_MATERIALS:
+        if key.lower().split(" (")[0] in lower:
+            return key
+    return "Stainless steel" if "stainless" in lower else "Aluminium"
+
+
+def hole_along_axis(vertices, point, axis, radius):
+    """(low, high) extent along the axis (from `point`) of the mesh vertices inside the hole's
+    cylinder, or None: the two ends of a bore, measured from its mesh."""
+    V = np.asarray(vertices, float).reshape(-1, 3)
+    axis = _unit(np.asarray(axis, float))
+    rel = V - np.asarray(point, float)
+    t = rel @ axis
+    rho = np.linalg.norm(rel - np.outer(t, axis), axis=1)
+    near = rho <= radius * 1.02 + 0.02
+    if int(near.sum()) < 6:
+        return None
+    return float(t[near].min()), float(t[near].max())
+
+
+def fastener_hole(entry, face_index, objects):
+    """The hole a fastener goes into, from a picked face of a solid: {"entry", "point" (on the
+    axis), "axis", "radius", "low", "high" (ends along the axis), "thread" (the Thread feature
+    of the hole or None), "open" ((low end open, high end open))}. None when the face is no
+    hole."""
+    feats = [o for o in objects if o.get("type") == "feature" and o.get("parent") is entry
+             and (o.get("feat") or {}).get("type") == "thread" and o["feat"].get("kind") == "internal"
+             and o.get("visible", True)]
+    V = np.asarray(entry["solid"][0], float)
+    T = np.asarray(entry["solid"][1], int).reshape(-1, 3)
+    face = entry["faces"][face_index]
+    tri_ids = np.asarray(list(face.get("tris", ())), int)
+    if not len(tri_ids):
+        return None
+    centroid = V[np.unique(T[tri_ids])].mean(0)
+    hole = None
+    definition = None if face.get("planar") else _fit_curved_surface(entry, face_index)
+    if definition is not None and definition[0] == "cylinder":
+        _, center, axis, _u, _v, radius, _limits, _ = definition
+        try:
+            if cylinder_face_thread_kind(entry, face_index, center, axis) == "internal":
+                hole = {"point": np.asarray(center, float), "axis": _unit(axis), "radius": float(radius),
+                        "thread": None}
+        except (IndexError, ValueError):
+            pass
+    def off_axis(feature, point):
+        feat = feature["feat"]
+        axis = _unit(np.asarray(feat["axis"], float))
+        rel = np.asarray(point, float) - np.asarray(feat["point"], float)
+        return float(np.linalg.norm(rel - (rel @ axis) * axis))
+    if hole is not None:                                    # a plain cylinder that carries a thread
+        for feature in feats:
+            feat = feature["feat"]
+            if abs(float(_unit(np.asarray(feat["axis"], float)) @ hole["axis"])) > 0.999 and \
+                    off_axis(feature, hole["point"]) < 0.05 * hole["radius"] + 0.02 and \
+                    abs(float(feat["radius"]) - hole["radius"]) < 0.1 * hole["radius"] + 0.05:
+                hole["thread"] = feat
+    elif feats:
+        feature = min(feats, key=lambda item: off_axis(item, centroid) - float(item["feat"]["radius"]))
+        feat = feature["feat"]
+        if off_axis(feature, centroid) - float(feat["radius"]) < 0.6 * float(feat["radius"]) + 0.5:
+            hole = {"point": np.asarray(feat["point"], float), "axis": _unit(np.asarray(feat["axis"], float)),
+                    "radius": float(feat["radius"]), "thread": feat}
+    if hole is None:
+        return None
+    extent = hole_along_axis(V, hole["point"], hole["axis"], hole["radius"])
+    if extent is None:
+        return None
+    hole["low"], hole["high"] = extent
+    hole["entry"] = entry
+    step = max(0.05, 0.02 * hole["radius"])
+    hole["open"] = tuple(not _drawing_point_inside(V, T, hole["point"] + hole["axis"] * t)
+                         for t in (hole["low"] - step, hole["high"] + step))
+    return hole
+
+
+def fastener_stack(hole, objects, outward, reach=None):
+    """Thickness of the other solids stacked on a hole's open end: how far their bores reach
+    along the axis beyond the end the screw enters from (0 without clamped parts), with the
+    material of the first of them."""
+    axis = hole["axis"] * outward
+    start = hole["point"] + hole["axis"] * (hole["high"] if outward > 0 else hole["low"])
+    reach = reach or 12.0 * 2.0 * hole["radius"]
+    top, material = 0.0, None
+    for other in objects:
+        if other is hole["entry"] or not _assembly_is_solid(other) or not other.get("visible", True) \
+                or other.get("fastener"):
+            continue
+        V = np.asarray(other["solid"][0], float).reshape(-1, 3)
+        rel = V - start
+        t = rel @ axis
+        rho = np.linalg.norm(rel - np.outer(t, axis), axis=1)
+        near = (rho <= 1.6 * hole["radius"] + 0.3) & (t > -0.05) & (t < reach)
+        if int(near.sum()) >= 6 and float(t[near].min()) < top + 0.6:
+            if material is None:
+                material = other.get("material")
+            top = max(top, float(t[near].max()))
+    return top, material
+
+
+def joint_settings(data=None):
+    """Validated settings of a joint check."""
+    data = data or {}
+    j = dict(JOINT_DEFAULT)
+    for key in ("share", "torque_nm", "preload_n", "k_factor", "scatter", "clamped", "engagement",
+                "axial_n", "shear_n", "slip_friction", "assembly_c", "cold_c", "hot_c"):
+        try:
+            j[key] = float(data.get(key, j[key]))
+        except (TypeError, ValueError):
+            pass
+    if data.get("mode") in ("share", "torque", "preload"):
+        j["mode"] = data["mode"]
+    if data.get("thread") in JOINT_THREADS:
+        j["thread"] = data["thread"]
+    for key in ("clamped_material", "thread_material"):
+        if data.get(key) in JOINT_MATERIALS:
+            j[key] = data[key]
+    j["washer"] = bool(data.get("washer", False))
+    j["share"] = min(1.0, max(0.05, j["share"]))
+    j["k_factor"] = min(0.6, max(0.05, j["k_factor"]))
+    j["scatter"] = min(0.6, max(0.0, j["scatter"]))
+    j["slip_friction"] = min(1.0, max(0.01, j["slip_friction"]))
+    for key in ("torque_nm", "preload_n", "engagement", "shear_n"):
+        j[key] = max(0.0, j[key])
+    j["clamped"] = max(0.1, j["clamped"])
+    if "host" in data:
+        j["host"] = str(data["host"])
+    return j
+
+
+def _joint_frustum(E, t, D, d, tangent):
+    """Stiffness (N/mm) of a pressure cone frustum: thickness t, small diameter D, hole d."""
+    return math.pi * E * d * tangent / math.log(((2.0 * t * tangent + D - d) * (D + d)) /
+                                                 ((2.0 * t * tangent + D + d) * (D - d)))
+
+
+def joint_check(fastener, settings=None):
+    """Check of a screwed joint (simplified VDI 2230): preload from the tightening torque,
+    strength of the screw, thread stripping, how an outside load is shared and when the joint
+    opens, slipping, pressure under the head, and the preload change with temperature.
+    Forces in N, lengths in mm, stresses in MPa, torque in N·m. Returns a dict of results with
+    "warnings"."""
+    data = fastener_data(fastener)
+    if data["kind"] not in FASTENER_SCREWS:
+        raise ValueError("The joint check needs a screw.")
+    j = joint_settings(settings)
+    d, P, As, d2 = data["d"], data["pitch"], data["As"], data["d2"]
+    Rp, Rm, Sp, Es, alpha_s = FASTENER_CLASSES[data["grade"]]
+    Ep, _shear_p, pressure_p, alpha_p, plastic_p = JOINT_MATERIALS[j["clamped_material"]]
+    _En, shear_n, _pn, _an, plastic_n = JOINT_MATERIALS[j["thread_material"]]
+    washer = data["washer"]
+    dw = washer[1] if j["washer"] else data["dk"]            # bearing diameter under the head
+    if data["kind"] == "hex" and not j["washer"]:
+        dw = 0.95 * data["s"]
+    dh = data["clearance_hole"]
+    K = j["k_factor"]
+    # friction that belongs to the nut factor K (the same in the thread and under the head)
+    Dkm = 0.5 * (dw + dh)
+    mu = max(0.02, (K * d - 0.159 * P) / (0.577 * d2 + 0.5 * Dkm))
+    thread_arm = 0.159 * P + 0.577 * d2 * mu                 # thread torque per N of preload, mm
+    d_s = math.sqrt(4.0 * As / math.pi)
+    twist = 4.0 * thread_arm / d_s                           # shear / tension stress in tightening
+    combined = math.sqrt(1.0 + 3.0 * twist * twist)
+    proof = Sp * As
+    preload_yield = 0.9 * Rp * As / combined                 # 90 % of yield with the tightening twist
+    if j["mode"] == "torque":
+        preload = j["torque_nm"] * 1000.0 / (K * d)
+    elif j["mode"] == "preload":
+        preload = j["preload_n"]
+    else:
+        preload = j["share"] * proof
+    torque = K * d * preload / 1000.0
+    low, high = preload * (1.0 - j["scatter"]), preload * (1.0 + j["scatter"])
+    out = {"data": data, "settings": j, "preload": preload, "preload_min": low, "preload_max": high,
+           "torque": torque, "friction": mu, "proof_load": proof,
+           "torque_max": K * d * preload_yield / 1000.0, "preload_yield": preload_yield,
+           "tightening_stress": high / As * combined, "warnings": []}
+    warn = out["warnings"].append
+    out["tightening_safety"] = Rp / max(out["tightening_stress"], 1e-9)
+    # stiffness of the screw (head, plain shank, free thread, engaged thread) and of the parts
+    lk = j["clamped"] + (washer[2] if j["washer"] else 0.0)
+    A_n, A_3 = math.pi / 4.0 * d * d, math.pi / 4.0 * data["d3"] ** 2
+    grip_len = data["length"] - (data["k"] if data["kind"] == "countersunk" else 0.0)
+    plain = max(0.0, min(lk, grip_len - data["thread_length"]))
+    resilience_s = (0.4 * d / A_n + plain / A_n + (lk - plain) / A_3 + 0.5 * d / A_3 +
+                    (0.4 if j["thread"] == "nut" else 0.33) * d / A_n) / Es
+    tangent = math.tan(math.radians(JOINT_CONE_DEG))
+    if j["thread"] == "nut":                                 # two cones meeting in the middle
+        k_parts = _joint_frustum(Ep, lk / 2.0, dw, dh, tangent) / 2.0
+    else:                                                    # one cone widening into the body
+        k_parts = _joint_frustum(Ep, lk, dw, dh, tangent)
+    k_screw = 1.0 / resilience_s
+    phi = k_screw / (k_screw + k_parts)
+    out.update(k_screw=k_screw, k_parts=k_parts, load_factor=phi, grip=lk)
+    # settling of the surfaces (VDI 2230 estimate) takes preload away
+    settle_mm = 3.29e-3 * (lk / d) ** 0.34
+    settle = settle_mm * k_screw * k_parts / (k_screw + k_parts)
+    out["settling"] = settle
+    # outside loads
+    FA, FQ = j["axial_n"], j["shear_n"]
+    clamp_min = low - settle - (1.0 - phi) * max(FA, 0.0)
+    out["clamp_min"] = clamp_min
+    out["opening_load"] = max(0.0, (low - settle) / (1.0 - phi))
+    screw_max = high + phi * max(FA, 0.0)
+    out["screw_force_max"] = screw_max
+    out["working_stress"] = math.sqrt((screw_max / As) ** 2 + 3.0 * (0.5 * twist * high / As) ** 2)
+    out["yield_safety"] = Rp / max(out["working_stress"], 1e-9)
+    out["break_safety"] = Rm * As / max(screw_max, 1e-9)
+    out["slip_safety"] = (clamp_min * j["slip_friction"] / FQ) if FQ > 0 else None
+    area_head = math.pi / 4.0 * (dw * dw - dh * dh)
+    out["head_pressure"] = screw_max / area_head
+    out["head_pressure_allowed"] = pressure_p
+    # thread stripping: shear areas per mm of engagement (ISO profile, nominal sizes)
+    le = j["engagement"]
+    strip_screw = 0.6 * Rm * 0.75 * math.pi * data["D1"]             # N per mm, the screw's thread
+    if j["thread"] == "nut":
+        strip_part = strip_screw                                     # a nut of the screw's class
+        le = data["nut"][1]
+        out["thread_material"] = f"nut M{d:g}"
+    elif j["thread"] == "insert":
+        hole_d, insert_len = PUMP_INSERTS.get(d, (d + 1.6, 1.5 * d))
+        # the insert's own thread is brass; what gives way is the plastic around the insert
+        le = min(le, insert_len) if le > 0 else insert_len
+        strip_part = min(JOINT_MATERIALS["Brass"][1] * 0.875 * math.pi * d,
+                         shear_n * math.pi * (hole_d + 0.6) * 1.0)
+        out["thread_material"] = f"insert in {j['thread_material']}"
+    else:
+        strip_part = shear_n * 0.875 * math.pi * d
+        out["thread_material"] = j["thread_material"]
+    strip_per_mm = min(strip_screw, strip_part)
+    out["engagement"] = le
+    out["strip_force"] = strip_per_mm * le
+    out["strip_weakest"] = "screw thread" if strip_screw <= strip_part else "thread in the part"
+    out["engagement_needed"] = Rm * As / strip_per_mm               # the screw breaks before the thread strips
+    out["strip_safety"] = out["strip_force"] / max(screw_max, 1e-9)
+    # temperature: different expansion of screw and parts changes the preload
+    change_per_k = (alpha_p - alpha_s) * 1e-6 * lk * k_screw * k_parts / (k_screw + k_parts)
+    out["thermal_per_k"] = change_per_k
+    out["thermal"] = []
+    for label, temperature in (("cold", j["cold_c"]), ("hot", j["hot_c"])):
+        delta = change_per_k * (temperature - j["assembly_c"])
+        out["thermal"].append({"label": label, "temperature": temperature, "change": delta,
+                               "clamp_min": clamp_min + delta,
+                               "stress": (screw_max + max(delta, 0.0)) / As})
+    # ── warnings ──
+    size = f"M{d:g}"
+    if out["tightening_safety"] < 1.0 / 0.9 - 1e-9:        # more than 90 % of the yield strength
+        warn(f"Tightening can yield the screw: at the upper end of the preload range the stress is "
+             f"{out['tightening_stress']:.0f} MPa (yield {Rp:g} MPa). Stay below "
+             f"{out['torque_max'] / (1.0 + j['scatter']):.3g} N·m, or use a higher class.")
+    if out["yield_safety"] < 1.0:
+        warn(f"The screw yields under the working load ({out['working_stress']:.0f} MPa, yield {Rp:g} MPa).")
+    if out["strip_safety"] < 1.0:
+        warn(f"The thread strips ({out['strip_weakest']}): it holds {out['strip_force']:.0f} N, the "
+             f"screw pulls with up to {screw_max:.0f} N.")
+    elif le < out["engagement_needed"] - 1e-6:
+        text = (f"Thread engagement {le:.3g} mm: the thread would strip before the screw breaks "
+                f"(needs {out['engagement_needed']:.3g} mm = {out['engagement_needed'] / d:.2g} × d).")
+        if j["thread"] == "tapped" and plastic_n:
+            text += f" In plastic use a heat-set insert or a nut for {size}."
+        warn(text)
+    if clamp_min <= 0.0:
+        warn(f"The joint opens: with the lowest preload, settling and the outside load no clamp "
+             f"force is left (it opens at {out['opening_load']:.0f} N).")
+    if out["slip_safety"] is not None and out["slip_safety"] < 1.0:
+        warn(f"The parts slip sideways: friction holds {clamp_min * j['slip_friction']:.0f} N, the "
+             f"shear load is {FQ:.0f} N. More preload, more screws or a pin.")
+    if out["head_pressure"] > pressure_p:
+        warn(f"Pressure under the head {out['head_pressure']:.0f} MPa is above what "
+             f"{j['clamped_material']} takes ({pressure_p:g} MPa): the head digs in and preload is "
+             "lost. Use a washer or less preload.")
+    for case in out["thermal"]:
+        if abs(case["temperature"] - j["assembly_c"]) < 1e-9:
+            continue
+        if case["clamp_min"] <= 0.0 < clamp_min:
+            warn(f"At {case['temperature']:g} °C the joint comes loose: the preload changes by "
+                 f"{case['change']:+.0f} N.")
+        elif case["stress"] > Rp:
+            warn(f"At {case['temperature']:g} °C the screw is overloaded: the preload changes by "
+                 f"{case['change']:+.0f} N ({case['stress']:.0f} MPa, yield {Rp:g} MPa).")
+    if plastic_p or (plastic_n and j["thread"] != "nut"):
+        warn("Plastic creeps under load: the preload drops over time, more when warm. This loss is "
+             "not included; tighten moderately and use washers.")
+    return out
+
+
+def joint_text(result):
+    """The results of joint_check as text lines (without the warnings)."""
+    data, j = result["data"], result["settings"]
+    d = data["d"]
+    lines = [
+        f"{data['name']}: preload {result['preload']:.0f} N "
+        f"({result['preload_min']:.0f} … {result['preload_max']:.0f} N with ±{100 * j['scatter']:.0f} % "
+        f"from friction) = {100.0 * result['preload'] / result['proof_load']:.0f} % of the proof load",
+        f"Tightening torque {result['torque']:.3g} N·m (K = {j['k_factor']:g}, friction ≈ "
+        f"{result['friction']:.2f}); the screw starts to yield at about {result['torque_max']:.3g} N·m",
+        f"Tightening: {result['tightening_stress']:.0f} MPa at the highest preload → safety "
+        f"{result['tightening_safety']:.2f} against yield",
+        f"Stiffness: screw {result['k_screw'] / 1000.0:.3g} kN/mm, parts {result['k_parts'] / 1000.0:.3g} "
+        f"kN/mm → {100.0 * result['load_factor']:.0f} % of an outside load goes into the screw",
+        f"Settling takes about {result['settling']:.0f} N; clamp force left at least "
+        f"{result['clamp_min']:.0f} N; the joint opens at {result['opening_load']:.0f} N",
+        f"Working load: screw force up to {result['screw_force_max']:.0f} N, "
+        f"{result['working_stress']:.0f} MPa → safety {result['yield_safety']:.2f} against yield, "
+        f"{result['break_safety']:.2f} against breaking"]
+    if result["slip_safety"] is not None:
+        lines.append(f"Slipping: safety {result['slip_safety']:.2f} (friction {j['slip_friction']:g})")
+    lines += [
+        f"Thread ({result['thread_material']}): {result['engagement']:.3g} mm engaged holds "
+        f"{result['strip_force']:.0f} N → safety {result['strip_safety']:.2f} ({result['strip_weakest']} "
+        f"gives way first); {result['engagement_needed']:.3g} mm = "
+        f"{result['engagement_needed'] / d:.2g} × d needed so the screw breaks first",
+        f"Pressure under the head {result['head_pressure']:.0f} MPa (allowed {result['head_pressure_allowed']:g} MPa)",
+        f"Temperature: preload changes by {result['thermal_per_k']:+.1f} N per K"]
+    for case in result["thermal"]:
+        if abs(case["temperature"] - j["assembly_c"]) > 1e-9:
+            lines.append(f"  at {case['temperature']:g} °C: {case['change']:+.0f} N, clamp force "
+                         f"at least {case['clamp_min']:.0f} N, screw {case['stress']:.0f} MPa")
+    return lines
+
+
+def joint_report_html(entries):
+    """One section per joint for the report: entries = [(title, result)]."""
+    import html as _html
+    parts = ["<html><body style='font-family:Arial; font-size:10pt'>",
+             "<h2>Screw joints</h2>",
+             "<p>Simplified check after VDI 2230. The preload from a tightening torque is uncertain "
+             "by about ±25 % because of friction; fatigue and creep of plastics are not checked.</p>"]
+    for title, result in entries:
+        data, j = result["data"], result["settings"]
+        parts.append(f"<h3>{_html.escape(title)}</h3>")
+        thread = {"tapped": f"thread in {j['thread_material']}", "nut": "nut",
+                  "insert": f"heat-set insert in {j['thread_material']}"}[j["thread"]]
+        parts.append("<p>" + _html.escape(
+            f"Clamped: {j['clamped']:g} mm {j['clamped_material']}"
+            f"{' with washer' if j['washer'] else ''}; {thread}, {result['engagement']:.3g} mm engaged. "
+            f"Loads: {j['axial_n']:g} N along the screw, {j['shear_n']:g} N across. "
+            f"Assembled at {j['assembly_c']:g} °C, used from {j['cold_c']:g} to {j['hot_c']:g} °C.") + "</p>")
+        parts.append("<ul>" + "".join(f"<li>{_html.escape(line)}</li>" for line in joint_text(result)) + "</ul>")
+        if result["warnings"]:
+            parts.append("<ul>" + "".join(f"<li style='color:#b00020'>⚠ {_html.escape(text)}</li>"
+                                          for text in result["warnings"]) + "</ul>")
+        else:
+            parts.append("<p style='color:#1b7f3b'>No warnings.</p>")
+    parts.append("</body></html>")
+    return "".join(parts)
+
+
+def assembly_fastener(component, objects):
+    """(fastener data, joint settings, seat point, axis) in world coordinates of a component
+    that is a screw made with the Fastener tool, else None."""
+    if not component or component.get("kind") != "project":
+        return None
+    source = assembly_find_source(component.get("source_name"), objects)
+    data = (source or {}).get("fastener")
+    if not data:
+        return None
+    origin, axis = fastener_frame(source)
+    return (data, data.get("joint"), assembly_world_point(component, origin),
+            assembly_world_direction(component, axis))
+
+
+def assembly_place_fasteners(assembly, objects):
+    """Fasteners placed in a hole of another part follow that part into the assembly: each one
+    whose host part is in the assembly, and that is not aligned to anything yet, is put where it
+    sits in the project and aligned to the host (axis and seat). Returns the names placed."""
+    placed = []
+    for component in assembly["components"]:
+        found = assembly_fastener(component, objects)
+        host_name = (found[0].get("host") or (found[0].get("joint") or {}).get("host")) if found else None
+        if not host_name or any(c["moving"] == component["name"] for c in assembly["constraints"]):
+            continue
+        host = next((c for c in assembly["components"]
+                     if c.get("kind") == "project" and c.get("source_name") == host_name), None)
+        if host is None:
+            continue
+        source = assembly_find_source(component.get("source_name"), objects)
+        origin, axis = fastener_frame(source)
+        # the fastener takes the host's placement: both keep their project positions
+        rotation = _import_rotation_matrix(host["rotation"])
+        pivot_h, pivot_f = np.asarray(host["pivot"], float), np.asarray(component["pivot"], float)
+        component["rotation"] = [float(x) for x in host["rotation"]]
+        component["position"] = [float(x) for x in np.asarray(host["position"], float) + pivot_h - pivot_f
+                                 + rotation @ (pivot_f - pivot_h)]
+        point, normal = assembly_world_point(component, origin), assembly_world_direction(component, axis)
+        assembly_add_mate(assembly, component, host, point, normal, point, normal,
+                          "screw axis", "hole axis")
+        placed.append(component["name"])
+    return placed
+
+
+def assembly_place_magnets(assembly, objects):
+    """Coil and armature of an electromagnet follow its core into the assembly: each one whose
+    core is in the assembly, and that is not aligned to anything yet, is put where it sits in
+    the project (the armature at the open gap); the coil is also aligned to the core, so it
+    stays on it. Returns the names placed."""
+    def magnet_of(component):
+        if component.get("kind") != "project":
+            return None
+        return (assembly_find_source(component.get("source_name"), objects) or {}).get("magnet")
+    cores = {}
+    for component in assembly["components"]:
+        data = magnet_of(component)
+        if data and data.get("role") == "core":
+            cores[data.get("set")] = component
+    placed = []
+    for component in assembly["components"]:
+        data = magnet_of(component)
+        host = cores.get(data.get("set")) if data and data.get("role") in ("coil", "armature") else None
+        if host is None or any(component["name"] in (c["moving"], c.get("target"))
+                               for c in assembly["constraints"]):
+            continue
+        rotation = _import_rotation_matrix(host["rotation"])
+        pivot_h, pivot_c = np.asarray(host["pivot"], float), np.asarray(component["pivot"], float)
+        new_rotation = [float(x) for x in host["rotation"]]
+        new_position = [float(x) for x in np.asarray(host["position"], float) + pivot_h - pivot_c
+                        + rotation @ (pivot_c - pivot_h)]
+        if data["role"] == "armature" and placed.count(component["name"]) == 0 and \
+                np.allclose(component["position"], new_position, atol=1e-9) and \
+                np.allclose(component["rotation"], new_rotation, atol=1e-9):
+            continue
+        component["rotation"], component["position"] = new_rotation, new_position
+        if data["role"] == "coil":
+            pole, _armature = magnet_pole_points(data)
+            point = assembly_world_point(component, pole)
+            normal = assembly_world_direction(component, np.array([0.0, 0.0, 1.0]))
+            assembly_add_mate(assembly, component, host, point, normal, point, normal,
+                              "coil axis", "core axis")
+        placed.append(component["name"])
+    return placed
+
+
 # ── tolerance stack-up (Technical Drawing, Phase 5) ────────────────────────────
 def tol_dimension_deviations(nominal, tolerance, general="ISO 2768-m"):
     """(upper, lower) deviation in mm of a dimension: its own tolerance, else the general
@@ -31156,6 +32485,632 @@ class SpringDialog(QDialog):
                                     [f"⚠ {text}" for text in design["warnings"]]).rstrip())
 
 
+class MagnetCurve(QWidget):
+    """Force against the air gap of an electromagnet, with its return spring."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMinimumSize(360, 190)
+        self._gaps = self._forces = self._spring = None
+        self._log = False
+
+    def set_curves(self, gaps, forces, spring=None):
+        self._gaps, self._forces, self._spring = gaps, forces, spring
+        # a force that spans decades reads better on a logarithmic axis
+        positive = [f for f in forces if f > 0] if forces is not None else []
+        self._log = bool(positive) and max(positive) > 30.0 * min(positive)
+        self.update()
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.fillRect(self.rect(), QColor(28, 31, 36))
+        if self._gaps is None or len(self._gaps) < 2:
+            return
+        left, top, right, bottom = 52, 10, self.width() - 12, self.height() - 26
+        gaps = np.asarray(self._gaps, float)
+        curves = [(np.asarray(self._forces, float), QColor(240, 150, 60), "Magnet")]
+        if self._spring is not None:
+            curves.append((np.asarray(self._spring, float), QColor(110, 190, 255), "Spring"))
+        values = np.concatenate([c[0] for c in curves])
+        values = values[np.isfinite(values) & (values > 0)] if self._log else values[np.isfinite(values)]
+        if not len(values):
+            return
+        low = math.log10(values.min()) if self._log else 0.0
+        high = math.log10(values.max()) if self._log else max(float(values.max()), 1e-12)
+        if high - low < 1e-9:
+            high = low + 1.0
+        span = max(float(gaps[-1] - gaps[0]), 1e-12)
+
+        def point(gap, force):
+            level = math.log10(max(force, 10 ** low)) if self._log else force
+            return QPointF(left + (gap - gaps[0]) / span * (right - left),
+                           bottom - (level - low) / (high - low) * (bottom - top))
+        painter.setPen(QPen(QColor(90, 96, 106), 1))
+        painter.drawRect(left, top, right - left, bottom - top)
+        painter.setPen(QColor(170, 178, 189))
+        font = painter.font(); font.setPointSize(8); painter.setFont(font)
+        for share in (0.0, 0.5, 1.0):
+            level = low + share * (high - low)
+            text = f"{10 ** level if self._log else level:.3g}"
+            y = bottom - share * (bottom - top)
+            painter.drawText(QRectF(0, y - 8, left - 5, 16), Qt.AlignRight | Qt.AlignVCenter, text)
+            gap = gaps[0] + share * span
+            painter.drawText(QRectF(left + share * (right - left) - 30, bottom + 3, 60, 16),
+                             Qt.AlignCenter, f"{gap:.3g}")
+        painter.drawText(QRectF(left, bottom + 12, right - left, 14), Qt.AlignRight, "gap mm")
+        painter.drawText(QRectF(left + 4, top + 2, 120, 14), Qt.AlignLeft,
+                         "force N" + (" (log)" if self._log else ""))
+        for index, (forces, color, title) in enumerate(curves):
+            painter.setPen(QPen(color, 2))
+            path = QPolygonF([point(g, f) for g, f in zip(gaps, forces) if math.isfinite(f)])
+            painter.drawPolyline(path)
+            painter.drawText(QRectF(right - 70, top + 4 + 14 * index, 66, 14), Qt.AlignRight, title)
+
+
+class MagnetDialog(QDialog):
+    """Electromagnet tool: shape, core, coil and drive of an electromagnet, solenoid or relay,
+    with the force against the air gap from a magnetic circuit."""
+
+    def __init__(self, parent, parameters=None):
+        super().__init__(parent)
+        self.setWindowTitle("Electromagnet")
+        p = magnet_parameters(parameters)
+        layout = QHBoxLayout(self)
+        left = QVBoxLayout()
+        layout.addLayout(left)
+        form = QFormLayout()
+        left.addLayout(form)
+
+        def combo(items, current):
+            box = QComboBox()
+            for key, text in items:
+                box.addItem(text, key)
+            box.setCurrentIndex(max(0, box.findData(current)))
+            return box
+
+        def spin(key, low, high, suffix, step, decimals=2, tip=None):
+            box = QDoubleSpinBox()
+            box.setRange(low, high); box.setDecimals(decimals); box.setSingleStep(step)
+            box.setSuffix(suffix); box.setValue(p[key]); box.setKeyboardTracking(False)
+            if tip:
+                box.setToolTip(tip)
+            self._spins[key] = box
+            return box
+        self._spins = {}
+        self.shape = combo(MAGNET_SHAPES.items(), p["shape"])
+        self.core = combo([(key, item[0]) for key, item in MAGNET_CORES.items()], p["core"])
+        self.drive = combo((("voltage", "Voltage"), ("current", "Current")), p["drive"])
+        self.insulation = combo([(key, f"Class {key} ({limit:.0f} °C)")
+                                 for key, limit in MAGNET_INSULATION.items()], p["insulation"])
+        self.turns = QSpinBox()
+        self.turns.setRange(0, 1000000); self.turns.setSpecialValueText("as many as fit")
+        self.turns.setMinimumWidth(130)
+        self.turns.setValue(p["turns"]); self.turns.setKeyboardTracking(False)
+        self._core_label, self._frame_label = QLabel("Core diameter:"), QLabel("Frame thickness:")
+        form.addRow("Shape:", self.shape)
+        form.addRow("Core material:", self.core)
+        form.addRow(self._core_label, spin("core_d", 0.5, 1000.0, " mm", 1.0))
+        form.addRow("Coil length:", spin("coil_length", 2.0, 2000.0, " mm", 1.0,
+                                         tip="Length of the coil with its bobbin"))
+        form.addRow("Coil outside Ø:", spin("coil_od", 1.0, 2000.0, " mm", 1.0))
+        form.addRow(self._frame_label, spin("frame_t", 0.2, 500.0, " mm", 0.5,
+                                            tip="Thickness of the iron around the coil"))
+        form.addRow("Air gap (open):", spin("gap", 0.0, 500.0, " mm", 0.1, 3,
+                                            tip="Gap between armature and pole in the open position: "
+                                                "the solids are built with it"))
+        form.addRow("Rest gap (closed):", spin("residual", 0.0, 50.0, " mm", 0.01, 3,
+                                               tip="Non-magnetic gap that stays when closed (a shim, "
+                                                   "plating or a rivet): it limits the holding force "
+                                                   "and lets the armature drop off"))
+        form.addRow("Wire diameter:", spin("wire_d", 0.02, 5.0, " mm", 0.05, 3,
+                                           tip="Bare copper diameter; the enamel is added from a table"))
+        form.addRow("Turns:", self.turns)
+        form.addRow("Drive:", self.drive)
+        self._voltage_label, self._current_label = QLabel("Voltage:"), QLabel("Current:")
+        form.addRow(self._voltage_label, spin("voltage", 0.0, 1e5, " V", 1.0, 3))
+        form.addRow(self._current_label, spin("current", 0.0, 1e4, " A", 0.1, 4))
+        form.addRow("Coil temperature:", spin("temperature", -60.0, 300.0, " °C", 5.0, 1,
+                                              tip="For the resistance: a warm coil draws less current"))
+        form.addRow("Insulation:", self.insulation)
+        form.addRow("Fringing:", spin("fringing", 0.0, 3.0, "", 0.1, 2,
+                                      tip="How far the field bulges out at the gap: the pole grows by "
+                                          "this × the gap on every side. 1 = usual estimate, 0 = none"))
+        form.addRow("Leakage:", spin("leakage", 0.0, 10.0, "", 0.05, 2,
+                                     tip="Core flux ÷ gap flux (flux that bypasses the gap). "
+                                         "0 = the usual value of the shape"))
+        self._spins["leakage"].setSpecialValueText("usual")
+        form.addRow(QLabel("<b>Return spring</b> (optional)"))
+        form.addRow("Force when open:", spin("spring_force", 0.0, 1e7, " N", 0.1, 3,
+                                             tip="Force of the return spring on the armature in the open position"))
+        form.addRow("Rate:", spin("spring_rate", 0.0, 1e6, " N/mm", 0.1, 3,
+                                  tip="The spring force rises by this per mm the armature closes"))
+        form.addRow("Target force:", spin("target_force", 0.0, 1e7, " N", 0.5, 3,
+                                          tip="Optional: shows the ampere-turns this force needs at the open gap"))
+        self._spins["target_force"].setSpecialValueText("none")
+        right = QVBoxLayout()
+        layout.addLayout(right, 1)
+        self.curve = MagnetCurve()
+        right.addWidget(self.curve)
+        self.info = QLabel()
+        self.info.setTextFormat(Qt.PlainText)
+        self.info.setWordWrap(True)
+        self.info.setMinimumWidth(480)
+        self.info.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        right.addWidget(self.info, 1)
+        note = QLabel("A magnetic circuit, not a field simulation: expect about ±20–30 % on the force "
+                      "(fringing and leakage are estimates). No eddy currents, hysteresis or AC.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color:#aab2bd;")
+        right.addWidget(note)
+        self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.buttons.button(QDialogButtonBox.Ok).setText("Insert")
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        right.addWidget(self.buttons)
+        for box in (self.shape, self.core, self.drive, self.insulation):
+            box.currentIndexChanged.connect(self._update)
+        for box in list(self._spins.values()) + [self.turns]:
+            box.valueChanged.connect(self._update)
+        _style_dialog_widgets(self)
+        self._update()
+
+    def parameters(self):
+        data = {key: box.value() for key, box in self._spins.items()}
+        data.update(shape=self.shape.currentData(), core=self.core.currentData(),
+                    drive=self.drive.currentData(), insulation=self.insulation.currentData(),
+                    turns=self.turns.value())
+        return magnet_parameters(data)
+
+    def _update(self, *_):
+        p = self.parameters()
+        voltage = p["drive"] == "voltage"
+        for widget in (self._voltage_label, self._spins["voltage"]):
+            widget.setVisible(voltage)
+        for widget in (self._current_label, self._spins["current"]):
+            widget.setVisible(not voltage)
+        ei = p["shape"] == "ei"
+        self._core_label.setText("Centre limb (square):" if ei else "Core diameter:")
+        for widget in (self._frame_label, self._spins["frame_t"]):
+            widget.setVisible(not ei)
+        try:
+            design = magnet_design(p)
+        except ValueError as ex:
+            self.info.setText(f"⚠ {ex}")
+            self.curve.set_curves(None, None)
+            self.buttons.button(QDialogButtonBox.Ok).setEnabled(False)
+            return
+        self.buttons.button(QDialogButtonBox.Ok).setEnabled(True)
+        gaps, forces = design["curve"]
+        spring = magnet_spring_force(p, gaps) if design["switching"] is not None else None
+        self.curve.set_curves(gaps if p["core"] != "air" else None, forces, spring)
+        self.info.setText("\n".join(magnet_text(design) + [""] +
+                                    [f"⚠ {text}" for text in design["warnings"]]).rstrip())
+
+
+def fastener_fit(hole, objects, view_dir=None):
+    """How a fastener goes into a hole: {"threaded", "size", "pitch" (None when no standard
+    screw fits), "through", "outward" (+1 / −1 along the hole axis: the side the head is on),
+    "start" (centre of the hole's end on that side), "axis" (pointing out of the hole),
+    "depth", "clamped", "clamped_material", "behind" (parts stacked on the far side),
+    "host", "host_material", "diameter"}."""
+    feat = hole["thread"]
+    low_open, high_open = hole["open"]
+    through = low_open and high_open
+    stacks = {+1: fastener_stack(hole, objects, +1) if high_open else (0.0, None),
+              -1: fastener_stack(hole, objects, -1) if low_open else (0.0, None)}
+    if not through:
+        outward = 1 if high_open or not low_open else -1
+    elif stacks[1][0] > 1e-6 or stacks[-1][0] > 1e-6:
+        outward = 1 if stacks[1][0] >= stacks[-1][0] else -1
+    elif feat is not None:                                   # the end the thread starts at
+        outward = 1 if abs(hole["high"]) <= abs(hole["low"]) else -1
+    else:
+        outward = 1 if view_dir is None or float(np.asarray(view_dir, float) @ hole["axis"]) >= 0 else -1
+    diameter = 2.0 * hole["radius"]
+    size = pitch = None
+    if feat is not None:
+        nominal = float(feat.get("nominal", diameter))
+        if feat.get("standard") in ("ISO", "ISO fine") and \
+                any(abs(nominal - d) < 1e-6 for d in FASTENER_SIZES):
+            size = min(FASTENER_SIZES, key=lambda d: abs(d - nominal))
+            pitch = min(fastener_pitches(size), key=lambda p: abs(p - float(feat["pitch"])))
+            if abs(pitch - float(feat["pitch"])) > 1e-6:
+                size = pitch = None
+    else:
+        fitting = [d for d in FASTENER_SIZES if d <= diameter - 0.05]
+        if fitting and diameter <= 1.35 * max(fitting) + 0.5:
+            size = max(fitting)
+            pitch = fastener_coarse_pitch(size)
+    def fit(side):
+        return {"threaded": feat is not None, "size": size, "pitch": pitch, "through": through,
+                "outward": side, "axis": hole["axis"] * side,
+                "start": hole["point"] + hole["axis"] * (hole["high"] if side > 0 else hole["low"]),
+                "depth": hole["high"] - hole["low"], "clamped": stacks[side][0],
+                "clamped_material": stacks[side][1], "behind": stacks[-side][0],
+                "host": hole["entry"]["name"], "host_material": hole["entry"].get("material"),
+                "diameter": diameter}
+    result = fit(outward)
+    result["flipped"] = fit(-outward) if through else None
+    return result
+
+
+def fastener_plan(parameters, fit, washer=False, nut=False):
+    """Where the parts of a screw joint go for a hole: {"length" (suggested), "longest" (None or
+    what the hole allows), "parts": [(parameters, origin, axis)], "joint" (settings for the
+    joint check), "notes"}. Without a hole (`fit` None) the part is made at the origin."""
+    p = fastener_parameters(parameters)
+    kind = p["kind"]
+    if fit is None:
+        return {"length": p["length"], "longest": None, "notes": [],
+                "parts": [(p, np.zeros(3), np.array([0.0, 0.0, 1.0]))], "joint": None}
+    data = fastener_data(p)
+    d, P = data["d"], data["pitch"]
+    axis, start = fit["axis"], fit["start"]
+    notes, parts = [], []
+    if kind in ("nut", "washer", "insert"):
+        if kind == "insert":
+            if abs(fit["diameter"] - data["hole"]) > 0.25:
+                notes.append(f"The insert needs a hole of Ø {data['hole']:g} mm; this one is "
+                             f"Ø {fit['diameter']:.2f} mm.")
+            if fit["depth"] < data["insert_length"] - 1e-6:
+                notes.append(f"The hole is only {fit['depth']:.2f} mm deep; the insert is "
+                             f"{data['insert_length']:g} mm long.")
+        return {"length": p["length"], "longest": None, "notes": notes, "joint": None,
+                "parts": [(p, start + axis * fit["clamped"], axis)]}
+    washer_h = data["washer"][2] if washer else 0.0
+    nut = bool(nut and fit["through"] and not fit["threaded"])
+    host_material = joint_material(fit["host_material"])
+    if nut:
+        grip = fit["clamped"] + fit["depth"] + fit["behind"] + (2.0 * washer_h if washer else 0.0)
+        needed, longest = grip + data["nut"][1] + 2.0 * P, None
+    else:
+        grip = fit["clamped"] + washer_h
+        needed = grip + min(fastener_engagement(host_material) * d, fit["depth"])
+        longest = grip + fit["depth"] - (0.0 if fit["through"] else 0.5 * P)
+    head = data["k"] if kind == "countersunk" else 0.0       # a countersunk head lies in the part
+    length = fastener_standard_length(needed + head, None if longest is None else longest + head)
+    seat = start + axis * (fit["clamped"] + washer_h)
+    parts.append((dict(p), seat, axis))
+    wp = dict(p, kind="washer")
+    if washer and kind != "countersunk":
+        parts.append((wp, start + axis * fit["clamped"], axis))
+    elif washer:
+        notes.append("A countersunk head takes no washer.")
+        washer_h, washer = 0.0, False
+    if nut:
+        far = start - axis * (fit["depth"] + fit["behind"])
+        if washer:
+            parts.append((wp, far, -axis))
+        parts.append((dict(p, kind="nut"), far - axis * washer_h, -axis))
+    engagement = data["nut"][1] if nut else max(0.0, min(p["length"] - head - grip, fit["depth"]))
+    if not fit["threaded"] and not nut:
+        notes.append("The hole has no thread: add one with the Thread tool, or use a nut or an insert.")
+    if fit["threaded"] and fit["size"] is None:
+        notes.append("The hole's thread is not a metric screw thread from M2 to M24.")
+    elif fit["size"] is not None and (abs(fit["size"] - d) > 1e-6 or
+                                      (fit["threaded"] and abs(fit["pitch"] - P) > 1e-6)):
+        wanted = f"M{fit['size']:g}" + (f"×{fit['pitch']:g}" if fit["threaded"] else "")
+        notes.append(f"The hole is made for {wanted}.")
+    if longest is not None and p["length"] - head > longest + 1e-6:
+        notes.append(f"The screw is too long for the hole: at most {longest + head:.1f} mm.")
+    if not nut and p["length"] - head - grip < 0.8 * d - 1e-6:
+        notes.append(f"Only {max(0.0, p['length'] - head - grip):.1f} mm of thread engage; "
+                     f"use at least {0.8 * d:.1f} mm.")
+    joint = joint_settings({
+        "thread": "nut" if nut else "tapped", "washer": washer,
+        "clamped": max(0.1, grip - washer_h if not nut else grip - 2.0 * washer_h),
+        "clamped_material": joint_material(fit["clamped_material"] or fit["host_material"]),
+        "engagement": engagement, "thread_material": host_material, "host": fit["host"]})
+    return {"length": length, "longest": None if longest is None else longest + head,
+            "parts": parts, "joint": joint, "notes": notes}
+
+
+class FastenerDialog(QDialog):
+    """Fastener tool: a screw, nut, washer or heat-set insert in a standard size. With a hole
+    picked before (`fit`), size and length follow the hole and the parts are placed in it."""
+
+    def __init__(self, parent, parameters=None, fit=None):
+        super().__init__(parent)
+        self.setWindowTitle("Fastener")
+        self.fit = fit
+        p = fastener_parameters(parameters)
+        if fit is not None and fit["size"] is not None:
+            p["size"], p["pitch"] = fit["size"], fit["pitch"]
+        self._auto_length = fit is not None
+        layout = QVBoxLayout(self)
+        self.target = QLabel()
+        self.target.setWordWrap(True)
+        layout.addWidget(self.target)
+        form = QFormLayout()
+        self.kind = QComboBox()
+        for key, text in FASTENER_KINDS.items():
+            self.kind.addItem(text, key)
+        self.size = QComboBox()
+        for d in FASTENER_SIZES:
+            self.size.addItem(f"M{d:g}", d)
+        self.pitch = QComboBox()
+        self.length = QDoubleSpinBox()
+        self.length.setRange(2.0, 300.0); self.length.setDecimals(1); self.length.setSuffix(" mm")
+        self.length.setKeyboardTracking(False)
+        self.length.setToolTip("Standard lengths: " + ", ".join(f"{L:g}" for L in FASTENER_LENGTHS[:22]) + " …")
+        self.grade = QComboBox()
+        for key, (Rp, Rm, *_rest) in FASTENER_CLASSES.items():
+            self.grade.addItem(f"{key}  (yield {Rp:g} MPa)", key)
+        self.washer = QCheckBox("Washer under the head (and under the nut)")
+        self.nut = QCheckBox("Nut on the far side")
+        self.flip = QCheckBox("Head on the other side")
+        self._length_label, self._grade_label, self._pitch_label = \
+            QLabel("Length:"), QLabel("Property class:"), QLabel("Pitch:")
+        form.addRow("Type:", self.kind)
+        form.addRow("Size:", self.size)
+        form.addRow(self._pitch_label, self.pitch)
+        form.addRow(self._length_label, self.length)
+        form.addRow(self._grade_label, self.grade)
+        form.addRow(self.washer)
+        form.addRow(self.nut)
+        form.addRow(self.flip)
+        layout.addLayout(form)
+        self.info = QLabel()
+        self.info.setTextFormat(Qt.PlainText)
+        self.info.setWordWrap(True)
+        self.info.setMinimumWidth(480)
+        layout.addWidget(self.info)
+        note = QLabel("Sizes follow the ISO standards named; heat-set inserts are typical sizes. "
+                      "Check them against the parts you buy.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color:#aab2bd;")
+        layout.addWidget(note)
+        self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.buttons.button(QDialogButtonBox.Ok).setText("Insert")
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        layout.addWidget(self.buttons)
+        self.kind.setCurrentIndex(self.kind.findData(p["kind"]))
+        self.size.setCurrentIndex(self.size.findData(p["size"]))
+        self._fill_pitches(p["pitch"])
+        self.length.setValue(p["length"])
+        self.grade.setCurrentIndex(self.grade.findData(p["grade"]))
+        through_plain = fit is not None and fit["through"] and not fit["threaded"]
+        self.nut.setChecked(through_plain)
+        self.kind.currentIndexChanged.connect(self._update)
+        self.size.currentIndexChanged.connect(self._size_changed)
+        self.pitch.currentIndexChanged.connect(self._update)
+        self.grade.currentIndexChanged.connect(self._update)
+        self.length.valueChanged.connect(self._length_edited)
+        for box in (self.washer, self.nut, self.flip):
+            box.toggled.connect(self._update)
+        _style_dialog_widgets(self)
+        self._update()
+
+    def _fill_pitches(self, keep=None):
+        self.pitch.blockSignals(True)
+        self.pitch.clear()
+        for index, pitch in enumerate(fastener_pitches(self.size.currentData())):
+            self.pitch.addItem(f"{pitch:g} mm" + (" (coarse)" if index == 0 else " (fine)"), pitch)
+        found = self.pitch.findData(keep) if keep is not None else 0
+        self.pitch.setCurrentIndex(max(0, found))
+        self.pitch.blockSignals(False)
+
+    def _size_changed(self, *_):
+        self._fill_pitches()
+        self._update()
+
+    def _length_edited(self, *_):
+        self._auto_length = False
+        self._update()
+
+    def active_fit(self):
+        if self.fit is not None and self.flip.isChecked() and self.fit.get("flipped"):
+            return self.fit["flipped"]
+        return self.fit
+
+    def parameters(self):
+        return fastener_parameters({
+            "kind": self.kind.currentData(), "size": self.size.currentData(),
+            "pitch": self.pitch.currentData(), "length": self.length.value(),
+            "grade": self.grade.currentData()})
+
+    def plan(self):
+        return fastener_plan(self.parameters(), self.active_fit(), self.washer.isChecked(),
+                             self.nut.isChecked())
+
+    def _update(self, *_):
+        kind = self.kind.currentData()
+        screw = kind in FASTENER_SCREWS
+        fit = self.active_fit()
+        for widget in (self._length_label, self.length, self._grade_label, self.grade):
+            widget.setVisible(screw)
+        for widget in (self._pitch_label, self.pitch):
+            widget.setVisible(kind != "washer")
+        self.washer.setVisible(screw and fit is not None)
+        self.nut.setVisible(screw and fit is not None and fit["through"] and not fit["threaded"])
+        self.flip.setVisible(self.fit is not None and self.fit.get("flipped") is not None)
+        ok = self.buttons.button(QDialogButtonBox.Ok)
+        if fit is None:
+            self.target.setText("No hole selected: the part is made at the origin. To place it, "
+                                "click the face of a hole first, then start the tool.")
+        else:
+            what = "threaded hole" if fit["threaded"] else "through hole" if fit["through"] else "blind hole"
+            text = f"<b>{fit['host']}</b>: {what} Ø {fit['diameter']:.2f} mm, {fit['depth']:.2f} mm deep"
+            if fit["clamped"] > 1e-6:
+                text += f"; {fit['clamped']:.2f} mm of parts clamped on top"
+            self.target.setText(text)
+        try:
+            plan = self.plan()
+            if screw and self._auto_length and abs(plan["length"] - self.length.value()) > 1e-9:
+                self.length.blockSignals(True)
+                self.length.setValue(plan["length"])
+                self.length.blockSignals(False)
+                plan = self.plan()
+            data = fastener_data(self.parameters())
+        except ValueError as ex:
+            self.info.setText(f"⚠ {ex}")
+            ok.setEnabled(False)
+            return
+        ok.setEnabled(True)
+        lines = fastener_text(data)
+        if screw and fit is not None:
+            extra = [fastener_data(part)["label"] for part, _o, _a in plan["parts"][1:]]
+            lines.append(f"Suggested length {plan['length']:g} mm" +
+                         (f"; with {', '.join(extra)}" if extra else ""))
+        self.info.setText("\n".join(lines + [""] + [f"⚠ {text}" for text in plan["notes"]]).rstrip())
+
+
+class JointCheckDialog(QDialog):
+    """Joint check of a screw (Phase 7c-2): torque and preload, strength, thread stripping,
+    tightness and the change with temperature. The settings are kept with the screw."""
+
+    def __init__(self, parent, fastener, settings=None, title=None):
+        super().__init__(parent)
+        self.fastener = fastener_data(fastener)
+        self.title = title or self.fastener["name"]
+        self.setWindowTitle(f"Joint check — {self.title}")
+        j = joint_settings(settings)
+        self._host = j.get("host")
+        layout = QHBoxLayout(self)
+        left = QVBoxLayout()
+        form = QFormLayout()
+
+        def spin(low, high, value, suffix, step, decimals=1):
+            box = QDoubleSpinBox()
+            box.setRange(low, high); box.setDecimals(decimals); box.setSingleStep(step)
+            box.setSuffix(suffix); box.setValue(value); box.setKeyboardTracking(False)
+            return box
+
+        def combo(items, current):
+            box = QComboBox()
+            for key, text in items:
+                box.addItem(text, key)
+            box.setCurrentIndex(max(0, box.findData(current)))
+            return box
+        materials = [(name, name) for name in JOINT_MATERIALS]
+        self.mode = combo((("share", "Share of the proof load"), ("torque", "Tightening torque"),
+                           ("preload", "Preload")), j["mode"])
+        self.share = spin(5.0, 100.0, 100.0 * j["share"], " %", 5.0, 0)
+        self.torque = spin(0.0, 5000.0, j["torque_nm"], " N·m", 0.5, 2)
+        self.preload = spin(0.0, 1e6, j["preload_n"], " N", 100.0, 0)
+        self.k_factor = spin(0.05, 0.6, j["k_factor"], "", 0.01, 2)
+        self.k_factor.setToolTip("Nut factor K in torque = K · d · preload: about 0.2 for dry steel, "
+                                 "0.12–0.16 oiled or with paste, 0.25–0.35 for stainless steel")
+        self.scatter = spin(0.0, 60.0, 100.0 * j["scatter"], " %", 5.0, 0)
+        self.scatter.setToolTip("How far the preload can be off for a given torque (friction): "
+                                "about ±25 % with a torque wrench")
+        self.thread = combo(JOINT_THREADS.items(), j["thread"])
+        self.clamped = spin(0.1, 1000.0, j["clamped"], " mm", 1.0, 2)
+        self.clamped_material = combo(materials, j["clamped_material"])
+        self.washer = QCheckBox("Washer under the head")
+        self.washer.setChecked(j["washer"])
+        self.engagement = spin(0.0, 500.0, j["engagement"], " mm", 1.0, 2)
+        self.thread_material = combo(materials, j["thread_material"])
+        self.axial = spin(-1e6, 1e6, j["axial_n"], " N", 100.0, 0)
+        self.axial.setToolTip("Outside load pulling the clamped parts apart, per screw")
+        self.shear = spin(0.0, 1e6, j["shear_n"], " N", 100.0, 0)
+        self.shear.setToolTip("Outside load across the screw, per screw; friction between the "
+                              "parts must carry it")
+        self.friction = spin(0.01, 1.0, j["slip_friction"], "", 0.01, 2)
+        self.assembly_c = spin(-100.0, 400.0, j["assembly_c"], " °C", 5.0, 0)
+        self.cold_c = spin(-100.0, 400.0, j["cold_c"], " °C", 5.0, 0)
+        self.hot_c = spin(-100.0, 400.0, j["hot_c"], " °C", 5.0, 0)
+        self._rows = {}
+        for key, label, widget in (
+                ("mode", "Tighten by:", self.mode), ("share", "Preload:", self.share),
+                ("torque", "Torque:", self.torque), ("preload", "Preload:", self.preload),
+                ("k", "Nut factor K:", self.k_factor), ("scatter", "Preload scatter ±:", self.scatter),
+                ("thread", "Screwed into:", self.thread),
+                ("clamped", "Clamped thickness:", self.clamped),
+                ("clamped_material", "Clamped material:", self.clamped_material),
+                ("washer", "", self.washer),
+                ("engagement", "Thread engagement:", self.engagement),
+                ("thread_material", "Thread material:", self.thread_material),
+                ("axial", "Load along the screw:", self.axial),
+                ("shear", "Load across:", self.shear),
+                ("friction", "Friction between parts:", self.friction),
+                ("assembly", "Assembled at:", self.assembly_c),
+                ("cold", "Coldest in use:", self.cold_c), ("hot", "Hottest in use:", self.hot_c)):
+            name = QLabel(label)
+            form.addRow(name, widget)
+            self._rows[key] = (name, widget)
+        left.addLayout(form)
+        left.addStretch(1)
+        layout.addLayout(left)
+        right = QVBoxLayout()
+        self.info = QLabel()
+        self.info.setTextFormat(Qt.PlainText)
+        self.info.setWordWrap(True)
+        self.info.setMinimumWidth(520)
+        self.info.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        self.info.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        right.addWidget(self.info, 1)
+        note = QLabel("Simplified check after VDI 2230. The preload from a torque is uncertain by "
+                      "about ±25 %; fatigue and the creep of plastics are not checked.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color:#aab2bd;")
+        right.addWidget(note)
+        self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        report = self.buttons.addButton("Report (PDF)…", QDialogButtonBox.ActionRole)
+        report.clicked.connect(self._report)
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        right.addWidget(self.buttons)
+        layout.addLayout(right, 1)
+        for box in (self.mode, self.thread, self.clamped_material, self.thread_material):
+            box.currentIndexChanged.connect(self._update)
+        for box in (self.share, self.torque, self.preload, self.k_factor, self.scatter, self.clamped,
+                    self.engagement, self.axial, self.shear, self.friction, self.assembly_c,
+                    self.cold_c, self.hot_c):
+            box.valueChanged.connect(self._update)
+        self.washer.toggled.connect(self._update)
+        _style_dialog_widgets(self)
+        self._update()
+
+    def settings(self):
+        data = {"mode": self.mode.currentData(), "share": self.share.value() / 100.0,
+                "torque_nm": self.torque.value(), "preload_n": self.preload.value(),
+                "k_factor": self.k_factor.value(), "scatter": self.scatter.value() / 100.0,
+                "thread": self.thread.currentData(), "clamped": self.clamped.value(),
+                "clamped_material": self.clamped_material.currentData(),
+                "washer": self.washer.isChecked(), "engagement": self.engagement.value(),
+                "thread_material": self.thread_material.currentData(),
+                "axial_n": self.axial.value(), "shear_n": self.shear.value(),
+                "slip_friction": self.friction.value(), "assembly_c": self.assembly_c.value(),
+                "cold_c": self.cold_c.value(), "hot_c": self.hot_c.value()}
+        if self._host:
+            data["host"] = self._host
+        return joint_settings(data)
+
+    def check(self):
+        return joint_check(self.fastener, self.settings())
+
+    def _update(self, *_):
+        mode, thread = self.mode.currentData(), self.thread.currentData()
+        for key, show in (("share", mode == "share"), ("torque", mode == "torque"),
+                          ("preload", mode == "preload"), ("engagement", thread != "nut"),
+                          ("thread_material", thread != "nut")):
+            for widget in self._rows[key]:
+                widget.setVisible(show)
+        result = self.check()
+        self.info.setText("\n".join(joint_text(result) + [""] +
+                                    ([f"⚠ {text}" for text in result["warnings"]] or ["No warnings."])))
+
+    def _report(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Joint check report", f"{self.title}.pdf",
+                                              "PDF (*.pdf)")
+        if path:
+            joint_report_pdf(path, [(self.title, self.check())])
+
+
+def joint_report_pdf(path, entries):
+    """Write the joint check of the given screws ([(title, result)]) as a PDF."""
+    from PyQt5.QtGui import QTextDocument
+    writer = QPdfWriter(path)
+    writer.setPageSize(QPageSize(QPageSize.A4))
+    writer.setResolution(96)
+    document = QTextDocument()
+    document.setHtml(joint_report_html(entries))
+    document.print_(writer)
+
+
 class StackupDialog(QDialog):
     """Tolerance stack-up (Phase 5): a chain of dimensions of the sheet (or typed in) with a sign
     each; worst-case and statistical (RSS) totals of the gap and the check against its limits.
@@ -35460,7 +37415,9 @@ def assembly_part_tolerance(component, diameter, objects):
 
 
 class AssemblyCheckDialog(QDialog):
-    """Fits and clearances of the assembly (Phase 5). Fits: every shaft in a bore of another
+    """Fits, clearances and screw joints of the assembly (Phase 5, 7c). Screw joints: every
+    screw made with the Fastener tool with its preload, torque and safety factors (joint_check);
+    a double-click opens its joint check, and all of them go into one PDF report. Fits: every shaft in a bore of another
     part with the tolerances of both (bearing data, the parts' drawings, else general
     tolerances): fit type and the clearance range. Clearances: the smallest gap between parts at
     nominal size and with the worst general tolerances; pairs below the required gap or
@@ -35511,6 +37468,29 @@ class AssemblyCheckDialog(QDialog):
         self.clearances.cellClicked.connect(lambda row, _col: self._select_row(self._clear_rows, row))
         clear_layout.addWidget(self.clearances, 1)
         tabs.addTab(clear_page, "Clearances")
+        joint_page = QWidget()
+        joint_layout = QVBoxLayout(joint_page)
+        self.joints = QTableWidget(0, 8)
+        self.joints.setHorizontalHeaderLabels(["Screw", "Preload N", "Torque N·m", "Yield safety",
+                                               "Thread safety", "Clamp force min N", "Opens at N",
+                                               "Warnings"])
+        self.joints.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.joints.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.joints.cellClicked.connect(self._select_joint)
+        self.joints.cellDoubleClicked.connect(lambda row, _col: self._edit_joint(row))
+        joint_layout.addWidget(self.joints, 1)
+        joint_buttons = QHBoxLayout()
+        edit = QPushButton("Joint check…")
+        edit.setToolTip("Loads, materials and tightening of the selected screw (also: double-click)")
+        edit.clicked.connect(lambda: self._edit_joint(self.joints.currentRow()))
+        report = QPushButton("Report (PDF)…")
+        report.setToolTip("One section per screw with torque, preload, safety factors and warnings")
+        report.clicked.connect(self._joint_report)
+        joint_buttons.addWidget(edit); joint_buttons.addWidget(report); joint_buttons.addStretch(1)
+        joint_layout.addLayout(joint_buttons)
+        tabs.addTab(joint_page, "Screw joints")
+        tabs.currentChanged.connect(lambda index: self._check_joints() if index == 2 else None)
+        self._joint_rows = []
         self.status = QLabel()
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
@@ -35566,6 +37546,75 @@ class AssemblyCheckDialog(QDialog):
             "drawings (a toleranced diameter of the same size), else from the general tolerance "
             "(marked red: give these diameters a fit on the part's drawing)." if pairs else
             "No shaft / bore pairs found (coaxial cylinders of about the same diameter on two parts).")
+
+    def _joint_screws(self):
+        """[(component, source object)] of the visible screws made with the Fastener tool."""
+        objects = self._objects()
+        out = []
+        for component in self.window_.assembly["components"]:
+            source = assembly_find_source(component.get("source_name"), objects) \
+                if component.get("kind") == "project" else None
+            if component.get("visible", True) and \
+                    ((source or {}).get("fastener") or {}).get("kind") in FASTENER_SCREWS:
+                out.append((component, source))
+        return out
+
+    def _check_joints(self):
+        self.joints.setRowCount(0)
+        self._joint_rows = []
+        for component, source in self._joint_screws():
+            data = source["fastener"]
+            result = joint_check(data, data.get("joint"))
+            row = self.joints.rowCount()
+            self.joints.insertRow(row)
+            slip = result["slip_safety"]
+            values = (component["name"], f"{result['preload']:.0f}", f"{result['torque']:.3g}",
+                      f"{min(result['tightening_safety'], result['yield_safety']):.2f}",
+                      f"{result['strip_safety']:.2f}", f"{result['clamp_min']:.0f}",
+                      f"{result['opening_load']:.0f}",
+                      "; ".join(result["warnings"]) or ("—" if slip is None else f"slip safety {slip:.2f}"))
+            for column, value in enumerate(values):
+                item = self._item(value, bool(result["warnings"]) and column in (0, 7))
+                if column == 7:
+                    item.setToolTip("\n".join(result["warnings"]))
+                self.joints.setItem(row, column, item)
+            self._joint_rows.append((component, source, result))
+        self.status.setText(
+            f"{len(self._joint_rows)} screw(s) made with the Fastener tool. Double-click one to set its "
+            "loads, materials and tightening; the settings are kept with the screw in the project."
+            if self._joint_rows else
+            "No screws found. Screws come from the Fastener tool of the main window (select the face "
+            "of a hole first, so the screw is placed in it), then add them to the assembly.")
+
+    def _select_joint(self, row, _column=0):
+        if 0 <= row < len(self._joint_rows):
+            self.window_._select(self._joint_rows[row][0])
+            self.window_.view.update()
+
+    def _edit_joint(self, row):
+        if not 0 <= row < len(self._joint_rows):
+            return
+        component, source, _result = self._joint_rows[row]
+        data = source["fastener"]
+        dialog = JointCheckDialog(self, data, data.get("joint"), component["name"])
+        if dialog.exec_() == QDialog.Accepted:
+            data["joint"] = dialog.settings()
+            self.window_._window._mark_dirty()
+            self._check_joints()
+            self.joints.selectRow(row)
+
+    def _joint_report(self):
+        if not self._joint_rows:
+            self._check_joints()
+        if not self._joint_rows:
+            return
+        name = self.window_.assembly.get("name") or "Assembly"
+        path, _ = QFileDialog.getSaveFileName(self, "Screw joint report", f"{name} screw joints.pdf",
+                                              "PDF (*.pdf)")
+        if path:
+            joint_report_pdf(path, [(component["name"], result)
+                                    for component, _source, result in self._joint_rows])
+            self.status.setText(f"Report written: {path}")
 
     def _check_clearances(self):
         components = [c for c in self.window_.assembly["components"] if c.get("visible", True)]
@@ -36661,7 +38710,8 @@ class AssemblyDialog(QDialog):
         self.act_fit_check = action(
             "fit_check.png", "Fits and clearances",
             "Fits and clearances — check every shaft in a bore (fit type and clearance range from "
-            "the parts' tolerances) and the smallest gaps between parts.",
+            "the parts' tolerances), the smallest gaps between parts, and the screw joints "
+            "(torque, preload and safety factors of screws made with the Fastener tool).",
             lambda: AssemblyCheckDialog(self).exec_())
         self.act_measure = action(
             "measurement.png", "Measure",
@@ -38141,9 +40191,19 @@ class AssemblyDialog(QDialog):
                  for component in assembly_add_project_components(self.assembly, root, objects)]
         if not added:
             return
+        # screws, nuts and washers placed in a hole of a part follow that part
+        placed = assembly_place_fasteners(self.assembly, objects)
+        magnets = assembly_place_magnets(self.assembly, objects) if \
+            any(c in added for c in self.assembly["components"]) else []
         self._after_components_changed(select=added[-1])
+        if placed or magnets:
+            self._rebuild_constraints()
         self.view.fit_all()
         text = f"Added {', '.join(c['name'] for c in added)}"
+        if placed:
+            text += f" — {len(placed)} fastener(s) put in their holes and aligned"
+        if magnets:
+            text += " — coil and armature put on their electromagnet's core"
         # an assembly made of project objects is kept in the project: it gets an "Assembly"
         # item of its own in the Objects explorer (it can take in every object)
         if self._window._bound_assembly_entry() is None:
@@ -39219,6 +41279,16 @@ class MainWindow(QMainWindow):
                                 toolTip="Spring - Generate a compression, extension or torsion "
                                         "spring from wire and coil diameter, turns and length; "
                                         "shows its rate, solid height and stress")
+        self.act_magnet=QAction(QIcon(os.path.join(icon_dir, "electric_coil.png")),
+                                "Electromagnet", self, triggered=self._create_magnet,
+                                toolTip="Electromagnet - Solenoid, relay or holding magnet from coil, "
+                                        "core and air gap: force against the gap, current, power and "
+                                        "inductance; inserts core, coil and armature as parts")
+        self.act_fastener=QAction(QIcon(os.path.join(icon_dir, "fastener.png")),
+                                  "Fastener", self, triggered=self._create_fastener,
+                                  toolTip="Fastener - Screw, nut, washer or heat-set insert in a "
+                                          "standard size. Click the face of a hole first: the size "
+                                          "follows the hole and the screw is placed in it")
         self.act_extrude=QAction(QIcon(os.path.join(icon_dir, "extrusion.png")), "Extrusion", self,
                                  triggered=self._open_extrude_panel,
                                  toolTip="Extrusion — Extrude the selected sketch")
@@ -39255,7 +41325,7 @@ class MainWindow(QMainWindow):
                                  checkable=True,toggled=self._set_measure_mode,
                                  toolTip="Measurement — Click edges and corners to measure")
         tb2.addAction(self.act_gear); tb2.addAction(self.act_thread); tb2.addAction(self.act_pump)
-        tb2.addAction(self.act_bearing); tb2.addAction(self.act_spring)
+        tb2.addAction(self.act_bearing); tb2.addAction(self.act_spring); tb2.addAction(self.act_fastener); tb2.addAction(self.act_magnet)
         tb2.addAction(self.act_measure)
         tb2.addSeparator()
         view_actions = (
@@ -41158,7 +43228,7 @@ class MainWindow(QMainWindow):
         self.act_new_sketch.setVisible(not in_sk); self.act_extrude.setVisible(not in_sk)
         self.act_surface.setVisible(not in_sk); self.act_gear.setVisible(not in_sk)
         self.act_cut_surface.setVisible(not in_sk)
-        self.act_thread.setVisible(not in_sk); self.act_pump.setVisible(not in_sk); self.act_bearing.setVisible(not in_sk); self.act_spring.setVisible(not in_sk)
+        self.act_thread.setVisible(not in_sk); self.act_pump.setVisible(not in_sk); self.act_bearing.setVisible(not in_sk); self.act_spring.setVisible(not in_sk); self.act_fastener.setVisible(not in_sk); self.act_magnet.setVisible(not in_sk)
         self.act_ring.setVisible(not in_sk)
         self.act_bridge.setVisible(not in_sk)
         self.act_chamfer.setVisible(not in_sk); self.act_fillet.setVisible(not in_sk)
@@ -41177,7 +43247,7 @@ class MainWindow(QMainWindow):
         self.act_new_sketch.setEnabled(mode==MODE_NORMAL)
         self.act_surface.setEnabled(mode==MODE_NORMAL); self.act_gear.setEnabled(mode==MODE_NORMAL)
         self.act_cut_surface.setEnabled(mode==MODE_NORMAL)
-        self.act_thread.setEnabled(mode==MODE_NORMAL); self.act_pump.setEnabled(mode==MODE_NORMAL); self.act_bearing.setEnabled(mode==MODE_NORMAL); self.act_spring.setEnabled(mode==MODE_NORMAL)
+        self.act_thread.setEnabled(mode==MODE_NORMAL); self.act_pump.setEnabled(mode==MODE_NORMAL); self.act_bearing.setEnabled(mode==MODE_NORMAL); self.act_spring.setEnabled(mode==MODE_NORMAL); self.act_fastener.setEnabled(mode==MODE_NORMAL); self.act_magnet.setEnabled(mode==MODE_NORMAL)
         self.act_extrude.setEnabled(mode==MODE_NORMAL)
         self.act_ring.setEnabled(mode==MODE_NORMAL)
         self.act_bridge.setEnabled(mode==MODE_NORMAL)
@@ -42453,6 +44523,178 @@ class MainWindow(QMainWindow):
         rate = f"{data['rate']:.4g} N·mm/°" if data["kind"] == "torsion" else f"{data['rate']:.4g} N/mm"
         self._st(f"{name}: rate {rate} · in the assembly's Motion mode a spring can take over "
                  "these values (Values of)")
+
+    def _create_magnet(self, _checked=False):
+        """Electromagnet tool: core, coil and armature of a solenoid, relay or holding magnet as
+        parts at the origin (axis +Z, the armature at the open gap). Each carries the magnet's
+        data ("magnet"), which Motion (force element) and Thermal (coil loss) take over."""
+        if self._busy():
+            return
+        dialog = MagnetDialog(self, getattr(self, "_last_magnet", None))
+        if dialog.exec_() != QDialog.Accepted:
+            return
+        parameters = dialog.parameters()
+        try:
+            data = magnet_data(parameters)
+            meshes = magnet_meshes(parameters)
+        except Exception as ex:                       # (manifold3d missing or failing)
+            QMessageBox.critical(self, "Electromagnet", f"The electromagnet could not be built:\n{ex}")
+            return
+        self._last_magnet = parameters
+        names = {o["name"] for o in self.state["objects"]}
+        stem = MAGNET_SHAPES[data["shape"]].split(" (")[0] if data["core"] != "air" else "Air coil"
+        number = 1
+        while any(f"{stem} {number} {role}" in names for role in ("core", "coil", "armature")):
+            number += 1
+        first = None
+        for role, color, material in (("core", (0.62, 0.64, 0.68), "Steel"),
+                                      ("coil", (0.80, 0.45, 0.20), "Copper"),
+                                      ("armature", (0.75, 0.77, 0.80), "Steel")):
+            if meshes[role] is None:
+                continue
+            vertices, triangles = meshes[role]
+            entry = {
+                "type": "imported", "name": f"{stem} {number} {role}", "tree_item": None, "parent": None,
+                "visible": True, "opacity": 1.0, "color": color,
+                "position": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0],
+                "mesh_vertices": vertices, "triangles": triangles,
+                "faces": _mesh_face_records([], triangles),
+                "mesh_faces": [], "source_format": "magnet", "fixed_position": False,
+                "solid": (list(vertices), triangles), "material": material,
+                "magnet": dict(data, role=role, set=f"{stem} {number}"),
+            }
+            self._cache_normals(entry)
+            self.state["objects"].append(entry)
+            first = first or entry
+        self.state["selected"] = first
+        self._rebuild_tree()
+        self._mark_dirty()
+        self.view3d.update()
+        self._st(f"{stem} {number}: {data['force_open']:.3g} N open, {data['force_closed']:.3g} N closed · "
+                 "Motion: Spring ▾ → Electromagnet; Thermal: Heat from the coils")
+
+    def _fastener_target(self):
+        """The hole the Fastener tool places into: from the selected face of a solid (a hole
+        or a threaded hole), or from a selected Thread feature of a hole. None without one."""
+        objects = self.state["objects"]
+        picked = self.state.get("sel_face")
+        selected = self.state.get("selected")
+        entry = face = None
+        if picked and picked[0] is not None and isinstance(picked[1], int):
+            entry, face = picked[0], picked[1]
+        elif selected is not None and selected.get("type") == "feature" and \
+                (selected.get("feat") or {}).get("type") == "thread" and selected.get("parent"):
+            entry = selected["parent"]
+            feat = selected["feat"]
+            V = np.asarray(entry["solid"][0], float)
+            T = np.asarray(entry["solid"][1], int).reshape(-1, 3)
+            axis = _unit(np.asarray(feat["axis"], float))
+            best = None
+            for index, record in enumerate(entry.get("faces", [])):
+                ids = np.asarray(list(record.get("tris", ())), int)
+                if record.get("planar") or not len(ids):
+                    continue
+                rel = V[np.unique(T[ids])].mean(0) - np.asarray(feat["point"], float)
+                off = float(np.linalg.norm(rel - (rel @ axis) * axis))
+                if best is None or off < best[0]:
+                    best = (off, index)
+            face = best[1] if best else None
+        if entry is None or face is None or not _assembly_is_solid(entry) or entry.get("fastener") \
+                or not 0 <= face < len(entry.get("faces", [])):
+            return None
+        try:
+            hole = fastener_hole(entry, face, objects)
+        except Exception:
+            return None
+        if hole is None:
+            return None
+        rx, rz = math.radians(self.view3d.rot_x), math.radians(self.view3d.rot_z)
+        Rz = np.array([[math.cos(rz), -math.sin(rz), 0], [math.sin(rz), math.cos(rz), 0], [0, 0, 1]])
+        Rx = np.array([[1, 0, 0], [0, math.cos(rx), -math.sin(rx)], [0, math.sin(rx), math.cos(rx)]])
+        return fastener_fit(hole, objects, (Rx @ Rz).T @ np.array([0.0, 0.0, 1.0]))
+
+    def _add_fastener_entry(self, parameters, origin, axis, joint=None, host=None):
+        """A fastener as a part of its own with its seat at `origin` and its axis along `axis`;
+        `host` names the part whose hole it sits in (it follows that part into an assembly)."""
+        data = fastener_data(parameters)
+        vertices, triangles = fastener_mesh(parameters)
+        if joint is not None:
+            data["joint"] = joint
+        if host:
+            data["host"] = host
+        names = {o["name"] for o in self.state["objects"]}
+        stem = data["label"] if data["kind"] not in FASTENER_SCREWS else \
+            f"{FASTENER_KINDS[data['kind']].split(' (')[0].replace(' screw', '')} {data['label']}"
+        name, suffix = stem, 2
+        while name in names:
+            name = f"{stem} ({suffix})"; suffix += 1
+        position, rotation = fastener_placement(origin, axis)
+        matrix = _import_rotation_matrix(rotation)
+        world = (np.asarray(vertices, float) @ matrix.T + np.asarray(position, float)).tolist()
+        entry = {
+            "type": "imported", "name": name, "tree_item": None, "parent": None,
+            "visible": True, "opacity": 1.0,
+            "color": (0.72, 0.6, 0.3) if data["kind"] == "insert" else FASTENER_COLOR,
+            "position": position, "rotation": rotation,
+            "mesh_vertices": vertices, "triangles": triangles, "faces": _mesh_face_records([], triangles),
+            "mesh_faces": [], "source_format": "fastener", "fixed_position": False,
+            "solid": (world, triangles),
+            "material": "Brass" if data["kind"] == "insert" else "Steel",
+            "fastener": data,
+        }
+        self._cache_normals(entry)
+        self.state["objects"].append(entry)
+        return entry
+
+    def _create_fastener(self, _checked=False):
+        """Fastener tool: a screw, nut, washer or heat-set insert. With the face of a hole (or
+        a Thread feature) selected, the size follows the hole, the length is suggested from the
+        clamped parts and the thread engagement, and the parts are placed in the hole."""
+        if self._busy():
+            return
+        fit = self._fastener_target()
+        dialog = FastenerDialog(self, getattr(self, "_last_fastener", None), fit)
+        if dialog.exec_() != QDialog.Accepted:
+            return
+        parameters = dialog.parameters()
+        try:
+            plan = dialog.plan()
+            created = [self._add_fastener_entry(part, origin, axis,
+                                                plan["joint"] if index == 0 else None,
+                                                fit["host"] if fit is not None else None)
+                       for index, (part, origin, axis) in enumerate(plan["parts"])]
+        except Exception as ex:
+            QMessageBox.critical(self, "Fastener", f"The fastener could not be built:\n{ex}")
+            return
+        self._last_fastener = parameters
+        self.state["selected"] = created[0]
+        self.state["sel_face"] = None
+        self.state["sel_faces"] = []
+        self._rebuild_tree()
+        self._mark_dirty()
+        self.view3d.update()
+        names = ", ".join(entry["name"] for entry in created)
+        if fit is None:
+            self._st(f"{names}: made at the origin. Select the face of a hole first to place a "
+                     "fastener in it")
+        elif created[0]["fastener"]["kind"] in FASTENER_SCREWS:
+            self._st(f"{names} placed in {fit['host']} · right-click the screw → Joint check for "
+                     "torque, preload and safety factors")
+        else:
+            self._st(f"{names} placed in {fit['host']}")
+
+    def _joint_check_entry(self, entry):
+        """Joint check of a screw made with the Fastener tool; OK keeps the settings with it."""
+        data = entry.get("fastener") or {}
+        if data.get("kind") not in FASTENER_SCREWS:
+            self._st("The joint check needs a screw made with the Fastener tool"); return
+        dialog = JointCheckDialog(self, data, data.get("joint"), entry["name"])
+        if dialog.exec_() == QDialog.Accepted:
+            data["joint"] = dialog.settings()
+            self._mark_dirty()
+            result = dialog.check()
+            self._st(f"{entry['name']}: preload {result['preload']:.0f} N at {result['torque']:.3g} N·m"
+                     + (f" · {len(result['warnings'])} warning(s)" if result["warnings"] else ""))
 
     def _new_pump_preview_part(self, role):
         """Temporary profile sketch and extrusion of one pump part, filled by the preview."""
@@ -46790,6 +49032,11 @@ class MainWindow(QMainWindow):
                                  "this object when it is a solid or an assembly)")
         a_export = menu.addAction("Export Drawing")
         a_export.setEnabled(entry.get("type") == "technical_drawing")
+        a_joint = None
+        if (entry.get("fastener") or {}).get("kind") in FASTENER_SCREWS:
+            a_joint = menu.addAction("Joint check\u2026")
+            a_joint.setToolTip("Torque and preload, strength, thread stripping, tightness and "
+                               "the change with temperature of this screw")
         a_ren  = menu.addAction("Rename\tF2")
         a_del  = menu.addAction("Delete\tDel")
         menu.addSeparator()
@@ -46804,6 +49051,7 @@ class MainWindow(QMainWindow):
         act = menu.exec_(self.obj_tree.viewport().mapToGlobal(pos))
         if act is a_edit:     self._edit_entry_obj(entry)
         elif act is not None and act is a_copy_to: self._copy_sketch_to(entry)
+        elif act is not None and act is a_joint: self._joint_check_entry(entry)
         elif act is a_new_drawing: self._new_technical_drawing(entry)
         elif act is a_export: self._export_technical_drawing(entry)
         elif act is a_ren:    self._rename_entry(entry)
@@ -46941,6 +49189,9 @@ class MainWindow(QMainWindow):
                 self._rebuild_tree()
                 self._mark_dirty()
                 self._st(f"Updated drawing: {entry['name']}")
+            return
+        if entry["type"] == "imported" and (entry.get("fastener") or {}).get("kind") in FASTENER_SCREWS:
+            self._joint_check_entry(entry)
             return
         if entry["type"] == "imported":
             self._st("Change an imported model's position in the Properties panel")
@@ -50865,6 +53116,8 @@ class MainWindow(QMainWindow):
                    "mesh_faces":mesh_faces,
                    "faces":face_records,
                    "bridge_sources":[],"_bridge_source_indices":od.get("bridge_sources", [])}
+                if od.get("material") in MATERIAL_DENSITIES_G_CM3:
+                    e["material"] = od["material"]
                 if od.get("gear_parameters"):
                     e["gear_parameters"] = od["gear_parameters"]
                 if isinstance(od.get("bearing"), dict) and bearing_find(od["bearing"].get("name")):
@@ -50873,6 +53126,21 @@ class MainWindow(QMainWindow):
                 if isinstance(od.get("spring"), dict):
                     try:
                         e["spring"] = spring_data(od["spring"])
+                    except ValueError:
+                        pass
+                if isinstance(od.get("magnet"), dict):
+                    try:
+                        e["magnet"] = dict(magnet_data(od["magnet"]), role=od["magnet"].get("role", "core"),
+                                           set=od["magnet"].get("set", ""))
+                    except ValueError:
+                        pass
+                if isinstance(od.get("fastener"), dict):
+                    try:
+                        e["fastener"] = fastener_data(od["fastener"])
+                        if od["fastener"].get("host"):
+                            e["fastener"]["host"] = str(od["fastener"]["host"])
+                        if isinstance(od["fastener"].get("joint"), dict):
+                            e["fastener"]["joint"] = joint_settings(od["fastener"]["joint"])
                     except ValueError:
                         pass
                 if e["source_format"] == "bridge":
@@ -51022,6 +53290,12 @@ class MainWindow(QMainWindow):
                     d["bearing"]=dict(o["bearing"])
                 if o.get("spring"):
                     d["spring"]=dict(o["spring"])
+                if o.get("fastener"):
+                    d["fastener"]=_json_safe_value(o["fastener"])
+                if o.get("magnet"):
+                    d["magnet"]=_json_safe_value(o["magnet"])
+                if o.get("material"):
+                    d["material"]=o["material"]
             else:
                 d["height"]=o.get("height", 20.0); d["opacity"]=o.get("opacity", 1.0)
                 d["direction"]=o.get("direction", "one"); d["cut"]=bool(o.get("cut", False)); d["through"]=bool(o.get("through", False))

@@ -47,9 +47,24 @@ CHIP_ON_BOARD = [((100, 100, 1.6), (0, 0, 0), 0.0, "FR-4"), ((10, 10, 2), (0, 0,
 # 70 × 70 × 34 mm with 2 mm walls
 BOARD = [((50, 50, 1.6), (0, 0, -8.2), 0.0, "FR-4"), ((15, 15, 2), (0, 0, -6.4), 1.5, "Mould compound")] + \
     [((5, 5, 6), (x, y, -12), 0.0, "ABS") for x in (-21, 21) for y in (-21, 21)]
-HOUSING = BOARD + [((70, 70, 2), (0, 0, -16), 0.0, "ABS"), ((70, 70, 2), (0, 0, 16), 0.0, "ABS"),
-                   ((2, 70, 34), (-34, 0, 0), 0.0, "ABS"), ((2, 70, 34), (34, 0, 0), 0.0, "ABS"),
-                   ((70, 2, 34), (0, -34, 0), 0.0, "ABS"), ((70, 2, 34), (0, 34, 0), 0.0, "ABS")]
+LID = ((70, 70, 2), (0, 0, 16), 0.0, "ABS")
+WALLS = [((2, 70, 34), (-34, 0, 0), 0.0, "ABS"), ((2, 70, 34), (34, 0, 0), 0.0, "ABS"),
+         ((70, 2, 34), (0, -34, 0), 0.0, "ABS"), ((70, 2, 34), (0, 34, 0), 0.0, "ABS")]
+
+
+def housing(lid=(LID,)):
+    return BOARD + [((70, 70, 2), (0, 0, -16), 0.0, "ABS")] + list(lid) + WALLS
+
+
+def lid_with_hole(hole):
+    """The lid with a square hole (side in mm) in its middle, as four blocks."""
+    rim = (70.0 - hole) / 2.0
+    centre = (hole + rim) / 2.0
+    return [((70, rim, 2), (0, sign * centre, 16), 0.0, "ABS") for sign in (-1, 1)] + \
+        [((rim, hole, 2), (sign * centre, 0, 16), 0.0, "ABS") for sign in (-1, 1)]
+
+
+HOUSING = housing()
 
 
 def heat_sink(fins, pitch, material="Aluminium"):
@@ -176,6 +191,17 @@ class Conduction(unittest.TestCase):
         self.assertGreater(between_parts(result), 0.6)
         free = self.check(BOARD, EXPECTED["fem_board"], tolerance=1.5, cell_mm=1.0)
         self.assertAlmostEqual(hottest(result) - hottest(free), 12.3, delta=4.0)
+
+    def test_housing_with_openings(self):
+        # a cable hole of 6 mm in the lid: the Airflow solver finds no difference to the closed
+        # housing (130.6 °C both, on the same grid). The air behind an opening narrower than
+        # the space counts as enclosed; taken for free air, the chip once read 6 K cooler.
+        hole = self.check(housing(lid_with_hole(6.0)), EXPECTED["fem_housing"], tolerance=1.5,
+                          cell_mm=1.0)
+        self.assertTrue(any("openings" in message for message in hole["messages"]))
+        # without the lid the air inside is free air: 9 K cooler than closed in Airflow
+        without = self.check(housing(()), EXPECTED["fem_housing_open"], tolerance=1.5, cell_mm=1.0)
+        self.assertFalse(any("enclosed" in message for message in without["messages"]))
 
     def test_air_in_a_cavity(self):
         # between a warm and a cold wall the enclosed air carries more than still air; flow
@@ -339,6 +365,7 @@ EXPECTED = {            # °C of the hottest body
     "fem_heat_sink_3mm": 97.0,
     "fem_heat_sink_black": 79.8,
     "fem_housing": 123.0,
+    "fem_housing_open": 115.8,
     "fem_board": 110.7,
     "fem_cavity_side": 2.73,
     "cfd_housing": 126.3,

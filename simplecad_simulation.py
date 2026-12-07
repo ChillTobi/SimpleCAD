@@ -91,7 +91,7 @@ import ctypes
 import SimpleCAD as cad        # the running application (SimpleCAD.load_addon registers it)
 
 ADDON_TITLE = "Simulation"
-ADDON_VERSION = "2.11"          # add-on release, shown in SimpleCAD's Help → About
+ADDON_VERSION = "2.12"          # add-on release, shown in SimpleCAD's Help → About
 THERMAL_FORMAT = "simplecad-thermal-study"
 THERMAL_EXTENSION = ".thml"
 THERMAL_DEFAULT_NAME = "Untitled"
@@ -1158,6 +1158,89 @@ def study_heat_from_coils(study, objects, result=None):
             messages.append(f"⚠ {component['name']}: {means[body['name']]:.0f} °C is above its insulation "
                             f"class {data.get('insulation', 'B')} ({limit:.0f} °C)")
     return rows, messages
+
+
+def _motion_load_faces(component, point, axis):
+    """Faces of a study part a load from a motion study acts on: the bore or pin around the
+    joint axis (round faces coaxial with it, the smallest radius), else the face nearest to
+    the point. [(body index, face index)]."""
+    coaxial, nearest = [], None
+    for body_index, body in enumerate(component["bodies"]):
+        if body.get("fused") or not len(body["triangles"]):
+            continue
+        world = cad.assembly_world_vertices(component, body["vertices"])
+        T = np.asarray(body["triangles"], np.int64).reshape(-1, 3)
+        rel = world - point
+        size = float(np.ptp(world, axis=0).max())
+        rho = None if axis is None else np.linalg.norm(rel - np.outer(rel @ axis, axis), axis=1)
+        for face_index, face in enumerate(body["faces"]):
+            tris = np.asarray(list(face.get("tris", ())), np.int64)
+            if not len(tris):
+                continue
+            ids = np.unique(T[tris])
+            distance = float(np.linalg.norm(rel[ids], axis=1).min())
+            if nearest is None or distance < nearest[0]:
+                nearest = (distance, body_index, face_index)
+            if rho is not None and not face.get("planar") and len(tris) >= 6:
+                radius = float(rho[ids].mean())
+                if radius > 1e-6 and float(np.ptp(rho[ids])) < 0.03 * radius + 1e-6 and \
+                        float(np.abs(rel[ids] @ axis).min()) < 0.5 * size:
+                    coaxial.append((radius, body_index, face_index))
+    if coaxial:
+        smallest = min(item[0] for item in coaxial)
+        return [(b, f) for radius, b, f in coaxial if radius < 1.05 * smallest + 1e-6]
+    return [] if nearest is None else [(nearest[1], nearest[2])]
+
+
+def study_loads_from_motion(study, objects):
+    """Loads of a motion study on the parts of a Structural study (motion level 2 → structural):
+    for every part that carries loads kept by Motion (Export ▾ → Loads on a part for a
+    Structural study), each joint reaction, spring and driver force becomes a Remote load —
+    force and moment at the joint point, on the bore or pin around the joint axis (else on the
+    nearest face). Loads that are already there are skipped. The loads on a part balance each
+    other (with its weight and inertia), so one of them has to become the support. Returns
+    (new conditions, messages)."""
+    names = {condition["name"] for condition in study["conditions"]}
+    added, messages = [], []
+    for component in study["components"]:
+        if component.get("kind") != "project" or not component.get("visible", True):
+            continue
+        source = cad.assembly_find_source(component.get("source_name"), objects)
+        record = (source or {}).get("motion_loads")
+        if not record or not record.get("loads"):
+            continue
+        new = 0
+        for load in record["loads"]:
+            name = f"{load['title']} on {component['name']}"
+            if name in names:
+                continue
+            point = cad.assembly_world_point(component, load["point"])
+            axis = None if load.get("axis") is None else \
+                cad.assembly_world_direction(component, np.asarray(load["axis"], float))
+            condition = condition_new("remote", name)
+            condition["remote_f"] = [float(x) for x in
+                                     cad.assembly_world_direction(component, np.asarray(load["force"], float))]
+            condition["remote_m"] = [float(x) / 1000.0 for x in
+                                     cad.assembly_world_direction(component, np.asarray(load["moment"], float))]
+            condition["remote_at_centre"] = False
+            condition["remote_point"] = [float(x) for x in point]
+            faces = _motion_load_faces(component, point, axis)
+            for body_index, face_index in faces:
+                condition_toggle_face(condition, component, body_index, face_index)
+            if not faces:
+                messages.append(f"{name}: pick its faces")
+            study["conditions"].append(condition)
+            names.add(name)
+            added.append(condition)
+            new += 1
+        if new:
+            messages.append(
+                f"{component['name']}: {new} load(s) of motion study '{record.get('study', '')}' at "
+                f"t = {record.get('time', 0.0):.4g} s. They balance each other"
+                + (" together with the weight" if record.get("gravity") else "")
+                + (" and the inertia of the part" if record.get("dynamic") else "")
+                + ": give the part a support where one of them acts (and untick that load)")
+    return added, messages
 
 
 def study_bolts_from_screws(study, objects):
@@ -16282,6 +16365,10 @@ class ThermalDialog(QDialog):
             action.setToolTip("Every screw made with the Fastener tool becomes a Bolt with its size, "
                               "class and the preload of its joint check; the screw itself is hidden "
                               "and left out of the mesh")
+            action = self.condition_menu.addAction("Loads from motion", self._loads_from_motion)
+            action.setToolTip("Joint, spring and driver forces a motion study kept with a part "
+                              "(Assembly → Motion → Export ▾ → Loads on a part for a Structural "
+                              "study) become Remote loads on its bores and faces")
             self.condition_menu.setToolTipsVisible(True)
         else:
             action = self.condition_menu.addAction("Heat from the coils", self._heat_from_coils)
@@ -16305,6 +16392,22 @@ class ThermalDialog(QDialog):
         self._set_status(" · ".join(
             [f"{name}: {power:.3g} W ({resistance:.4g} Ω at {temperature:.0f} °C)"
              for name, power, temperature, resistance, _limit in rows] + messages))
+
+    def _loads_from_motion(self):
+        if self._worker is not None:
+            return
+        added, messages = study_loads_from_motion(self.study, self._window.state["objects"])
+        if not added:
+            self._set_status(" · ".join(messages) or
+                             "No loads from motion: in the Assembly's Motion mode run a study with "
+                             "forces, then Export ▾ → Loads on a part for a Structural study, and add "
+                             "that part to this study.")
+            return
+        self._rebuild_scene()
+        self._rebuild_tree()
+        self._select_condition(len(self.study["conditions"]) - 1)
+        self._changed()
+        self._set_status(" · ".join(messages))
 
     def _bolts_from_screws(self):
         if self._worker is not None:

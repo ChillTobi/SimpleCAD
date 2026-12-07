@@ -84,7 +84,7 @@ ol.steps li{margin-bottom:6px}
 <div class="layout">
 
 <nav>
-  <div class="brand"><img src="../icons/cad_app_dark.png" alt=""><div><b>SimpleCAD</b><span>User documentation · v2.1b · Simulation 2.11</span></div></div>
+  <div class="brand"><img src="../icons/cad_app_dark.png" alt=""><div><b>SimpleCAD</b><span>User documentation · v2.1b · Simulation 2.12</span></div></div>
   <ol>
     <li><a href="#intro">Introduction</a></li>
     <li><a href="#install">Installation &amp; start</a></li>
@@ -618,6 +618,16 @@ python build.py --platform linux --venv</code></pre>
   <li><b>Not included</b>: friction, stops at joint limits (a limit only warns), impacts and contact between parts, the speed and torque limits of a real motor, flexible parts. Fast spinning bodies (gyroscopes) are only approximate.</li>
   <li>Checked against theory: a mass on a spring swings with 2π·√(m/k) within 1 %, a bar pendulum let go level matches the large-angle period within 0.5 %, a damped swing decays with the analytic ratio, and the torque of a driver that swings a bar equals inertia × angular acceleration.</li>
 </ul>
+<h4 id="mo-reactions">Joint forces and loads for a Structural study</h4>
+<p>Whenever forces act in a study (springs, gravity, Dynamics), the results also give what every <b>joint carries</b>: the force and the moment the joint puts on its moving part (the base part gets the opposite), in world axes at the joint point. With Dynamics the forces that speed the parts up are included.</p>
+<ul>
+  <li>The summary lists the largest force of each joint and when it occurs; plot <b>joint force</b> or <b>joint moment</b> (size and X, Y, Z), or export them as CSV.</li>
+  <li><b>Export ▾ → Loads on a part for a Structural study…</b>: choose a part of the open project and the moment — the <i>worst moment</i> (its joints carry the most) or the shown frame; a study without a driver uses its rest position. Motion keeps everything that pulls on the part with it: the reactions of its joints, the pull of its springs at their ends, and springs and drivers on its joints as a force or torque along the joint axis.</li>
+  <li>In a <b>Structural study</b> of that part: <i>Face condition ▾ → Loads from motion</i> turns each of them into a <a href="#st-conditions">Remote load</a> (force and moment at the joint point). A joint's load goes onto the bore or pin around the joint axis, any other onto the nearest face; check the faces and change them where needed.</li>
+  <li>The loads on a part <b>balance each other</b> (together with its weight and, in Dynamics, its inertia). A Structural study needs a support, so fix the part where one of the loads acts and untick that load; the support then carries it. Switch on gravity in the Structural study if the weight matters.</li>
+  <li><b>Limits</b>: where joints hold the same freedom twice (the report says "redundant", normal for flat linkages made of hinges) the split between them is not determined by rigid parts: the forces in the plane of the linkage are right, the moments that keep it flat are shared evenly in the smallest way. Couplings pass torque only: tooth forces of gears and belt pull on the bearings are not included. No friction.</li>
+  <li>Checked against hand calculation: a hinge carries exactly the pull of the spring on its lever; all loads on a part plus its weight sum to zero in force and moment; the bearing load of a pendulum at the bottom of its swing matches m·g·(1 + 2·m·r²/I) within 1 %; a load taken over by a Structural study bends a beam as beam theory says (1 %).</li>
+</ul>
 </section>
 
 <!-- ───────────────────────── Thermal ───────────────────────── -->
@@ -1099,6 +1109,7 @@ python build.py --platform linux --venv</code></pre>
 <tr><td>Remote load</td><td>force Fx, Fy, Fz in N, moment Mx, My, Mz in N·m, the point (centre of the faces or X, Y, Z in mm)</td><td>A force and a moment at a point away from the faces, e.g. a load on a lever or an arm. They are spread over the faces so that the total force and moment are exactly these, while the faces stay free to deform (like an RBE3 element). A force at a point beyond the faces also bends them by its lever arm. With <b>Rigid connection</b> the faces keep their shape and move and turn with the point, as if a stiff bracket or a welded-on arm carried the load; the messages then give how far the point moves and turns.</td></tr>
 <tr><td>Rotation</td><td>speed in rpm</td><td>The whole parts of the picked faces spin: each part is pulled outwards by its own mass (ρ ω² r). The axis is the axis of the picked faces: pick the bore or shaft face of each turning part; the panel shows the axis it found. Needs the density; static only.</td></tr>
 <tr><td>Bolt</td><td>size M2–M24, grade 4.6, 4.8, 5.6–12.9 or A2-70 / A4-80, preload (usual 70 % of the yield load, or your own)</td><td>A bolt between two parts: pick the hole in the part under the head and the hole (or thread) in the part at the nut end. The faces are grouped along the bolt axis; the first group is one end, the last the other. The bolt is tightened to its preload first, then the loads act on top (like a locked pretension). A preload needs a part clamped between the ends; a preload of 0 makes a plain connection. <b>Face Condition → Bolts from the screws</b> does this for every screw made with the <a href="#f-fastener">Fastener tool</a>: a Bolt with the screw's size and class and the preload of its joint check on the holes around it; the screw, its nut and washers are hidden, so they are not meshed.</td></tr>
+<tr><td>Loads from motion</td><td>—</td><td><i>Face condition ▾ → Loads from motion</i>: the joint, spring and driver forces a motion study kept with a part become Remote loads on its bores and faces (see <a href="#mo-reactions">Joint forces and loads for a Structural study</a>).</td></tr>
 </table></div>
 <p>Arrows in the view show the loads, the bolts and the rotation axis; with a static result also the force at every support (<b>R</b>) and the bolt forces. <b>Load and reaction arrows</b> in the results switches them off.</p>
 <p>Faces without a condition are free. Bodies that touch are <b>bonded</b>: the nodes of one body that lie on another body's surface follow that surface. Every body must be held, directly or through bonded neighbours; for a static run the supports must also stop it from turning (e.g. a single sliding support is not enough).</p>

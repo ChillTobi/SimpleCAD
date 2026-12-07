@@ -36,6 +36,10 @@ drivers, trace points, settings, results) and a time slider sits under the 3-D v
     part come from the multipliers of the joint equations. Export ▾ keeps the loads on one
     part (joints, springs, drivers; in its own coordinates) with that part of the project,
     and a Structural study turns them into Remote loads (Loads from motion).
+  * Joint friction (μ × the force the joint carries; a turning joint at its pin radius) as a
+    work term of every step, so driver force, settling and dynamics include it; driver power
+    and a torque / force limit that is checked; cam and follower as a coupling with a lift
+    table; a frame as a new assembly of the project for a Technical Drawing.
   * Enabled alignments of the assembly hold their two parts together during the motion
     (unless a joint connects the same two parts).
   * Solver: each moving part has a position and an orientation; the joint equations are solved
@@ -63,7 +67,7 @@ from OpenGL import GL as gl
 import SimpleCAD as cad
 
 ADDON_TITLE = "Motion"
-ADDON_VERSION = "1.3"
+ADDON_VERSION = "1.4"
 
 # ── data ──────────────────────────────────────────────────────────────────────
 JOINT_KINDS = {           # kind: (title, joint coordinates, needs an axis)
@@ -98,7 +102,9 @@ FIXED_IN_SPACE = {"revolute": ("Bearing — turns in place",
                              "guide. Click a straight edge or a flat face (its normal) of the part; "
                              "on a rack made with the Gear tool any face will do.")}
 COUPLING_KINDS = {"gear": "Gear pair", "belt": "Belt / chain", "rack": "Rack and pinion",
-                  "worm": "Worm drive", "screw": "Screw (lead)", "ratio": "Ratio"}
+                  "worm": "Worm drive", "screw": "Screw (lead)", "ratio": "Ratio",
+                  "cam": "Cam and follower (lift table)"}
+FRICTION_SOFT = 2e-5             # joint friction: below this turn (rad; slides × model size) it is soft
 DRIVER_KINDS = {"speed": "Constant speed", "oscillate": "Oscillation",
                 "table": "Position over time (table)"}
 COORD_UNITS = {"angle": "°", "slide": "mm"}
@@ -171,6 +177,58 @@ def _limit(value):
     return None if low is None or high is None or high <= low else [low, high]
 
 
+def _pairs(rows):
+    """A sorted table [[x, y]] from loaded data (rows that are no two numbers are dropped)."""
+    table = []
+    for row in rows or []:
+        try:
+            pair = [float(row[0]), float(row[1])]
+        except (TypeError, ValueError, IndexError):
+            continue
+        if math.isfinite(pair[0]) and math.isfinite(pair[1]):
+            table.append(pair)
+    return sorted(table)
+
+
+def cam_law(table, period=None):
+    """Lift of a cam follower from a table [[input, lift]]: (f, f') as functions of the input,
+    a smooth curve through the points (cubic Hermite, slopes from the neighbours). With
+    `period` (360 for a turning cam) it repeats; else it stays level beyond its ends."""
+    xs = np.array([row[0] for row in table], float)
+    ys = np.array([row[1] for row in table], float)
+    if period:
+        xs = xs - xs[0]
+        keep = xs < period - 1e-9
+        xs, ys = xs[keep], ys[keep]
+        xs = np.concatenate([xs[-1:] - period, xs, xs[:1] + period, xs[1:2] + period]) \
+            if len(xs) > 1 else np.array([-period, 0.0, period, 2.0 * period])
+        ys = np.concatenate([ys[-1:], ys, ys[:1], ys[1:2]]) if len(ys) > 1 else np.full(4, ys[0])
+        first = table[0][0]
+    else:
+        first = 0.0
+    slopes = np.gradient(ys, xs) if len(xs) > 1 else np.zeros(len(xs))
+    if not period and len(xs):
+        slopes[0] = slopes[-1] = 0.0
+
+    def law(x):
+        x = float(x) - first
+        if period:
+            x = x % period
+        elif x <= xs[0]:
+            return float(ys[0]), 0.0
+        elif x >= xs[-1]:
+            return float(ys[-1]), 0.0
+        i = int(np.clip(np.searchsorted(xs, x, side="right") - 1, 0, len(xs) - 2))
+        h = xs[i + 1] - xs[i]
+        u = (x - xs[i]) / h
+        value = ((2 * u ** 3 - 3 * u ** 2 + 1) * ys[i] + (u ** 3 - 2 * u ** 2 + u) * h * slopes[i]
+                 + (-2 * u ** 3 + 3 * u ** 2) * ys[i + 1] + (u ** 3 - u ** 2) * h * slopes[i + 1])
+        slope = ((6 * u ** 2 - 6 * u) * ys[i] / h + (3 * u ** 2 - 4 * u + 1) * slopes[i]
+                 + (-6 * u ** 2 + 6 * u) * ys[i + 1] / h + (3 * u ** 2 - 2 * u) * slopes[i + 1])
+        return float(value), float(slope)
+    return law
+
+
 def study_settings(data):
     """A validated motion study."""
     data = data if isinstance(data, dict) else {}
@@ -184,7 +242,10 @@ def study_settings(data):
             "base": str(item.get("base", "")), "moving": str(item.get("moving", "")),
             "base_ref": _ref(item.get("base_ref")), "moving_ref": _ref(item.get("moving_ref")),
             "angle_limits": _limit(item.get("angle_limits")),
-            "slide_limits": _limit(item.get("slide_limits"))})
+            "slide_limits": _limit(item.get("slide_limits")),
+            # friction: coefficient, and the radius it rubs at in a turning joint (pin radius)
+            "friction": _num(item.get("friction"), 0.0, 0.0, 10.0),
+            "friction_radius": _num(item.get("friction_radius"), 0.0, 0.0)})
     for item in data.get("couplings", []):
         if not isinstance(item, dict) or item.get("kind") not in COUPLING_KINDS:
             continue
@@ -195,22 +256,21 @@ def study_settings(data):
             "b": str(item.get("b", "")), "b_coord": "slide" if item.get("b_coord") == "slide" else "angle",
             "ratio": _num(item.get("ratio"), 1.0), "auto": bool(item.get("auto", True)),
             "reverse": bool(item.get("reverse", False)),
-            "lead_mm": _num(item.get("lead_mm"), 1.0, 1e-9)})
+            "lead_mm": _num(item.get("lead_mm"), 1.0, 1e-9),
+            # cam: [[input angle ° (or mm), lift of the follower mm (or °)]], repeats every turn
+            "table": _pairs(item.get("table"))})
     for item in data.get("drivers", []):
         if not isinstance(item, dict) or item.get("kind") not in DRIVER_KINDS:
             continue
-        table = []
-        for row in item.get("table") or []:
-            try:
-                table.append([float(row[0]), float(row[1])])
-            except (TypeError, ValueError, IndexError):
-                pass
+        table = _pairs(item.get("table"))
         study["drivers"].append({
             "name": str(item.get("name", "Driver")), "kind": item["kind"],
             "enabled": bool(item.get("enabled", True)), "joint": str(item.get("joint", "")),
             "coord": "slide" if item.get("coord") == "slide" else "angle",
             "speed": _num(item.get("speed"), 180.0), "amplitude": _num(item.get("amplitude"), 30.0),
-            "period": _num(item.get("period"), 1.0, 1e-6), "table": sorted(table)})
+            "period": _num(item.get("period"), 1.0, 1e-6), "table": table,
+            # the most the motor can give (N·m, or N on a slide; 0 = no limit): checked only
+            "limit": _num(item.get("limit"), 0.0, 0.0)})
     for item in data.get("traces", []):
         if not isinstance(item, dict):
             continue
@@ -887,7 +947,10 @@ class Mechanism:
                                 "ua": self._unit(ra["axis"]), "ub": self._unit(rb["axis"]),
                                 "ea": self._unit(ra["perp"]), "eb": self._unit(rb["perp"]),
                                 "limits": {"angle": joint.get("angle_limits"),
-                                           "slide": joint.get("slide_limits")}})
+                                           "slide": joint.get("slide_limits")},
+                                "mu": float(joint.get("friction") or 0.0),
+                                "rub": float(joint.get("friction_radius") or 0.0)})
+        self.friction = None                         # joint friction of the running step
         for a_name, b_name in welds:
             a, b = self.index[a_name], self.index[b_name]
             origin = self.R[b] @ self.pivot[b] + self.t[b]
@@ -911,6 +974,23 @@ class Mechanism:
                 if coord not in JOINT_KINDS[joint["kind"]][1]:
                     raise MotionError(f"Coupling '{coupling['name']}': joint '{joint['name']}' has no "
                                       f"{'turning' if coord == 'angle' else 'sliding'} motion.")
+            if coupling["kind"] == "cam":
+                table = coupling.get("table") or []
+                if len(table) < 2:
+                    self.messages.append(f"Cam '{coupling['name']}' is left out: its lift table "
+                                         "needs two rows or more.")
+                    continue
+                turning = coupling["a_coord"] == "angle"
+                law = cam_law(table, 360.0 if turning else None)
+                self.couplings.append({
+                    "name": coupling["name"], "a": ja, "a_coord": coupling["a_coord"], "b": jb,
+                    "b_coord": coupling["b_coord"], "cam": law, "cam_start": law(table[0][0] if turning else 0.0)[0],
+                    "cam_origin": table[0][0] if turning else 0.0,
+                    "cam_in": (math.pi / 180.0 if turning else 1.0) * (-1.0 if coupling.get("reverse") else 1.0),
+                    "cam_out": math.pi / 180.0 if coupling["b_coord"] == "angle" else 1.0,
+                    "cam_range": (min(row[1] for row in table), max(row[1] for row in table)),
+                    "carrier": None, "ratio": 0.0, "display_ratio": 0.0, "on_a": 0, "on_b": 0})
+                continue
             ratio = coupling["ratio"]
             if coupling.get("auto", True) and coupling["kind"] != "ratio":
                 value, _why = auto_ratio(assembly, study, coupling)
@@ -1141,6 +1221,14 @@ class Mechanism:
             qa0 = self.start[coupling["a"]["name"]][coupling["a_coord"]]
             qb0 = self.start[coupling["b"]["name"]][coupling["b_coord"]]
             r = coupling["ratio"]
+            if coupling.get("cam") is not None:        # follower = lift(cam angle), from where it stands
+                turned = (qa - qa0) / coupling["cam_in"] + coupling["cam_origin"]
+                lift, slope = coupling["cam"](turned)
+                out = coupling["cam_out"]
+                add(((qb - qb0) - out * (lift - coupling["cam_start"])) * sb,
+                    [(i, g * sb) for i, g in gb] +
+                    [(i, -out * slope / coupling["cam_in"] * g * sb) for i, g in ga])
+                continue
             if coupling["carrier"] is None:
                 add(((qb - qb0) - r * (qa - qa0)) * sb,
                     [(i, g * sb) for i, g in gb] + [(i, -r * g * sb) for i, g in ga])
@@ -1243,6 +1331,19 @@ class Mechanism:
         energy, g = self.spring_energy(gradient)
         own, dg = self.gravity_energy(gradient)
         energy, g = energy + own, g + dg
+        for joint, coord, hold, start, soft in self.friction or ():
+            if gradient:
+                value, parts, _scale = self._coordinate(joint, coord)
+            else:
+                value = self._coordinate(joint, coord)[0]
+            moved = value - start
+            root = math.sqrt(moved * moved + soft * soft)
+            energy += hold * (root - soft)             # work against the friction since the step began
+            if gradient:
+                for i, grad in parts:
+                    if i in self.unknown:
+                        k = 6 * self.unknown[i]
+                        g[k:k + 6] += hold * moved / root * grad
         step = self.step_state
         if step is not None:
             x = self._step_coordinates()
@@ -1262,6 +1363,47 @@ class Mechanism:
                             k = 6 * self.unknown[i]
                             g[k:k + 6] += spring["c"] * factor * (value - target) * grad
         return energy, g
+
+    def refresh_friction(self, reactions):
+        """The friction of the running step from newer joint forces (its start stays)."""
+        starts = {(id(joint), coord): start for joint, coord, _hold, start, _soft in self.friction or ()}
+        here = self._snapshot()
+        self.begin_friction(reactions)
+        self.friction = [(joint, coord, hold, starts.get((id(joint), coord), start), soft)
+                         for joint, coord, hold, start, soft in self.friction or ()] or None
+        self._restore(here)
+
+    def begin_friction(self, reactions):
+        """Joint friction for the step that starts here: every joint with a friction coefficient
+        resists its motion with μ × the force it carried last (`reactions` of joint_reactions) —
+        in a turning joint at its rubbing radius, in a slide with the force across the slide.
+        Counted from the current position; None switches it off."""
+        self.friction = None
+        if not reactions:
+            return
+        terms = []
+        for joint in self.joints:
+            data = reactions.get(joint["name"])
+            if joint.get("mu", 0.0) <= 0 or data is None:
+                continue
+            force, axis = np.asarray(data[0], float), np.asarray(data[3], float)
+            if not np.isfinite(force).all():
+                continue
+            across = float(np.linalg.norm(force - (force @ axis) * axis))
+            for coord in JOINT_KINDS[joint["kind"]][1]:
+                if coord == "angle":
+                    load = float(np.linalg.norm(force)) if joint["kind"] == "revolute" else across
+                    hold, soft = joint["mu"] * load * joint["rub"], FRICTION_SOFT
+                else:
+                    hold, soft = joint["mu"] * across, FRICTION_SOFT * self.L
+                if hold > 0:
+                    terms.append((joint, coord, hold, self._coordinate(joint, coord)[0], soft))
+        self.friction = terms or None
+
+    def friction_work(self):
+        """Work (N·mm) the joint friction has taken since begin_friction."""
+        return sum(hold * abs(self._coordinate(joint, coord)[0] - start)
+                   for joint, coord, hold, start, _soft in self.friction or ())
 
     # dynamics -----------------------------------------------------------------------------
     def mass_matrix(self):
@@ -1415,6 +1557,13 @@ class Mechanism:
         N = self._free_directions(time_value)
         if not N.shape[1]:
             return 0.0
+        friction, self.friction = self.friction, None        # (its kink is no spring)
+        try:
+            return self._fastest_rate(N)
+        finally:
+            self.friction = friction
+
+    def _fastest_rate(self, N):
         _energy, g = self.potential()
         here, h = self._snapshot(), 1e-6 * self.L
         H = np.zeros((N.shape[1], N.shape[1]))
@@ -1644,6 +1793,14 @@ class Mechanism:
         settling = not self.drivers and self.loaded() and not dynamic
         history, count, most = None, 0, 0
         damper_force = {sp["name"]: 0.0 for sp in self.springs}
+        # joint friction: from the forces the joints carried one frame earlier
+        rubbing = any(j.get("mu", 0.0) > 0 for j in self.joints) and not settling and \
+            (self.loaded() or dynamic)
+        last_reactions, lost = None, 0.0
+        friction_series = np.full(len(times), np.nan)
+        if settling and any(j.get("mu", 0.0) > 0 for j in self.joints):
+            messages.append("Joint friction is left out while a study without a driver settles "
+                            "(with friction the rest position is not a single one).")
         reaction_series = {j["name"]: {"base": self.names[j["a"]], "moving": self.names[j["b"]],
                                        "force": np.full((len(times), 3), np.nan),
                                        "moment": np.full((len(times), 3), np.nan),
@@ -1675,6 +1832,8 @@ class Mechanism:
                 raise MotionCancelled()
             if progress is not None and k % 5 == 0:
                 progress(int(80 * k / max(len(times) - 1, 1)), f"Motion: step {k} of {len(times) - 1}")
+            if rubbing and k > 0 and not dynamic:    # friction against the move of this frame
+                self.begin_friction(last_reactions)
             if k >= 2 and previous is not None and not dynamic:      # predictor: repeat the last change
                 (R1, t1), (R2, t2) = previous
                 for j, i in enumerate(movers):
@@ -1709,6 +1868,8 @@ class Mechanism:
                 ok, error = True, 0.0
                 for sub in range(count):
                     moment = float(times[k - 1]) + (sub + 1) * h
+                    if rubbing:
+                        self.begin_friction(last_reactions)
                     self.begin_step(h, history)
                     ok, error, _its = self.solve(moment)
                     if not ok:
@@ -1721,6 +1882,7 @@ class Mechanism:
                         reactions = self.joint_reactions(moment)
                         for sp, target, factor in self.step_state["dampers"]:
                             damper_force[sp["name"]] = sp["c"] * factor * (self._spring_value(sp) - target)
+                    lost += self.friction_work()
                     history = self.end_step()
             else:
                 ok, error, _its = self.solve(time_of(time_value))
@@ -1766,8 +1928,17 @@ class Mechanism:
                 if dynamic:
                     kinetic_series[k] = self.kinetic_energy(history["v"])
                 if forces is None and not dynamic:
-                    forces = self.driver_forces(time_value)
                     reactions = self.joint_reactions(time_of(time_value))
+                    if rubbing and k > 0:            # friction from the forces of this frame
+                        self.refresh_friction(reactions)
+                        if analysis["free"] > 0:
+                            self.settle(time_value)
+                        reactions = self.joint_reactions(time_of(time_value))
+                    forces = self.driver_forces(time_value)
+                    lost += self.friction_work()
+                if reactions:
+                    last_reactions = reactions
+                friction_series[k] = lost
                 for name, (force, moment, point, axis) in (reactions or {}).items():
                     data = reaction_series[name]
                     data["force"][k], data["moment"][k] = force, moment
@@ -1827,6 +1998,11 @@ class Mechanism:
                    f"{valid - 1} of {steps} time steps over {times[valid - 1]:.4g} s solved in "
                    f"{time.perf_counter() - started:.1f} s"]
         for coupling in self.couplings:
+            if coupling.get("cam") is not None:
+                low, high = coupling["cam_range"]
+                summary.append(f"Cam '{coupling['name']}': lift {low:.4g} … {high:.4g} "
+                               f"{COORD_UNITS[coupling['b_coord']]} from its table")
+                continue
             summary.append(f"Coupling '{coupling['name']}': ratio {coupling['display_ratio']:.6g} "
                            f"({COORD_UNITS[coupling['b_coord']]} per {COORD_UNITS[coupling['a_coord']]})" +
                            (f", relative to the carrier of '{coupling['carrier']['name']}'"
@@ -1872,6 +2048,32 @@ class Mechanism:
                 peak = int(np.nanargmax(size))
                 summary.append(f"Joint '{name}' carries up to {size[peak]:.4g} N" +
                                ("" if settling else f" (at t = {times[peak]:.4g} s)"))
+        power_series = {}
+        for driver in self.drivers:
+            series = driver_series.get(driver["name"])
+            moved = coords.get(driver["_joint"]["name"], {}).get(driver["coord"])
+            if series is None or moved is None or valid < 2 or not np.isfinite(series[:valid]).any():
+                continue
+            rate = np.gradient(moved[:valid], times[:valid])            # °/s or mm/s
+            power = series[:valid] * (np.radians(rate) if driver["coord"] == "angle" else rate / 1000.0)
+            power_series[driver["name"]] = np.concatenate([power, np.full(len(times) - valid, np.nan)])
+            peak = int(np.nanargmax(np.abs(power)))
+            summary.append(f"Driver '{driver['name']}' power: up to {abs(power[peak]):.4g} W "
+                           f"(at t = {times[peak]:.4g} s)")
+            limit = float(driver.get("limit") or 0.0)
+            if limit > 0:
+                unit = "N·m" if driver["coord"] == "angle" else "N"
+                over = np.flatnonzero(np.abs(np.nan_to_num(series[:valid])) > limit * (1 + 1e-9))
+                if len(over):
+                    messages.append(f"⚠ Driver '{driver['name']}' needs up to "
+                                    f"{np.nanmax(np.abs(series[:valid])):.4g} {unit}, more than its limit of "
+                                    f"{limit:.4g} {unit} (from t = {times[over[0]]:.4g} s): a real motor "
+                                    "would fall behind there; the motion shown is the commanded one.")
+                else:
+                    summary.append(f"Driver '{driver['name']}' stays within its limit of {limit:.4g} {unit}")
+        if rubbing and valid:
+            summary.append(f"Joint friction took {lost:.4g} mJ"
+                           + (" (from the joint forces one frame earlier)" if dynamic else ""))
         if self.mass:
             total = sum(self.mass[i][0] for i in self.unknown)
             summary.append(f"Moving mass: {total * 1e6:.4g} g in {len(self.unknown)} part"
@@ -1911,7 +2113,10 @@ class Mechanism:
                 "driver_joints": {d["name"]: (d["_joint"]["name"], d["coord"]) for d in self.drivers},
                 "masses": {self.names[i]: (m[0], m[1].tolist()) for i, m in self.mass.items()},
                 "gravity": None if self.gravity is None else self.gravity.tolist(),
-                "driver_forces": {name: {"force": series,
+                "friction_loss": friction_series if rubbing else None,
+                "driver_forces": {name: {"force": series, "power": power_series.get(name),
+                                         "limit": float(next(d for d in self.drivers if d["name"] == name)
+                                                        .get("limit") or 0.0),
                                          "unit": "N·m" if next(d for d in self.drivers if d["name"] == name)
                                          ["coord"] == "angle" else "N"}
                                   for name, series in driver_series.items()},
@@ -2409,6 +2614,10 @@ class MotionController(QObject):
         self.export_menu = QMenu("Export", d)
         self.export_menu.addAction("Video (GIF / MP4)…", lambda _c=False: self._export_video())
         self.export_menu.addAction("Values over time (CSV)…", lambda _c=False: self._export_csv())
+        action = self.export_menu.addAction("Snapshot as an assembly (for a Technical Drawing)",
+                                            lambda _c=False: self._snapshot_assembly())
+        action.setToolTip("The parts as they stand in the shown frame, as a new assembly of the "
+                          "project: a Technical Drawing can show it like any assembly")
         self.export_menu.addSeparator()
         action = self.export_menu.addAction("Loads on a part for a Structural study…",
                                             lambda _c=False: self._loads_for_structural())
@@ -2651,6 +2860,23 @@ class MotionController(QObject):
             low.valueChanged.connect(self._joint_edited)
             high.valueChanged.connect(self._joint_edited)
             form.addRow(row_widget)
+        self.sp_joint_friction = _spin(0.0, 10.0, "", 0.05, 3, 90)
+        self.sp_joint_friction.setSpecialValueText("none")
+        self.sp_joint_friction.setToolTip("Friction coefficient of the joint (steel on steel, greased: "
+                                          "about 0.1; plain plastic bearing: 0.2–0.3). It resists the "
+                                          "motion with μ × the force the joint carries. 0 = none")
+        self.sp_joint_rub = _spin(0.0, 1e5, " mm", 0.5, 3, 90)
+        self.sp_joint_rub.setToolTip("Turning joint: the radius the friction acts at (the pin or "
+                                     "shaft radius)")
+        self._friction_row = QWidget()
+        row = QHBoxLayout(self._friction_row)
+        row.setContentsMargins(0, 0, 0, 0)
+        self._rub_label = QLabel("at radius")
+        row.addWidget(QLabel("Friction μ")); row.addWidget(self.sp_joint_friction)
+        row.addWidget(self._rub_label); row.addWidget(self.sp_joint_rub)
+        form.addRow(self._friction_row)
+        self.sp_joint_friction.valueChanged.connect(self._joint_edited)
+        self.sp_joint_rub.valueChanged.connect(self._joint_edited)
         self.lbl_joint_hint = _hint("")
         form.addRow(self.lbl_joint_hint)
         return page
@@ -2686,6 +2912,14 @@ class MotionController(QObject):
         form.addRow(self._lead_label, self.sp_lead)
         self.chk_coupling_reverse = QCheckBox("Other direction")
         form.addRow(self.chk_coupling_reverse)
+        self.txt_cam_table = QPlainTextEdit()
+        self.txt_cam_table.setFont(QFont("Consolas", 8))
+        self.txt_cam_table.setFixedHeight(100)
+        self.txt_cam_table.setPlaceholderText("cam angle °, lift of the follower mm — one pair per "
+                                              "line, e.g.\n0, 0\n90, 5\n180, 10\n270, 5")
+        self._cam_label = QLabel("Lift table:")
+        form.addRow(self._cam_label, self.txt_cam_table)
+        self.txt_cam_table.textChanged.connect(self._cam_table_edited)
         self.lbl_coupling_info = _hint("")
         form.addRow(self.lbl_coupling_info)
         for widget in (self.cb_coupling_kind, self.cb_coupling_a, self.cb_coupling_b, self.cb_coord_a,
@@ -2729,6 +2963,12 @@ class MotionController(QObject):
         self.btn_driver_csv = QPushButton("Import CSV…")
         self.btn_driver_csv.clicked.connect(self._import_driver_csv)
         form.addRow("", self.btn_driver_csv)
+        self.sp_driver_limit = _spin(0.0, 1e9, " N·m", 0.1, 4, 130)
+        self.sp_driver_limit.setSpecialValueText("none")
+        self.sp_driver_limit.setToolTip("The most the motor can give. The study warns when the motion "
+                                        "needs more; the motion itself stays the commanded one. 0 = none")
+        form.addRow("Limit:", self.sp_driver_limit)
+        self.sp_driver_limit.valueChanged.connect(self._driver_edited)
         self.lbl_driver_hint = _hint("")
         form.addRow(self.lbl_driver_hint)
         for widget in (self.cb_driver_joint, self.cb_driver_coord, self.cb_driver_kind):
@@ -3182,6 +3422,12 @@ class MotionController(QObject):
                     high.setValue(limits[1] if limits else 90.0)
                     low.setEnabled(limits is not None)
                     high.setEnabled(limits is not None)
+                self._friction_row.setVisible(bool(coords) and entry["kind"] in
+                                              ("revolute", "slider", "cylindrical"))
+                for widget in (self._rub_label, self.sp_joint_rub):
+                    widget.setVisible("angle" in coords)
+                self.sp_joint_friction.setValue(entry.get("friction", 0.0))
+                self.sp_joint_rub.setValue(entry.get("friction_radius", 0.0))
                 self.lbl_joint_hint.setText(JOINT_HINTS[entry["kind"]] + " Angles and slides count "
                                             "from the position the joint was made in.")
             elif kind == "coupling":
@@ -3196,8 +3442,18 @@ class MotionController(QObject):
                     combo.setCurrentIndex(max(0, combo.findData(value)))
                 self.cb_coord_a.setCurrentIndex(self.cb_coord_a.findData(entry["a_coord"]))
                 self.cb_coord_b.setCurrentIndex(self.cb_coord_b.findData(entry["b_coord"]))
+                cam = entry["kind"] == "cam"
+                for widget in (self._cam_label, self.txt_cam_table):
+                    widget.setVisible(cam)
+                if cam and self.txt_cam_table.toPlainText().strip() != self._table_text(entry.get("table") or []):
+                    self.txt_cam_table.setPlainText(self._table_text(entry.get("table") or []))
+                self.sp_ratio.setVisible(not cam)
+                form_label = self.sp_ratio.parentWidget().layout().labelForField(self.sp_ratio) \
+                    if isinstance(self.sp_ratio.parentWidget().layout(), QFormLayout) else None
+                if form_label is not None:
+                    form_label.setVisible(not cam)
                 self.chk_coupling_auto.setChecked(entry["auto"])
-                self.chk_coupling_auto.setVisible(entry["kind"] != "ratio")
+                self.chk_coupling_auto.setVisible(entry["kind"] not in ("ratio", "cam"))
                 self.chk_coupling_reverse.setChecked(entry["reverse"])
                 self.sp_lead.setValue(entry["lead_mm"])
                 self.sp_lead.setVisible(entry["kind"] == "screw")
@@ -3207,7 +3463,15 @@ class MotionController(QObject):
                 self.sp_ratio.setValue(value if automatic else entry["ratio"])
                 self.sp_ratio.setEnabled(not automatic)
                 ua, ub = COORD_UNITS[entry["a_coord"]], COORD_UNITS[entry["b_coord"]]
-                self.lbl_coupling_info.setText(
+                if cam:
+                    rows = entry.get("table") or []
+                    self.lbl_coupling_info.setText(
+                        ("The follower (output joint) moves by the lift of the table as the cam (input "
+                         "joint) turns: a smooth curve through the points, repeating every turn, "
+                         "counted from where the parts stand. The cam's shape is not used: enter the "
+                         "lift it is made for.") + ("" if len(rows) >= 2 else " ⚠ Two rows or more."))
+                else:
+                    self.lbl_coupling_info.setText(
                     (f"From the parts: {why}. " if value is not None and entry["kind"] != "ratio"
                      else f"{why[0].upper() + why[1:]}. " if why else "") +
                     f"Ratio = output {ub} per input {ua}; negative = opposite direction. Angles are "
@@ -3225,6 +3489,8 @@ class MotionController(QObject):
                 unit = "°" if entry["coord"] == "angle" else " mm"
                 self.sp_driver_speed.setSuffix(unit + "/s")
                 self.sp_driver_amplitude.setSuffix(unit)
+                self.sp_driver_limit.setSuffix(" N·m" if entry["coord"] == "angle" else " N")
+                self.sp_driver_limit.setValue(entry.get("limit", 0.0))
                 self.sp_driver_speed.setValue(entry["speed"])
                 self.sp_driver_amplitude.setValue(entry["amplitude"])
                 self.sp_driver_period.setValue(entry["period"])
@@ -3384,6 +3650,8 @@ class MotionController(QObject):
         if self._loading or joint is None or self._selection[0] != "joint":
             return
         joint["kind"] = self.cb_joint_kind.currentData()
+        joint["friction"] = float(self.sp_joint_friction.value())
+        joint["friction_radius"] = float(self.sp_joint_rub.value())
         joint["angle_limits"] = [self.sp_angle_min.value(), self.sp_angle_max.value()] \
             if self.chk_angle_limits.isChecked() and self.sp_angle_max.value() > self.sp_angle_min.value() else None
         joint["slide_limits"] = [self.sp_slide_min.value(), self.sp_slide_max.value()] \
@@ -3427,6 +3695,7 @@ class MotionController(QObject):
         driver["speed"] = float(self.sp_driver_speed.value())
         driver["amplitude"] = float(self.sp_driver_amplitude.value())
         driver["period"] = float(self.sp_driver_period.value())
+        driver["limit"] = float(self.sp_driver_limit.value())
         self._edited()
         self._fill_tree()
         self._show_page()
@@ -3520,6 +3789,17 @@ class MotionController(QObject):
         self._edited(f"{spring['name']} on {joint['name']}: set its rate in the Motion tab")
         self._fill_tree()
         self._show_page()
+
+    def _cam_table_edited(self):
+        coupling = self._item()
+        if self._loading or coupling is None or self._selection[0] != "coupling":
+            return
+        table = _pairs([[p for p in line.replace("\t", ",").split(",") if p.strip()][:2]
+                        for line in self.txt_cam_table.toPlainText().replace(";", ",").splitlines()])
+        if table != (coupling.get("table") or []):
+            coupling["table"] = table
+            self._edited()
+            self._fill_tree()
 
     def _driver_table_edited(self):
         driver = self._item()
@@ -3807,7 +4087,8 @@ class MotionController(QObject):
         names = {d["name"] for d in self.study()["drivers"]}
         return {"name": unique_name(names, "Driver"), "kind": "speed", "enabled": True,
                 "joint": joint, "coord": coord, "speed": 180.0 if coord == "angle" else 10.0,
-                "amplitude": 30.0 if coord == "angle" else 5.0, "period": 1.0, "table": []}
+                "amplitude": 30.0 if coord == "angle" else 5.0, "period": 1.0, "table": [],
+                "limit": 0.0}
 
     def _movable_joints(self):
         return [j for j in self.study()["joints"] if JOINT_KINDS[j["kind"]][1]]
@@ -3849,8 +4130,11 @@ class MotionController(QObject):
         names = {c["name"] for c in self.study()["couplings"]}
         coupling = {"name": unique_name(names, COUPLING_KINDS[kind].split(" ")[0]), "kind": kind,
                     "enabled": True, "a": first["name"], "a_coord": a_coord, "b": second["name"],
-                    "b_coord": b_coord, "ratio": 1.0, "auto": kind != "ratio", "reverse": False,
-                    "lead_mm": 1.0}
+                    "b_coord": b_coord, "ratio": 1.0, "auto": kind not in ("ratio", "cam"),
+                    "reverse": False, "lead_mm": 1.0,
+                    "table": [[0.0, 0.0], [90.0, 5.0], [180.0, 10.0], [270.0, 5.0]] if kind == "cam" else []}
+        if kind == "cam" and "slide" in JOINT_KINDS[second["kind"]][1]:
+            coupling["b_coord"] = "slide"
         value, why = auto_ratio(self.dialog.assembly, self.study(), coupling)
         if value is not None:
             coupling["ratio"] = value
@@ -4359,6 +4643,8 @@ class MotionController(QObject):
                                                                "to hold the load"),
                                        ("driver", name, None))
                 self.cb_series.addItem(f"{name} — {force} over its stroke", ("stroke", name, None))
+                if data.get("power") is not None:
+                    self.cb_series.addItem(f"{name} — power", ("power", name, None))
             for name, data in result.get("reactions", {}).items():
                 if np.isfinite(data["force"][:result["valid"]]).any():
                     self.cb_series.addItem(f"{name} — joint force", ("reaction", name, "force"))
@@ -4367,6 +4653,8 @@ class MotionController(QObject):
                 self.cb_series.addItem("Spring energy", ("energy", None, None))
             if result.get("dynamic"):
                 self.cb_series.addItem("Energy (springs, weight, motion)", ("energies", None, None))
+            if result.get("friction_loss") is not None:
+                self.cb_series.addItem("Friction loss", ("friction", None, None))
         self.cb_series.blockSignals(False)
         self._update_plot()
 
@@ -4401,7 +4689,14 @@ class MotionController(QObject):
                 self.plot.set_data(times, [(name, data["force"][:valid])], data["unit"],
                                    x=stroke[:valid], x_unit=COORD_UNITS[driver["coord"]])
             else:
-                self.plot.set_data(times, [(name, data["force"][:valid])], data["unit"])
+                curves = [(name, data["force"][:valid])]
+                if data.get("limit"):
+                    curves += [("Limit", np.full(valid, data["limit"])), ("−Limit", np.full(valid, -data["limit"]))]
+                self.plot.set_data(times, curves, data["unit"])
+        elif kind == "power":
+            self.plot.set_data(times, [(name, result["driver_forces"][name]["power"][:valid])], "W")
+        elif kind == "friction":
+            self.plot.set_data(times, [("Friction loss", result["friction_loss"][:valid])], "mJ")
         elif kind == "reaction":
             values = result["reactions"][name][coord][:valid] / (1000.0 if coord == "moment" else 1.0)
             self.plot.set_data(times, [("Size", np.linalg.norm(values, axis=1))] +
@@ -4603,6 +4898,42 @@ class MotionController(QObject):
         base = os.path.splitext(path)[0] if path else os.path.join(os.path.expanduser("~"), "motion")
         return base + "_" + self.study()["name"].replace(" ", "_")
 
+    def _snapshot_assembly(self):
+        """The shown frame (or dragged position) as a new assembly entry of the project, its
+        parts placed as shown and no longer aligned: for a Technical Drawing of that position."""
+        d = self.dialog
+        window = getattr(d, "_window", None)
+        if not self._display:
+            d._set_status("Snapshot: show a frame of the motion or drag a handle first")
+            return None
+        if window is None or not any(c.get("kind") == "project" for c in d.assembly["components"]):
+            d._set_status("Snapshot: the assembly needs parts of the open project (a drawing shows "
+                          "an assembly of the project)")
+            return None
+        copy_ = cad.assembly_from_data(cad.assembly_to_data(d.assembly, keep_empty=True))
+        for component in copy_["components"]:
+            pose = self._display.get(component["name"])
+            if pose is not None:
+                component["position"], component["rotation"] = pose_placement(component, *pose)
+        copy_["constraints"] = []                    # (they belong to the assembled position)
+        copy_.pop("motion", None)
+        when = f"t = {float(self._result['times'][self._frame]):.4g} s" \
+            if self._result is not None and self._frame is not None else "dragged"
+        bound = window._bound_assembly_entry() if hasattr(window, "_bound_assembly_entry") else None
+        stem = f"{bound['name'] if bound else 'Assembly'} at {when}"
+        taken = {obj.get("name") for obj in window.state["objects"]}
+        name, number = stem, 2
+        while name in taken:
+            name, number = f"{stem} ({number})", number + 1
+        entry = {"type": "assembly", "name": name, "parent": None, "visible": True, "tree_item": None,
+                 "assembly_data": cad.assembly_to_data(copy_, keep_empty=True)}
+        window.state["objects"].append(entry)
+        window._rebuild_tree_widget_only()
+        window._mark_dirty()
+        d._set_status(f"'{name}' is in the Objects explorer: make a Technical Drawing of it to show "
+                      "this position")
+        return entry
+
     def _loads_for_structural(self, part=None, shown=None):
         """Keep the loads on one part (joint reactions, springs, drivers) at the worst moment or
         the shown frame with that part of the project, for a Structural study of it."""
@@ -4712,6 +5043,12 @@ class MotionController(QObject):
         for name, data in result.get("driver_forces", {}).items():
             header.append(f"{name} {'needs' if result.get('dynamic') else 'holds'} {data['unit']}")
             columns.append(data["force"][:valid])
+            if data.get("power") is not None:
+                header.append(f"{name} power W")
+                columns.append(data["power"][:valid])
+        if result.get("friction_loss") is not None:
+            header.append("Friction loss mJ")
+            columns.append(result["friction_loss"][:valid])
         if result.get("springs"):
             header.append("Spring energy mJ")
             columns.append(result["energy"][:valid])

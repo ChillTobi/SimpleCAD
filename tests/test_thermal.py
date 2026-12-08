@@ -618,6 +618,277 @@ class Turbulence(unittest.TestCase):
             self.assertIsNone(result["turbulence"])
 
 
+def laminar_duct(hole, side, lpm=0.01, length=60.0, cell=1.0, curved=True):
+    """Water (hardly heated) through a hole (manifold3d solid along X) in an aluminium block:
+    the pressure gradient in Pa/m of the developed laminar flow."""
+    import manifold3d as m3
+    mesh = (m3.Manifold.cube([length, side, side], True) - hole).to_mesh()
+    vertices = np.asarray(mesh.vert_properties)[:, :3].astype(float)
+    triangles = np.asarray(mesh.tri_verts).astype(int)
+    faces = sim.segment_faces(vertices.tolist(), [tuple(t) for t in triangles])
+    study = sim.study_new()
+    body = sim.thermal_body("Block", vertices.tolist(), [tuple(int(i) for i in t) for t in triangles],
+                            faces, material="Aluminium", power_w=0.001)
+    component = sim.cad.assembly_add_component(study, "Block", "block", [body],
+                                               shape={"size": [length, side, side]}, source="test")
+    body["name"] = component["name"]
+    component["pivot"], component["position"] = [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]
+    walls = []
+    for index, face in enumerate(faces):
+        corners = vertices[triangles[face["tris"]]]
+        normal = np.cross(corners[0][1] - corners[0][0], corners[0][2] - corners[0][0])
+        centre = corners.reshape(-1, 3).mean(0)
+        if abs(normal[0]) < 1e-6 * np.linalg.norm(normal) and \
+                max(abs(centre[1]), abs(centre[2])) < side / 2.0 - 1e-3:
+            walls.append(index)
+    channel = sim.condition_new("coolant", "Channel")
+    channel.update(faces=[{"component": component["name"], "body": 0, "face": i} for i in walls],
+                   liquid_model="flow", flow_lpm=lpm, fluid="Water", inlet_c=20.0)
+    study.setdefault("conditions", []).append(channel)
+    study["settings"].update(mode="airflow", flow_cell_mm=cell, radiation=False, turbulence="laminar",
+                             curved_walls=curved, flow_sides={name: "symmetry" for name in sim.FLOW_SIDES})
+    result = sim.solve_study(study)
+    grid = result["grid"]
+    shape, x = grid["shape"], grid["xc"]
+    pressure = result["pressure"].reshape(shape)
+    liquid = ~grid["solid"].reshape(shape)
+    first, last = int(np.argmin(np.abs(x))), int(np.argmin(np.abs(x - 20.0)))
+    mean = lambda i: float(pressure[i][liquid[i]].mean())
+    return (mean(first) - mean(last)) / ((x[last] - x[first]) / 1000.0)
+
+
+class CurvedWalls(unittest.TestCase):
+    """Cut cells at round and slanted walls against the exact laminar pressure drop."""
+    VISCOSITY = 1.002e-3            # water at 20 °C, Pa·s
+    FLOW = 0.01 / 60000.0           # m³/s
+
+    def pipe(self, cell, offset=(0.0, 0.0), curved=True):
+        import manifold3d as m3
+        hole = m3.Manifold.cylinder(62.0, 4.0, 4.0, 64, True).rotate([0, 90, 0]).translate([0, *offset])
+        exact = 128.0 * self.VISCOSITY * self.FLOW / (math.pi * 0.008 ** 4)        # Hagen–Poiseuille
+        return laminar_duct(hole, 12.0, cell=cell, curved=curved) / exact
+
+    def slot(self, angle, cell=1.0, gap=4.0, width=16.0):
+        import manifold3d as m3
+        hole = m3.Manifold.cube([62.0, gap, width], True).rotate([angle, 0, 0])
+        a = gap / width          # rectangular duct (Shah & London): f·Re of the Darcy factor
+        f_re = 96.0 * (1 - 1.3553 * a + 1.9467 * a ** 2 - 1.7012 * a ** 3 + 0.9564 * a ** 4 - 0.2537 * a ** 5)
+        dh = 2.0 * gap * width / (gap + width) / 1000.0
+        exact = f_re * self.VISCOSITY * self.FLOW / (gap * width * 1e-6) / (2.0 * dh ** 2)
+        return laminar_duct(hole, 22.0, cell=cell) / exact
+
+    def test_round_pipe(self):
+        # 8 cells across, on and off the grid lines: within 2 % of Poiseuille
+        self.assertAlmostEqual(self.pipe(1.0), 1.0, delta=0.02)
+        self.assertAlmostEqual(self.pipe(1.0, (0.3, 0.2)), 1.0, delta=0.02)
+
+    def test_round_pipe_coarse(self):
+        # 6 cells across; as a staircase the same pipe is 4 % … 16 % off
+        self.assertAlmostEqual(self.pipe(1.3, (0.4, 0.1)), 1.0, delta=0.02)
+        self.assertGreater(abs(self.pipe(1.3, (0.4, 0.1), curved=False) - 1.0), 0.03)
+
+    def test_flat_channel(self):
+        # walls along the grid, 4 cells across: without the pressure term of the wall shear
+        # stress the drop was 12 % low (2 / N²)
+        self.assertAlmostEqual(self.slot(0.0), 1.0, delta=0.03)
+
+    def test_slanted_channel(self):
+        self.assertAlmostEqual(self.slot(25.0), 1.0, delta=0.04)
+
+    def test_geometry(self):
+        # a cylinder Ø 30 × 40 mm in a 2 mm grid: fluid volume and wall area of the cut cells
+        study = sim.study_new()
+        sim.study_add_primitive(study, "cylinder", {"diameter": 30.0, "height": 40.0}, "C", (0.3, 0.2, 0), 1.0,
+                                "Aluminium")
+        job = sim.study_jobs(study)[0]
+        faces = [np.arange(-20.0, 20.01, 2.0)] * 2 + [np.arange(-30.0, 30.01, 2.0)]
+        centres = [(f[1:] + f[:-1]) / 2.0 for f in faces]
+        vertices = np.asarray(job["V"], float)
+        inside = sim.voxelize_rect(vertices[job["T"]], centres)
+        owner = np.where(inside, 0, -1).astype(np.int16)
+        body = {"V": vertices, "T": job["T"], "low": vertices.min(0), "high": vertices.max(0)}
+        cut = sim._cut_cell_geometry([body], owner, faces)
+        cell = 8e-9
+        fluid = float((cut["volume"] * cell)[owner < 0].sum())
+        exact = 40.0 * 40.0 * 60.0 * 1e-9 - math.pi * 0.015 ** 2 * 0.04
+        self.assertAlmostEqual(fluid / exact, 1.0, delta=0.003)
+        area = float(cut["wall_area"].sum())
+        self.assertAlmostEqual(area / (math.pi * 0.03 * 0.04 + 2 * math.pi * 0.015 ** 2), 1.0, delta=0.04)
+        self.assertIsNone(sim._cut_cell_geometry([dict(body, V=np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0.0]]),
+                                                       T=np.array([[0, 1, 2]]))], owner, faces))
+
+
+def heated_cavity(side, cell, difference=10.0):
+    """A square air cavity (side in mm, one cell deep) between a warm and a cold aluminium wall,
+    foam above and below, Airflow solver: the Nusselt number and the Rayleigh number."""
+    study = sim.study_new()
+    study["materials"]["Foam"] = sim.material_settings({"k": 0.0005, "cp": 1400.0, "density": 30.0})
+    sim.set_active_study(study)
+    wall = 3.0
+    mean = AMBIENT + difference / 2.0
+    for sign, name in ((-1, "Warm"), (1, "Cold")):
+        sim.study_add_primitive(study, "block", {"size": [wall, cell, side + 2 * wall]}, name,
+                                [sign * (side + wall) / 2, 0, 0], 0.0, "Aluminium")
+        condition = sim.condition_new("fixed", name)
+        condition["temperature_c"] = AMBIENT + (difference if name == "Warm" else 0.0)
+        condition["faces"] = [{"component": name, "body": 0, "face": 1 if sign < 0 else 0}]
+        study["conditions"].append(condition)
+    for sign in (-1, 1):
+        sim.study_add_primitive(study, "block", {"size": [side, cell, wall]}, f"Foam{sign}",
+                                [0, 0, sign * (side + wall) / 2], 0.0, "Foam")
+    study["settings"].update(mode="airflow", radiation=False, flow_cell_mm=cell, turbulence="laminar",
+                             ambient_c=mean, flow_iterations=3000,
+                             flow_sides={name: "symmetry" for name in sim.FLOW_SIDES})
+    result = sim.solve_study(study)
+    heat = sum(abs(condition["heat"]) for condition in result["conditions"]) / 2.0
+    viscosity = sim.AIR_KINEMATIC_VISCOSITY
+    rayleigh = sim.GRAVITY * difference / (273.15 + mean) * (side / 1000.0) ** 3 * sim.AIR_PRANDTL / viscosity ** 2
+    return result, heat / (sim.AIR_CONDUCTIVITY * cell / 1000.0 * difference), rayleigh
+
+
+def ducted_heat_sink(speed, cell, gap=3.0, fin=1.0, height=20.0, length=50.0, base=4.0, power=1.0):
+    """One fin pitch of a plate-fin heat sink in a duct without bypass (symmetry at the middle
+    of the gaps and at the fin tips), `speed` m/s between the fins: the result, the rise of the
+    base above the inlet and the rise the model of Teertstra et al. (1999) gives."""
+    pitch = gap + fin
+    blocks = [((length, pitch, base), (0, 0, -base / 2), power, "Aluminium"),
+              ((length, fin, height), (0, 0, height / 2), 0.0, "Aluminium")]
+    sides = {"-X": "inlet", "+X": "open", "-Y": "symmetry", "+Y": "symmetry", "-Z": "symmetry", "+Z": "symmetry"}
+    result = solve(blocks, "airflow", flow_sides=sides, flow_cell_mm=cell, radiation=False,
+                   inlet_speed=speed * gap * height / (pitch * (height + base)), turbulence="laminar",
+                   flow_iterations=1500)
+    b = gap / 1000.0
+    reynolds = speed * b / sim.AIR_KINEMATIC_VISCOSITY * gap / length         # channel Reynolds number
+    prandtl = sim.AIR_PRANDTL
+    nusselt = ((reynolds * prandtl / 2.0) ** -3 + (0.664 * math.sqrt(reynolds) * prandtl ** (1.0 / 3.0) *
+                                                   math.sqrt(1.0 + 3.65 / math.sqrt(reynolds))) ** -3) ** (-1.0 / 3.0)
+    h = nusselt * sim.AIR_CONDUCTIVITY / b
+    m = math.sqrt(2.0 * h / (167.0 * fin / 1000.0)) * height / 1000.0
+    area = math.tanh(m) / m * 2.0 * height * length * 1e-6 + gap * length * 1e-6      # fin sides and floor
+    return result, result["bodies"][0]["mean"] - AMBIENT, power / (h * area)
+
+
+def vented_board(flux, cell, gap=10.0, height=100.0, thickness=1.6):
+    """A board that stands in an enclosure open below and above, heated evenly (`flux` W/m² on
+    each side), insulating walls `gap` mm away on both sides (one cell deep): the study, and the
+    rise of its hottest point by Bar-Cohen and Rohsenow (1984), one wall heated."""
+    study = sim.study_new()
+    study["materials"]["Foam"] = sim.material_settings({"k": 0.0005, "cp": 1400.0, "density": 30.0})
+    study["materials"]["Board"] = sim.material_settings({"k": 0.2, "cp": 1100.0, "density": 1850.0})
+    sim.set_active_study(study)
+    sim.study_add_primitive(study, "block", {"size": [thickness, cell, height]}, "Board", (0, 0, 0),
+                            flux * 2 * height / 1000.0 * cell / 1000.0, "Board")
+    for sign in (-1, 1):
+        sim.study_add_primitive(study, "block", {"size": [3.0, cell, height]}, f"Wall{sign}",
+                                (sign * (thickness / 2 + gap + 1.5), 0, 0), 0.0, "Foam")
+    sides = {name: "symmetry" for name in sim.FLOW_SIDES}
+    sides["-Z"] = sides["+Z"] = "open"
+    study["settings"].update(mode="airflow", radiation=False, flow_cell_mm=cell, turbulence="laminar",
+                             flow_sides=sides, flow_iterations=3000, flow_below=2 * cell, flow_above=2 * cell)
+    s, k, viscosity = gap / 1000.0, sim.AIR_CONDUCTIVITY, sim.AIR_KINEMATIC_VISCOSITY
+    rayleigh = sim.GRAVITY / (273.15 + AMBIENT) * flux * s ** 5 * sim.AIR_PRANDTL / \
+        (k * viscosity ** 2 * height / 1000.0)
+    nusselt = (24.0 / rayleigh + 2.51 / rayleigh ** 0.4) ** -0.5
+    return study, flux * s / (k * nusselt)
+
+
+def serpentine_plate(lpm, cell, power=5.0, width=4.0, legs=4, pitch=10.0, run=50.0, size=(60.0, 50.0, 8.0)):
+    """An aluminium cold plate with a square serpentine water channel (sharp turns, inlet and
+    outlet on −X): the result and the length of the channel's centre line in mm."""
+    import manifold3d as m3
+
+    def box(x0, x1, y0, y1):
+        return m3.Manifold.cube([x1 - x0, y1 - y0, width]).translate([x0, y0, -width / 2])
+    length, across, _thickness = size
+    half = width / 2
+    rows = [(index - (legs - 1) / 2) * pitch for index in range(legs)]
+    channel = None
+    for index, y in enumerate(rows):
+        start = -length / 2 - 1 if index in (0, legs - 1) else -run / 2 - half
+        piece = box(start, run / 2 + half, y - half, y + half)
+        channel = piece if channel is None else channel + piece
+        if index < legs - 1:
+            end = run / 2 if index % 2 == 0 else -run / 2
+            channel = channel + box(end - half, end + half, y - half, rows[index + 1] + half)
+    mesh = (m3.Manifold.cube(list(size), True) - channel).to_mesh()
+    vertices = np.asarray(mesh.vert_properties)[:, :3].astype(float)
+    triangles = np.asarray(mesh.tri_verts).astype(int)
+    faces = sim.segment_faces(vertices.tolist(), [tuple(t) for t in triangles])
+    study = sim.study_new()
+    body = sim.thermal_body("Plate", vertices.tolist(), [tuple(int(i) for i in t) for t in triangles],
+                            faces, material="Aluminium", power_w=power)
+    component = sim.cad.assembly_add_component(study, "Plate", "block", [body],
+                                               shape={"size": list(size)}, source="test")
+    body["name"] = component["name"]
+    component["pivot"], component["position"] = [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]
+    walls = []
+    for index, face in enumerate(faces):
+        corners = vertices[triangles[face["tris"]]].reshape(-1, 3)
+        if np.abs(corners[:, 2]).max() < size[2] / 2 - 1e-3 and np.abs(corners[:, 1]).max() < across / 2 - 1e-3:
+            walls.append(index)
+    coolant = sim.condition_new("coolant", "Channel")
+    coolant.update(faces=[{"component": component["name"], "body": 0, "face": i} for i in walls],
+                   liquid_model="flow", flow_lpm=lpm, fluid="Water", inlet_c=20.0)
+    study.setdefault("conditions", []).append(coolant)
+    study["settings"].update(mode="airflow", flow_cell_mm=cell, radiation=False, turbulence="laminar",
+                             ambient_c=20.0, flow_iterations=2000,
+                             flow_sides={name: "symmetry" for name in sim.FLOW_SIDES})
+    centre_line = 2 * (length / 2 + run / 2) + (legs - 2) * run + (legs - 1) * pitch
+    return sim.solve_study(study), centre_line
+
+
+class Validation(unittest.TestCase):
+    """Cooling cases against correlations and published data (within 10 %)."""
+
+    def test_heated_cavity(self):
+        # de Vahl Davis (1983), air between a warm and a cold wall: Nu = 4.519 at Ra = 1e5 and
+        # 8.800 at Ra = 1e6
+        for side, cell, published in ((47.5, 1.0, 4.519), (102.3, 1.5, 8.800)):
+            result, nusselt, rayleigh = heated_cavity(side, cell)
+            self.assertTrue(result["converged"], result["messages"])
+            self.assertAlmostEqual(rayleigh / 10 ** round(math.log10(rayleigh)), 1.0, delta=0.01)
+            self.assertAlmostEqual(nusselt / published, 1.0, delta=0.05)
+
+    def test_heat_sink_in_a_duct(self):
+        result, rise, model = ducted_heat_sink(2.0, 0.75)
+        self.assertTrue(result["converged"], result["messages"])
+        self.assertAlmostEqual(rise / model, 1.0, delta=0.06)          # −2 %; 0.5 mm cells: +0.1 %
+
+    def test_board_in_a_vented_enclosure(self):
+        for gap in (10.0, 5.0):
+            study, published = vented_board(100.0, 1.0, gap)
+            result = sim.solve_study(study)
+            self.assertTrue(result["converged"], result["messages"])
+            self.assertAlmostEqual((result["bodies"][0]["max"] - AMBIENT) / published, 1.0, delta=0.07)
+        # Refine and compare: cells 1.5 times smaller move the result by about 1 %
+        finer = sim.refined_study(study, result)
+        self.assertAlmostEqual(finer["settings"]["flow_cell_mm"], result["cell_mm"] / 1.5)
+        fine = sim.solve_study(finer)
+        self.assertGreater(fine["nodes"], 1.8 * result["nodes"])
+        lines = sim.compare_runs(result, fine)
+        self.assertIn("Maximum temperature", lines[0])
+        self.assertAlmostEqual(fine["hot_value"], result["hot_value"], delta=0.03 * (result["hot_value"] - AMBIENT))
+        self.assertIn("the grid is fine enough", lines[0])
+
+    def test_serpentine_cold_plate(self):
+        # no correlation covers the six sharp corners: the outlet temperature follows from the
+        # heat, and at Re 83 the pressure drop is that of a straight square channel as long as
+        # the centre line (f · Re = 56.91) plus about 30 % for the corners (about 3 widths of
+        # extra length each); cells of 0.5 mm give 6 % less
+        lpm, power, width = 0.02, 5.0, 0.004
+        result, length = serpentine_plate(lpm, 1.0, power)
+        self.assertTrue(result["converged"], result["messages"])
+        liquid = result["liquids"][0]
+        flow = lpm / 60000.0
+        self.assertAlmostEqual(liquid["heat"], power, delta=0.02 * power)
+        self.assertAlmostEqual(liquid["t_out"] - 20.0, power / (flow * 998.2 * 4182.0), delta=0.05)
+        speed = flow / width ** 2
+        reynolds = 998.2 * speed * width / 1.002e-3
+        straight = 56.91 / reynolds * (length / 1000.0 / width) * 998.2 * speed ** 2 / 2.0
+        self.assertGreater(liquid["dp_pa"] / straight, 1.1)
+        self.assertLess(liquid["dp_pa"] / straight, 1.45)
+
+
 def open_faces(solid):
     """(cells, direction) of the faces of the solid cells of a grid that look at an empty cell."""
     padded = np.pad(solid, 1)

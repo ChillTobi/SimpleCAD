@@ -40,7 +40,7 @@ Solver "Airflow + heat (CHT)":
     number against Colebrook and Gnielinski), or the earlier mixing-length eddy viscosity; a
     thermal wall function for coarse cells. Fans (fixed flow or
     fan curve) and vents (pressure loss from the free area) open the walls they overlap.
-  * checked against the de Vahl Davis heated cavity (Ra 1e3 … 1e6, Nu within 2 %).
+  * checked against the de Vahl Davis heated cavity (Ra 1e3 … 1e6, Nu within 3 %).
 
   * steady state, or over time: implicit time steps, each converged by inner iterations.
 
@@ -84,7 +84,7 @@ from PyQt5.QtWidgets import (
     QShortcut, QPlainTextEdit, QToolButton, QCheckBox, QTableWidget, QTableWidgetItem, QComboBox,
     QSizePolicy, QSplitter, QProgressBar, QHeaderView, QDialogButtonBox, QAbstractItemView,
     QScrollArea, QLineEdit, QStackedWidget, QSlider, QStyle)
-from PyQt5.QtCore import Qt, QThread, pyqtSignal, QSize, QPoint, QRectF, QTimer, QEvent
+from PyQt5.QtCore import Qt, QThread, pyqtSignal, QSize, QPoint, QRectF, QTimer, QEvent, QProcess
 from PyQt5.QtGui import (QIcon, QKeySequence, QColor, QPainter, QLinearGradient, QFont, QPen,
                          QFontMetricsF, QPolygonF, QCursor)
 from PyQt5.QtCore import QPointF
@@ -94,7 +94,7 @@ import ctypes
 import SimpleCAD as cad        # the running application (SimpleCAD.load_addon registers it)
 
 ADDON_TITLE = "Simulation"
-ADDON_VERSION = "2.13"          # add-on release, shown in SimpleCAD's Help → About
+ADDON_VERSION = "2.14"          # add-on release, shown in SimpleCAD's Help → About
 THERMAL_FORMAT = "simplecad-thermal-study"
 THERMAL_EXTENSION = ".thml"
 THERMAL_DEFAULT_NAME = "Untitled"
@@ -631,6 +631,8 @@ DEFAULT_SETTINGS = {
     "wall_c": 25.0,            # °C of "wall_fixed" sides
     "turbulence": "auto",      # "auto" (k-ω SST with fans, inlets and fast channels), "laminar",
     #                            "sst" (k-ω SST with wall functions) or "mixing" (mixing length)
+    "curved_walls": True,      # cut cells at round and slanted walls (False: staircase walls)
+    "coarse_start": True,      # large steady runs start from the solution on a coarser grid
     "flow_cell_mm": 0.0,       # cell size at the parts; 0 = automatic
     "flow_max_cells": 250000,
     "flow_iterations": 800,
@@ -6953,6 +6955,9 @@ FLOW_MAX_RATIO = 10.0         # largest cell = this × the cell size at the part
 FLOW_RELAX_U = 0.7            # momentum under-relaxation (SIMPLEC)
 FLOW_RELAX_P = 1.0            # pressure under-relaxation (SIMPLEC)
 FLOW_RELAX_T = 1.0            # temperature
+FLOW_MULTIGRID = True         # pressure and energy: algebraic multigrid (pyamg) where installed
+FLOW_MULTIGRID_CELLS = 30000  # … from this number of cells (below, the two-level one is as fast)
+FLOW_COARSE_START_CELLS = 150000   # a steady run of this many cells starts from a coarser grid's solution
 FLOW_MASS_TOLERANCE = 1e-4    # converged: mass residual, temperature change and heat balance
 FLOW_DT_TOLERANCE = 2e-5      # temperature change per iteration, share of the temperature span
 FLOW_VELOCITY_TOLERANCE = 2e-4    # velocity change per iteration, share of the top speed
@@ -7162,6 +7167,283 @@ def voxelize_rect(P, centres):
     for axis in range(3):
         votes += _voxel_parity_rect(P, centres, axis)
     return votes >= 2
+
+
+CUT_CELL_SUBCELLS = 64_000_000        # sub-cells of the sampling of curved walls at most
+CUT_CELL_CLOSED = 0.02                # a face that is open by less than this share is closed
+
+
+def _body_is_curved(body):
+    """True when a body has faces that do not lie along the grid (round, slanted)."""
+    if "V" not in body or "T" not in body or not len(body["T"]):
+        return False
+    corners = np.asarray(body["V"], float)[np.asarray(body["T"], int)]
+    normal = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
+    length = np.linalg.norm(normal, axis=1)
+    slanted = np.abs(normal).max(1) < (1.0 - 1e-6) * length
+    return bool(length[slanted].sum() > 1e-6 * length.sum())
+
+
+def _cut_cell_geometry(bodies, owner, faces_mm, opened=()):
+    """Cut cells at the walls of round and slanted bodies, or None when every wall lies along
+    the grid. The cells keep their owner by their centre (the staircase); every cell is sampled
+    by r × r × r points to find the share of it that is fluid, the open share of its faces, the
+    area and direction of the wall in it and the distance of its fluid from that wall. A solid
+    cell with some fluid in it (a sliver) hands it to the fluid cell next to it. Returns
+    {"volume": fluid volume / cell volume, "open": [open area / face area per c-face],
+     "drag": [A_w · (1 − n_c²) / y per axis, in m], "bend": [A_w · (1 − n_c²) · y, in m³],
+     "distance": y in m, "wall_area": m²,
+     "treated": cells with a cut wall, "curved": cells of curved bodies,
+     "shift": [offset of the fluid's centroid from the cell centre in m per axis]}."""
+    shape = owner.shape
+    curved_bodies = [i for i, body in enumerate(bodies) if _body_is_curved(body)]
+    if not curved_bodies:
+        return None
+    N = int(np.prod(shape))
+    r = next((value for value in (8, 6, 4, 3, 2) if N * value ** 3 <= CUT_CELL_SUBCELLS), 0)
+    if not r:
+        return None
+    faces = [np.asarray(f, float) for f in faces_mm]
+    widths = [np.diff(f) for f in faces]
+    offsets = (np.arange(r) + 0.5) / r                               # of the samples in a cell
+    sub_centres = [(f[:-1, None] + w[:, None] * offsets[None, :]).ravel() for f, w in zip(faces, widths)]
+    sub_widths = [np.repeat(w / r, r) / 1000.0 for w in widths]      # m
+    S = np.zeros(tuple(n * r for n in shape), bool)
+    for index in curved_bodies:
+        body = bodies[index]
+        ranges = [(int(np.searchsorted(sub_centres[a], body["low"][a], "left")),
+                   int(np.searchsorted(sub_centres[a], body["high"][a], "right"))) for a in range(3)]
+        if any(hi <= lo for lo, hi in ranges):
+            continue
+        region = tuple(slice(lo, hi) for lo, hi in ranges)
+        S[region] |= voxelize_rect(np.asarray(body["V"], float)[np.asarray(body["T"], int)],
+                                   [sub_centres[a][lo:hi] for a, (lo, hi) in enumerate(ranges)])
+    curved = np.isin(owner, curved_bodies)
+    fluid = owner < 0
+    # only fluid cells and cells of the curved bodies take part; fans and vents open what they overlap
+    take = fluid | curved
+    for region in opened:
+        hole = np.zeros(shape, bool)
+        hole[region] = True
+        S &= ~np.repeat(np.repeat(np.repeat(hole, r, 0), r, 1), r, 2)
+    big = lambda cells: np.repeat(np.repeat(np.repeat(cells, r, 0), r, 1), r, 2)
+    S &= big(take)
+    if not S.any():
+        return None
+    n0, n1, n2 = shape
+    blocks = (~S).reshape(n0, r, n1, r, n2, r)
+    count = blocks.sum(axis=(1, 3, 5)).astype(float)                 # fluid samples per cell
+    phi = count / r ** 3
+    cell_widths = [w / 1000.0 for w in widths]
+
+    def along(values, axis):
+        form = [1, 1, 1]
+        form[axis] = len(values)
+        return np.asarray(values, float).reshape(form)
+
+    cell_volume = along(cell_widths[0], 0) * along(cell_widths[1], 1) * along(cell_widths[2], 2)
+    cell_volume = np.broadcast_to(cell_volume, shape)
+    face_geo = []
+    for c in range(3):
+        a, b = [x for x in range(3) if x != c]
+        form = list(shape)
+        form[c] += 1
+        face_geo.append(np.broadcast_to(along(cell_widths[a], a) * along(cell_widths[b], b), form))
+    centres = [(f[1:] + f[:-1]) / 2000.0 for f in faces]            # m
+    # sums of every cell: fluid volume, volume × position of it, wall vector (from the solid into
+    # the fluid), wall staircase area and area × position of it
+    volume_sum = phi * cell_volume
+    moment = []
+    for a in range(3):
+        other = tuple(x for x in (1, 3, 5) if x != 2 * a + 1)
+        per_layer = blocks.sum(axis=other).astype(float)             # (…, r at axis a, …)
+        form = [1] * 4
+        form[a + 1] = r
+        local = (per_layer * (offsets - 0.5).reshape(form)).sum(axis=a + 1) / np.maximum(count, 1.0)
+        position = np.broadcast_to(along(centres[a], a), shape) + local * np.broadcast_to(along(cell_widths[a], a), shape)
+        moment.append(volume_sum * position)
+    wall_vector = [np.zeros(shape) for _ in range(3)]
+    wall_area = np.zeros(shape)
+    wall_moment = [np.zeros(shape) for _ in range(3)]
+    sub_faces = [np.concatenate([[f[0]], (f[:-1, None] + w[:, None] * (np.arange(1, r + 1) / r)[None, :]).ravel()]) / 1000.0
+                 for f, w in zip(faces, widths)]                     # positions of the sample faces, m
+    sub_mid = [c / 1000.0 for c in sub_centres]
+    for a in range(3):
+        lower = [slice(None)] * 3
+        upper = [slice(None)] * 3
+        lower[a], upper[a] = slice(0, -1), slice(1, None)
+        differ = S[tuple(lower)] ^ S[tuple(upper)]
+        index = np.nonzero(differ)
+        if not len(index[0]):
+            continue
+        solid_below = S[tuple(lower)][index]
+        fluid_index = list(index)
+        fluid_index[a] = index[a] + solid_below.astype(np.int64)     # the sample on the fluid side
+        cell = tuple(i // r for i in fluid_index)
+        b, e = [x for x in range(3) if x != a]
+        area = sub_widths[b][index[b]] * sub_widths[e][index[e]]
+        np.add.at(wall_vector[a], cell, np.where(solid_below, area, -area))
+        np.add.at(wall_area, cell, area)
+        place = [None, None, None]
+        place[a] = sub_faces[a][index[a] + 1]
+        place[b], place[e] = sub_mid[b][index[b]], sub_mid[e][index[e]]
+        for x in range(3):
+            np.add.at(wall_moment[x], cell, area * place[x])
+    # open area of every face: the samples on both of its sides are fluid
+    raw = []
+    for c in range(3):
+        a, b = [x for x in range(3) if x != c]
+        form = list(shape)
+        form[c] += 1
+        pick = [slice(None)] * 3
+        pick[c] = slice(r - 1, None, r)
+        low_side = ~S[tuple(pick)]                                   # last sample layer of every cell
+        pick[c] = slice(0, None, r)
+        high_side = ~S[tuple(pick)]                                  # first sample layer of every cell
+        both = np.ones(tuple(form[x] * (r if x != c else 1) for x in range(3)), bool)
+        cut = [slice(None)] * 3
+        cut[c] = slice(1, None)
+        both[tuple(cut)] &= low_side
+        cut[c] = slice(0, -1)
+        both[tuple(cut)] &= high_side
+        block_form = []
+        for x in range(3):
+            block_form += [form[x], r] if x != c else [form[x], 1]
+        raw.append(both.reshape(block_form).mean(axis=(1, 3, 5)) * face_geo[c])
+    # slivers: fluid in a cell of a curved body goes to the fluid cell behind its most open face
+    # (or, with no fluid cell next to it, to the one a neighbouring sliver goes to)
+    flat = np.arange(N).reshape(shape)
+    master = np.where(fluid, flat, -1)
+    sliver = curved & (count > 0)
+    for _ in range(2):
+        best = np.full(shape, 0.0)
+        target = np.full(shape, -1, np.int64)
+        for c in range(3):
+            for side in (0, 1):
+                here = [slice(None)] * 3
+                there = [slice(None)] * 3
+                face = [slice(None)] * 3
+                if side:
+                    here[c], there[c], face[c] = slice(0, -1), slice(1, None), slice(1, -1)
+                else:
+                    here[c], there[c], face[c] = slice(1, None), slice(0, -1), slice(1, -1)
+                here, there, face = tuple(here), tuple(there), tuple(face)
+                score = np.where(master[there] >= 0, raw[c][face], 0.0)
+                better = score > best[here]
+                best[here] = np.where(better, score, best[here])
+                target[here] = np.where(better, master[there], target[here])
+        assign = sliver & (master < 0) & (target >= 0)
+        if not assign.any():
+            break
+        master = np.where(assign, target, master)
+    moved = sliver & (master >= 0)
+    sums = [volume_sum, wall_area] + moment + wall_vector + wall_moment
+    merged = []
+    for values in sums:
+        total = np.where(fluid, values, 0.0).ravel().copy()
+        np.add.at(total, master[moved], values[moved])
+        merged.append(total.reshape(shape))
+    volume_sum, wall_area = merged[0], merged[1]
+    moment, wall_vector, wall_moment = merged[2:5], merged[5:8], merged[8:11]
+    # faces: between two fluid cells the open area; the faces of a sliver along the wall go to
+    # the same face of its master
+    open_area = []
+    for c in range(3):
+        form = raw[c].shape
+        lo, hi = [slice(None)] * 3, [slice(None)] * 3
+        lo[c], hi[c] = slice(0, -1), slice(1, None)
+        lo, hi = tuple(lo), tuple(hi)
+        inner = [slice(None)] * 3
+        inner[c] = slice(1, -1)
+        inner = tuple(inner)
+        area = raw[c].copy()
+        both_fluid = fluid[lo] & fluid[hi]
+        area[inner] = np.where(both_fluid, raw[c][inner], 0.0)
+        stride = int(np.prod(shape[c + 1:]))                         # flat step of a cell along c
+        m_lo, m_hi = master[lo], master[hi]
+        candidates = (raw[c][inner] > 0) & ~both_fluid & (m_lo >= 0) & (m_hi >= 0) & (m_lo != m_hi)
+        index = np.nonzero(candidates)
+        if len(index[0]):
+            p, q = m_lo[index], m_hi[index]
+            value = raw[c][inner][index]
+            fluid_flat = fluid.ravel()
+            position_c = (np.arange(N).reshape(shape) // stride % shape[c]).ravel()
+            # the face on the +c side of p, or on the −c side of q
+            ok_p = (position_c[p] + 1 < shape[c])
+            ok_p &= fluid_flat[np.minimum(p + stride, N - 1)]
+            ok_q = (position_c[q] > 0)
+            ok_q &= fluid_flat[np.maximum(q - stride, 0)]
+            use_p = moved[lo][index] & ok_p
+            use_q = ~use_p & moved[hi][index] & ok_q
+            for chosen, cells, shift in ((use_p, p, 1), (use_q, q, 0)):
+                if not chosen.any():
+                    continue
+                ijk = list(np.unravel_index(cells[chosen], shape))
+                ijk[c] = ijk[c] + shift
+                np.add.at(area, tuple(ijk), value[chosen])
+        # domain sides: the face of a sliver goes to its master in the same layer
+        for layer, face_index in ((0, 0), (shape[c] - 1, shape[c])):
+            cells = [slice(None)] * 3
+            cells[c] = layer
+            cells = tuple(cells)
+            side = [slice(None)] * 3
+            side[c] = face_index
+            side = tuple(side)
+            area[side] = np.where(fluid[cells], raw[c][side], 0.0)
+            index = np.nonzero(moved[cells] & (raw[c][side] > 0))
+            if len(index[0]):
+                ijk = list(np.unravel_index(master[cells][index], shape))
+                same = ijk[c] == layer
+                ijk[c] = np.full(len(ijk[c]), face_index)
+                np.add.at(area, tuple(i[same] for i in ijk), raw[c][side][index][same])
+        open_area.append(area)
+    open_share = [open_area[c] / face_geo[c] for c in range(3)]
+    wall_length = np.sqrt(sum(w ** 2 for w in wall_vector))
+    treated = fluid & (wall_area > 1e-9 * cell_volume ** (2.0 / 3.0))
+    h_min = np.minimum(np.minimum(np.broadcast_to(along(cell_widths[0], 0), shape),
+                                  np.broadcast_to(along(cell_widths[1], 1), shape)),
+                       np.broadcast_to(along(cell_widths[2], 2), shape))
+    flat_wall = wall_length >= 0.3 * wall_area                       # one wall, not two that face each other
+    area_w = np.where(flat_wall, wall_length, 0.7 * wall_area)
+    safe_volume = np.maximum(volume_sum, 1e-30)
+    safe_area = np.maximum(wall_area, 1e-30)
+    distance = sum((moment[a] / safe_volume - wall_moment[a] / safe_area) * wall_vector[a]
+                   for a in range(3)) / np.maximum(wall_length, 1e-30)
+    slab = volume_sum / np.maximum(2.0 * area_w, 1e-30)
+    distance = np.where(flat_wall & (distance > 0.05 * h_min), distance, slab)
+    distance = np.clip(distance, 0.05 * h_min, None)
+    # curvature of the wall (1 / m, positive where the wall bends around the fluid as in a
+    # pipe) from the smoothed share of fluid: the velocity profile at a round wall bends less,
+    # μ·∂²u/∂y² = ∂p/∂x + κ·τ_w, so the shear stress of a cell is the flat-wall one / (1 + ⅔·κ·y)
+    smooth = np.where(take, phi, 1.0)
+    for a in range(3):
+        if shape[a] > 1:
+            ends = [(1, 1) if x == a else (0, 0) for x in range(3)]
+            wide = np.pad(smooth, ends, mode="edge")
+            lo, mid, hi = [slice(None)] * 3, [slice(None)] * 3, [slice(None)] * 3
+            lo[a], mid[a], hi[a] = slice(0, -2), slice(1, -1), slice(2, None)
+            smooth = 0.25 * wide[tuple(lo)] + 0.5 * wide[tuple(mid)] + 0.25 * wide[tuple(hi)]
+    gradient = [np.gradient(smooth, centres[a], axis=a) if shape[a] > 2 else np.zeros(shape) for a in range(3)]
+    steep = np.sqrt(sum(g ** 2 for g in gradient))
+    curvature = np.zeros(shape)
+    for a in range(3):
+        if shape[a] > 2:
+            curvature -= np.gradient(gradient[a] / np.maximum(steep, 1e-9 / h_min), centres[a], axis=a)
+    curvature = np.where(treated & flat_wall, np.clip(curvature, -1.0 / h_min, 1.0 / h_min), 0.0)
+    rounding = 1.0 / np.clip(1.0 + 2.0 / 3.0 * curvature * distance, 0.6, 1.6)
+    drag, bend = [], []
+    for c in range(3):
+        normal_c = np.where(flat_wall, wall_vector[c] / np.maximum(wall_length, 1e-30), math.sqrt(1.0 / 3.0))
+        along_wall = np.where(treated, area_w * (1.0 - normal_c ** 2), 0.0)
+        drag.append(along_wall / distance * rounding)
+        bend.append(along_wall * distance * rounding)
+    shift = [np.where(treated, moment[a] / safe_volume - np.broadcast_to(along(centres[a], a), shape), 0.0)
+             for a in range(3)]
+    volume_share = np.where(fluid, volume_sum / cell_volume, 1.0)
+    return {"volume": np.where(fluid, np.maximum(volume_share, 0.05), 1.0), "open": open_share,
+            "drag": drag, "bend": bend, "distance": np.where(treated, distance, np.inf),
+            "wall_area": np.where(treated, area_w, 0.0), "treated": treated, "curved": curved,
+            "shift": shift, "samples": r, "curvature": curvature}
 
 
 def _cell_weights(points, grid, mask=None):
@@ -7499,6 +7781,45 @@ def _airflow_liquid_results(T, owner, solid, bodies, bath_bodies, regions, regio
     return entries, lines
 
 
+# fields of another solver (an OpenFOAM result) shown on the grid of a study: a function
+# (cell centres per axis in m, owner per cell, body names, liquid region per cell, liquid names)
+# → {"T" °C, "U" (…, 3) m/s, "p" Pa}; solve_airflow then takes them in place of iterating
+_IMPOSED_FIELDS = None
+
+
+def show_fields(study, fields, progress=None, cancelled=None):
+    """The result of an Airflow study with the temperatures, velocities and pressures of
+    `fields` (see _IMPOSED_FIELDS) in place of its own solution."""
+    global _IMPOSED_FIELDS
+    jobs, settings, conditions, contacts, flow_items, notes = study_inputs(study)
+    settings["mode"], settings["analysis"] = "airflow", "steady"
+    _IMPOSED_FIELDS = fields
+    try:
+        result = solve_airflow(jobs, settings, progress, cancelled, conditions, contacts, flow_items)
+    finally:
+        _IMPOSED_FIELDS = None
+    result["messages"] = notes + result["messages"]
+    return result
+
+
+def _resample_field(values, source, target):
+    """A field on a rectilinear grid (points `source` per axis) at the points `target` per
+    axis: linear between the points, constant outside them."""
+    values = np.asarray(values, float)
+    for axis in range(3):
+        src, dst = np.asarray(source[axis], float), np.asarray(target[axis], float)
+        if len(src) == 1:
+            values = np.repeat(values, len(dst), axis=axis)
+            continue
+        low = np.clip(np.searchsorted(src, dst, "right") - 1, 0, len(src) - 2)
+        weight = np.clip((dst - src[low]) / (src[low + 1] - src[low]), 0.0, 1.0)
+        form = [1, 1, 1]
+        form[axis] = len(dst)
+        weight = weight.reshape(form)
+        values = np.take(values, low, axis=axis) * (1.0 - weight) + np.take(values, low + 1, axis=axis) * weight
+    return values
+
+
 def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), contacts=(),
                   flow_items=()):
     """Air flow and temperatures of air and solids together (conjugate heat transfer), steady
@@ -7508,6 +7829,11 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
     sp, spla, ndi, cKDTree = _scipy()
     started = time.perf_counter()
     messages = []
+    # a large steady run starts from the solution on a grid of twice the cell size (below)
+    imposed = _IMPOSED_FIELDS
+    coarse_inputs = copy.deepcopy((jobs, conditions, contacts, flow_items)) \
+        if settings.get("coarse_start", True) and settings["analysis"] != "transient" and \
+        imposed is None else None
 
     def step(percent, text):
         if cancelled is not None and cancelled():
@@ -7693,6 +8019,15 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
         length[0], length[-1] = D[c][0] / 2.0, D[c][-1] / 2.0
         length[1:-1] = np.diff(C[c])
         cv_length.append(length)
+    # curved walls: cut cells. The flow sees the open area of the faces and the fluid volume of
+    # the cells; conduction in the parts keeps the full cells
+    cut = _cut_cell_geometry(bodies, owner, faces_mm, [device["region"] for device in devices]) \
+        if settings.get("curved_walls", True) else None
+    flow_area, flow_volume = face_area, volume
+    if cut is not None:
+        flow_area = [np.broadcast_to(face_area[c], cut["open"][c].shape) * cut["open"][c]
+                     for c in range(3)]
+        flow_volume = np.broadcast_to(volume, shape) * cut["volume"]
 
     # 2. material data per cell ---------------------------------------------------------------
     rho, cp, mu_air, k_air = AIR_DENSITY, AIR_HEAT_CAPACITY, AIR_VISCOSITY, AIR_CONDUCTIVITY
@@ -7890,6 +8225,8 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
         val = np.zeros(Sc)
         act[sl(c, 1, -1)] = fluid[sl(c, 0, -1)] & fluid[sl(c, 1, None)] & \
             (cell_region[sl(c, 0, -1)] == cell_region[sl(c, 1, None)])
+        if cut is not None:                      # a wall between two cell centres closes the face
+            act[sl(c, 1, -1)] &= cut["open"][c][sl(c, 1, -1)] >= CUT_CELL_CLOSED
         for side, index in ((0, 0), (1, shape[c])):
             kind = side_kind[c][side]
             cell = fluid[sl(c, 0, 1)] if side == 0 else fluid[sl(c, -1, None)]
@@ -7913,7 +8250,7 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
         mask[tuple(index)] = cross & (fluid.take(max(middle - 1, 0), axis=c) | (middle == 0)) & \
             fluid.take(middle, axis=c)
         device["faces"] = mask
-        device["area"] = float((np.broadcast_to(face_area[c], mask.shape)[mask]).sum()) \
+        device["area"] = float((np.broadcast_to(flow_area[c], mask.shape)[mask]).sum()) \
             if mask.any() else 0.0
         if device["area"] <= 0:
             messages.append(f"⚠ '{device['name']}' has no free air face; it has no effect.")
@@ -8294,6 +8631,27 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
         return spla.LinearOperator(matrix.shape, dtype=float,
                                    matvec=lambda v: inverse * v + prolongation @ lu.solve(prolongation.T @ v))
 
+    # algebraic multigrid (pyamg) as the preconditioner of the pressure and energy equations:
+    # the number of steps does not grow with the grid as it does with the two-level one. The
+    # hierarchy is built with the coarse matrices (every tenth iteration) and kept in between
+    multigrid_levels = {}
+
+    def multigrid(matrix, key, refresh, symmetric=True, force=False):
+        if not FLOW_MULTIGRID or (matrix.shape[0] < FLOW_MULTIGRID_CELLS and not force):
+            return None
+        if refresh or key not in multigrid_levels:
+            multigrid_levels[key] = None
+            try:
+                import pyamg
+                if symmetric:
+                    levels = pyamg.smoothed_aggregation_solver(matrix.tocsr(), max_coarse=500, coarse_solver="splu")
+                else:
+                    levels = pyamg.ruge_stuben_solver(matrix.tocsr(), max_coarse=500, coarse_solver="splu")
+                multigrid_levels[key] = levels.aspreconditioner(cycle="V")
+            except Exception:
+                multigrid_levels[key] = None
+        return multigrid_levels[key]
+
     # wall distance for the mixing-length model ("auto": turbulent as soon as a fan or an inlet
     # blows; buoyant flows of small parts are laminar)
     forced = any(device["kind"] == "fan" for device in devices) or \
@@ -8405,6 +8763,8 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
             wall_side.append((below, above))
             half_c = np.broadcast_to(along(D[c], c) / 2.0, shape)
             y_wall = np.where(below | above, np.minimum(y_wall, half_c), y_wall)
+        if cut is not None:            # cut cells: the distance of their fluid from the wall
+            y_wall = np.where(cut["treated"] & sst_cells, cut["distance"], y_wall)
         at_wall = np.isfinite(y_wall)
 
         def distance_to_walls(cells):
@@ -8502,7 +8862,7 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
         b = np.zeros(shape)
         nb = {}
         for c in range(3):
-            area = np.broadcast_to(face_area[c], active[c].shape)
+            area = np.broadcast_to(flow_area[c], active[c].shape)
             flow = np.broadcast_to(rho_face[c], active[c].shape) * velocity[c] * area
             inner = flow[sl(c, 1, -1)]
             gamma = 0.5 * (diffusivity[sl(c, 0, -1)] + diffusivity[sl(c, 1, None)])
@@ -8528,7 +8888,7 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
         pumped = np.maximum(mass_source, 0.0)                # pump inlets of the liquids
         aP += pumped
         b += pumped * inflow
-        vol = np.broadcast_to(volume, shape)
+        vol = np.broadcast_to(flow_volume, shape)
         aP += sink * vol
         b += source * vol
         aP = np.maximum(aP, 1e-30)
@@ -8621,6 +8981,10 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
             cell_value = np.where(sst_cells, mu_c * np.maximum(y_plus_d / wall_law(y_plus_d)[0], 1.0), mu_c)
             mu_wall.append(to_faces(cell_value))
         sst["mu_wall"] = mu_wall
+        if cut is not None:
+            y_plus_d = np.where(cut["treated"], u_tau * y_cell / nu_c, 0.0)
+            sst["mu_wall_cut"] = to_faces(np.where(sst_cells, mu_c * np.maximum(
+                y_plus_d / wall_law(y_plus_d)[0], 1.0), mu_c))
         u_plus, log_share = wall_law(y_plus)
         log_share = np.where(at_wall, log_share, 0.0)
         mu_w = np.where(at_wall, mu_c * np.maximum(y_plus / u_plus, 1.0), mu_c)
@@ -8670,9 +9034,15 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
         aP = np.zeros(Sc)
         b = np.zeros(Sc)
         nb = {}
+        bend = np.zeros(Sc)                      # Σ wall area × distance of the fluid from it, m³
         # neighbours along c (through the cell centres)
-        area_c = face_area[c]
-        Fc = rho_cell * 0.5 * (U[sl(c, 0, -1)] + U[sl(c, 1, None)]) * area_c
+        if cut is None:
+            area_c = face_area[c]
+            Fc = rho_cell * 0.5 * (U[sl(c, 0, -1)] + U[sl(c, 1, None)]) * area_c
+        else:                                   # cut cells: the mean of the two faces of a cell
+            area_c = 0.5 * (flow_area[c][sl(c, 0, -1)] + flow_area[c][sl(c, 1, None)])
+            through = U * flow_area[c]
+            Fc = rho_cell * 0.5 * (through[sl(c, 0, -1)] + through[sl(c, 1, None)])
         Dc = mu * area_c / along(D[c], c)
         weight = _power_law(Dc, Fc)
         east = np.zeros(Sc); west = np.zeros(Sc)
@@ -8686,17 +9056,29 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
             inner = Vd[sl(d, 1, -1)]                              # interior d-faces
             pad = [(0, 0)] * 3
             pad[c] = (1, 1)
+            area = along(cv_length[c], c) * along(D[e], e)
+            spacing = along(np.diff(C[d]), d)
+            if cut is not None:
+                # the open share of the d-faces of the two cells, and the cell centres moved half
+                # the way to the centroids of their fluid (the full way is right for flat walls
+                # and overshoots in round pipes; half is within 2 % for both)
+                share = np.pad(cut["open"][d][sl(d, 1, -1)], pad, mode="edge")
+                inner = inner * cut["open"][d][sl(d, 1, -1)]
+                area = area * 0.5 * (share[sl(c, 0, -1)] + share[sl(c, 1, None)])
+                moved = np.pad(cut["shift"][d], pad, mode="edge")
+                moved = 0.5 * (moved[sl(c, 0, -1)] + moved[sl(c, 1, None)])
+                spacing = np.maximum(spacing + 0.5 * (moved[sl(d, 1, None)] - moved[sl(d, 0, -1)]), 0.3 * spacing)
             padded = np.pad(inner, pad, mode="edge")
             vd = 0.5 * (padded[sl(c, 0, -1)] + padded[sl(c, 1, None)])   # at the c-faces
-            area = along(cv_length[c], c) * along(D[e], e)
+            flux_area = along(cv_length[c], c) * along(D[e], e)
             rho_d = rho_face[c]
             if np.ndim(rho_d):
                 rho_d = 0.5 * (rho_d[sl(d, 0, -1)] + rho_d[sl(d, 1, None)])
-            Fd = rho_d * vd * area
+            Fd = rho_d * vd * flux_area
             mu_pad = np.pad(mu, pad, mode="edge")
             mu_c = 0.5 * (mu_pad[sl(c, 0, -1)] + mu_pad[sl(c, 1, None)])
             mu_d = 0.5 * (mu_c[sl(d, 0, -1)] + mu_c[sl(d, 1, None)])
-            Dd = mu_d * area / along(np.diff(C[d]), d)
+            Dd = mu_d * area / spacing
             weight = _power_law(Dd, Fd)
             north = np.zeros(Sc); south = np.zeros(Sc)
             north[sl(d, 0, -1)] = weight + np.maximum(-Fd, 0.0)
@@ -8722,15 +9104,54 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
                 wall_minus &= ~cut_minus
                 north[cut_plus] = 0.0
                 south[cut_minus] = 0.0
-            aP += np.where(wall_plus, wall_coefficient, 0.0) + np.where(wall_minus, wall_coefficient, 0.0)
             north[wall_plus] = 0.0
             south[wall_minus] = 0.0
+            factor_plus = factor_minus = 1.0
+            if cut is not None:
+                # a cell with a cut wall takes the drag of that wall (below) in place of the
+                # staircase faces of the curved body, each half of the control volume for itself
+                plain = np.pad(~cut["treated"], pad, mode="edge")
+                plain = 0.5 * (plain[sl(c, 0, -1)].astype(float) + plain[sl(c, 1, None)])
+                round_c = np.pad(cut["curved"] | fluid, pad, mode="edge")
+                round_c = round_c[sl(c, 0, -1)] & round_c[sl(c, 1, None)]   # no flat part blocks it
+                factor_plus = np.ones(Sc); factor_minus = np.ones(Sc)
+                factor_plus[sl(d, 0, -1)] = np.where(round_c[sl(d, 1, None)], plain[sl(d, 0, -1)], 1.0)
+                factor_minus[sl(d, 1, None)] = np.where(round_c[sl(d, 0, -1)], plain[sl(d, 1, None)], 1.0)
+            aP += np.where(wall_plus, wall_coefficient * factor_plus, 0.0) + \
+                np.where(wall_minus, wall_coefficient * factor_minus, 0.0)
+            if regions:
+                bend += (np.where(wall_plus, factor_plus, 0.0) + np.where(wall_minus, factor_minus, 0.0)) * \
+                    area_full * half
             # domain sides along d: no-slip at walls and inlets, free slip at symmetry / open sides
             for side, index in ((0, 0), (1, shape[d] - 1)):
                 if side_kind[d][side] in ("wall", "wall_fixed", "inlet"):
                     edge = sl(d, index, index + 1)
                     aP[edge] += (np.broadcast_to(wall_viscosity(c, d), Sc) * area_full / half)[edge]
+                    if regions:
+                        bend[edge] += (area_full * half)[edge]
             nb[(d, 1)], nb[(d, -1)] = north, south
+        mu_wall = wall_viscosity(c, others[c][0])
+        if cut is not None:
+            ends = [(1, 1) if axis == c else (0, 0) for axis in range(3)]
+            drag = np.pad(cut["drag"][c], ends)
+            mu_cut = mu_wall if sst is None or sst.get("mu_wall_cut") is None else sst["mu_wall_cut"][c]
+            aP += mu_cut * 0.5 * (drag[sl(c, 0, -1)] + drag[sl(c, 1, None)])
+            mu_wall = np.maximum(mu_wall, mu_cut)
+            cut_bend = np.pad(cut["bend"][c], ends)
+            bend = bend + 0.5 * (cut_bend[sl(c, 0, -1)] + cut_bend[sl(c, 1, None)])
+        # liquids (channels): the velocity profile at a wall bends with the forces on the fluid
+        # (μ·∂²u/∂y² = ∂p/∂x), so the shear stress is μ·u/y + ⅔·y·(−∂p/∂x) for the mean velocity
+        # u of a cell whose fluid lies y from the wall on average — a part of the pressure and
+        # buoyancy forces goes straight into the wall. Without it a channel of N cells across
+        # lets 2 / N² too much through (laminar; a wall function already holds its own profile).
+        # Not for air: the thin boundary layers of free parts are not resolved, and their heat
+        # transfer is matched to the correlations as it is
+        pressure_share = 1.0
+        if regions:
+            cv_volume = np.broadcast_to(flow_area[c], Sc) * along(cv_length[c], c)
+            pressure_share = 1.0 - np.where(region_face[c] > 0, np.minimum(
+                2.0 / 3.0 * bend / np.maximum(cv_volume, 1e-300), 0.75) * np.minimum(
+                mu_face[c] / np.maximum(mu_wall, 1e-300), 1.0), 0.0)
         total = sum(nb.values())
         aP += total
         # couplings to fixed faces move to the right-hand side
@@ -8749,19 +9170,19 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
         pad = [(0, 0)] * 3
         pad[c] = (1, 1)
         p_pad = np.pad(p, pad)                                    # zero = ambient outside
-        area_face = np.broadcast_to(face_area[c], Sc)
-        b += (p_pad[sl(c, 0, -1)] - p_pad[sl(c, 1, None)]) * area_face
+        area_face = np.broadcast_to(flow_area[c], Sc)
+        b += (p_pad[sl(c, 0, -1)] - p_pad[sl(c, 1, None)]) * area_face * pressure_share
         # buoyancy (Boussinesq), gravity along -Z
         if c == 2:
             T_pad = np.pad(T, pad, mode="edge")
             T_face = 0.5 * (T_pad[sl(2, 0, -1)] + T_pad[sl(2, 1, None)])
-            cv = np.broadcast_to(along(cv_length[2], 2) * face_area[2], Sc)
+            cv = np.broadcast_to(along(cv_length[2], 2) * flow_area[2], Sc)
             buoyancy = rho * GRAVITY * beta * (T_face - ambient)
             for r, region in enumerate(regions):      # liquids: density from the table
                 mine = region_face[2] == r + 1
                 buoyancy[mine] = GRAVITY * (region["rho_ref"] -
                                             fluid_density(region["fluid"], T_face[mine]))
-            b += buoyancy * cv
+            b += buoyancy * cv * pressure_share
         # fans with a curve: pressure jump; vents: pressure loss
         for device in devices:
             if device["axis"] != c or not device.get("area"):
@@ -8778,7 +9199,7 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
         aP = aP + inertia
         b += inertia * U
         if unsteady["dt"] is not None:              # time step: ρ·V/Δt · (U − U_old)
-            mass = rho_face[c] * np.broadcast_to(along(cv_length[c], c) * face_area[c], Sc) / unsteady["dt"]
+            mass = rho_face[c] * np.broadcast_to(along(cv_length[c], c) * flow_area[c], Sc) / unsteady["dt"]
             aP = aP + mass
             b += mass * unsteady["velocity"][c]
         aP_relaxed = aP / FLOW_RELAX_U
@@ -8807,7 +9228,7 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
         velocity[c][...] = solution.reshape(Sc)
         # SIMPLEC: d = A / (a_P - Σ a_nb)
         denominator = aP_relaxed - total
-        return np.where(act, area_face / np.maximum(denominator, 1e-30 * aP_relaxed + 1e-300), 0.0)
+        return np.where(act, area_face * pressure_share / np.maximum(denominator, 1e-30 * aP_relaxed + 1e-300), 0.0)
 
     # pressure correction ---------------------------------------------------------------------
     pin = []                       # one cell of every air region without an open side
@@ -8829,7 +9250,7 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
         nb = {}
         imbalance = np.zeros(shape)
         for c in range(3):
-            area_face = np.broadcast_to(face_area[c], active[c].shape)
+            area_face = np.broadcast_to(flow_area[c], active[c].shape)
             flow = rho_face[c] * velocity[c] * area_face           # kg/s through every c-face
             imbalance += flow[sl(c, 1, None)] - flow[sl(c, 0, -1)]
             coefficient = rho_face[c] * d[c] * area_face
@@ -8857,7 +9278,8 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
             correction, _info = spla.spsolve(matrix.tocsc(), rhs), 0
         else:
             correction, _info = spla.cg(matrix, rhs, rtol=0.05, atol=0.0, maxiter=200,
-                                        M=two_level(matrix, "pressure", refresh))
+                                        M=multigrid(matrix, "pressure", refresh) or
+                                        two_level(matrix, "pressure", refresh))
         if _info:
             coarse["direct"] = True
             # not there in 200 steps (a long duct: the pressure has to travel through hundreds
@@ -8909,6 +9331,28 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
               2.0) / 1000.0 for a in range(3)]] for region in regions])
     wall_index = owner_index + liquid_region.astype(np.int64)     # liquid r → row of region r
 
+    # heat through a cut wall: the staircase faces of a cell at a round wall carry its true wall
+    # area together, and its fluid lies `distance` from the wall, not half a cell
+    cut_wall = None
+    if cut is not None:
+        stair = np.zeros(shape)
+        pairs = []
+        for c in range(3):
+            geo = np.broadcast_to(face_area[c], active[c].shape)[sl(c, 1, -1)]
+            lo_f = cut["treated"][sl(c, 0, -1)] & cut["curved"][sl(c, 1, None)]     # fluid below
+            hi_f = cut["curved"][sl(c, 0, -1)] & cut["treated"][sl(c, 1, None)]     # fluid above
+            stair[sl(c, 0, -1)] += np.where(lo_f, geo, 0.0)
+            stair[sl(c, 1, None)] += np.where(hi_f, geo, 0.0)
+            pairs.append((lo_f, hi_f))
+        scale_cell = np.where(stair > 0, np.clip(cut["wall_area"] / np.maximum(stair, 1e-30), 0.3, 1.5), 1.0)
+        cut_wall = []
+        for c in range(3):
+            lo_f, hi_f = pairs[c]
+            ratio = np.where(cut["treated"], np.clip(np.where(cut["treated"], cut["distance"], 1.0) /
+                                                     np.broadcast_to(along(D[c], c) / 2.0, shape), 0.25, 2.0), 1.0)
+            cut_wall.append((np.where(lo_f, scale_cell[sl(c, 0, -1)], np.where(hi_f, scale_cell[sl(c, 1, None)], 1.0)),
+                             np.where(lo_f, ratio[sl(c, 0, -1)], 1.0), np.where(hi_f, ratio[sl(c, 1, None)], 1.0)))
+
     def conductances():
         """(G per c-face array, G_half per cell for each side) with turbulent conductivity."""
         nonlocal k_eff
@@ -8922,6 +9366,10 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
             area = np.broadcast_to(face_area[c], Sc)
             half = along(D[c], c) / (2.0 * k_eff[c])           # m²K/W of a half cell
             lo_half, hi_half = half[sl(c, 0, -1)], half[sl(c, 1, None)]
+            lo_ratio = hi_ratio = scale = 1.0
+            if cut_wall is not None:
+                scale, lo_ratio, hi_ratio = cut_wall[c]
+                lo_half, hi_half = lo_half * lo_ratio, hi_half * hi_ratio
             # wall function: the air side of a solid face conducts at least as well as a flat
             # plate in the local air speed (coarse cells cannot resolve thin boundary layers)
             kind = solid_face[c]                     # 1: solid below / air above, 2: the reverse
@@ -8935,8 +9383,8 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
                 # the eddies of the cell centre do not reach down to the wall (with them a
                 # plate in 5 m/s was cooled 14 times better than a flat plate can be)
                 still = along(D[c], c) / (2.0 * k_cell[c])
-                lo_half = np.where(kind == 2, np.minimum(still[sl(c, 0, -1)], film), lo_half)
-                hi_half = np.where(kind == 1, np.minimum(still[sl(c, 1, None)], film), hi_half)
+                lo_half = np.where(kind == 2, np.minimum(still[sl(c, 0, -1)] * lo_ratio, film), lo_half)
+                hi_half = np.where(kind == 1, np.minimum(still[sl(c, 1, None)] * hi_ratio, film), hi_half)
                 if sst is not None:
                     lo_half, hi_half = sst_wall_heat(c, kind, lo_half, hi_half)
             kind = liquid_face[c]                    # 1: solid below / liquid above
@@ -8958,7 +9406,7 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
             extra = contact_resistance_grid[c][sl(c, 1, -1)]
             if film_grid is not None:
                 extra = extra + film_grid[c][sl(c, 1, -1)]
-            g[sl(c, 1, -1)] = area[sl(c, 1, -1)] / (lo_half + hi_half + extra)
+            g[sl(c, 1, -1)] = area[sl(c, 1, -1)] * scale / (lo_half + hi_half + extra)
             G.append(g)
         return G
 
@@ -9019,9 +9467,9 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
     # time stepping (transient): Δt, velocities and temperatures of the last step
     unsteady = {"dt": None, "velocity": None, "T": None}
     capacity = (np.array([body["props"]["density"] * body["props"]["cp"] for body in bodies] +
-                         [rho * cp])[owner_index] * np.broadcast_to(volume, shape))   # J/K per cell
+                         [rho * cp])[owner_index] * np.broadcast_to(np.where(fluid, flow_volume, volume), shape))   # J/K per cell
     for r, region in enumerate(regions):
-        capacity[region_cells[r]] = (rho_cell * cp_cell * np.broadcast_to(volume, shape))[region_cells[r]]
+        capacity[region_cells[r]] = (rho_cell * cp_cell * np.broadcast_to(flow_volume, shape))[region_cells[r]]
 
     def energy(refresh):
         G = conductances()
@@ -9033,7 +9481,7 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
         for c in range(3):
             Sc = active[c].shape
             area = np.broadcast_to(face_area[c], Sc)
-            flow = rhocp_face[c] * velocity[c] * area                # W/K, + along +c
+            flow = rhocp_face[c] * velocity[c] * np.broadcast_to(flow_area[c], Sc)   # W/K, + along +c
             if regions:
                 net_out += flow[sl(c, 1, None)] - flow[sl(c, 0, -1)]
             g = G[c]
@@ -9234,21 +9682,26 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
             lu = coarse[key]
             preconditioner = spla.LinearOperator(matrix.shape, dtype=float, matvec=lambda v: inverse * v + P_ext @ lu.solve(P_ext.T @ v))
         else:
-            preconditioner = two_level(nearby, "energy", refresh)
-        # a thin grid (a long duct, a flat board) is solved directly once the iterative solver
-        # has needed hundreds of steps: its coarse blocks do not reach along such a domain
+            preconditioner = multigrid(nearby, "energy", refresh, symmetric=False,
+                                       force=coarse.get("energy_slow", 0) == 1) or \
+                two_level(nearby, "energy", refresh)
+        # a thin grid (a long duct, a flat board) needs hundreds of steps with the coarse blocks,
+        # which do not reach along such a domain: it goes on with multigrid and, where that is
+        # slow too, with a direct solution
         band_e = N // max(shape)
         counter = [0]
 
         def count(_x):
             counter[0] += 1
-        if coarse.get("energy_direct") and between is None and N * band_e * band_e < 5e9:
+        if coarse.get("energy_slow", 0) == 2 and between is None and N * band_e * band_e < 5e9:
             solution, _info = spla.spsolve(matrix.tocsc(), rhs), 0
         else:
             solution, _info = spla.bicgstab(matrix, rhs, x0=start, rtol=0.0, atol=tolerance,
                                             maxiter=1000, M=preconditioner, callback=count)
             if counter[0] > 150:
-                coarse["energy_direct"] = True
+                multigrid_levels.pop("energy", None)
+                coarse["energy_slow"] = coarse.get("energy_slow", 0) + 1 \
+                    if FLOW_MULTIGRID and not (face_channels or junctions) and N < FLOW_MULTIGRID_CELLS else 2
         if not np.all(np.isfinite(solution)):
             raise ThermalError("The temperatures did not converge.")
         for j in junctions:
@@ -9276,7 +9729,7 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
             for side, face in ((0, 0), (1, shape[c])):
                 kind = side_kind[c][side]
                 cell = sl(c, 0, 1) if side == 0 else sl(c, -1, None)
-                f = (rho * cp * velocity[c] * area)[sl(c, face, face + 1)] * (1.0 if side == 0 else -1.0)
+                f = (rho * cp * velocity[c] * np.broadcast_to(flow_area[c], area.shape))[sl(c, face, face + 1)] * (1.0 if side == 0 else -1.0)
                 g_side = area[sl(c, face, face + 1)] * k_eff[c][cell] / (D[c][0 if side == 0 else -1] / 2.0)
                 t_cell = T[cell]
                 if kind in ("open", "inlet"):
@@ -9426,7 +9879,7 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
             if device["kind"] != "fan" or device["flow"]["flow_mode"] != "curve" or not device.get("area"):
                 continue
             c = device["axis"]
-            area_face = np.broadcast_to(face_area[c], active[c].shape)
+            area_face = np.broadcast_to(flow_area[c], active[c].shape)
             flow = float((velocity[c][device["faces"]] * area_face[device["faces"]]).sum()) * \
                 device["sign"] * 3600.0
             flows, pressures = flow_curve(device["flow"])
@@ -9512,6 +9965,56 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
         return settled
 
     series = None
+    if not transient and coarse_inputs is not None and N >= FLOW_COARSE_START_CELLS:
+        # grid sequencing: the flow and the temperatures settle on a grid of twice the cell size
+        # first (an eighth of the cells, and fewer iterations), and the run starts from them.
+        # The result is that of this grid: the same equations to the same tolerances
+        step(22, "Solving on a coarse grid first...")
+        coarse_settings = copy.deepcopy(settings)
+        coarse_settings.update(flow_cell_mm=2.0 * h_mm, flow_max_cells=max(N // 6, 5000))
+        try:
+            first = solve_airflow(coarse_inputs[0], coarse_settings, None, cancelled, coarse_inputs[1],
+                                  coarse_inputs[2], coarse_inputs[3])
+        except ThermalCancelled:
+            raise
+        except Exception:
+            first = None
+        if first is not None:
+            grid_c = first["grid"]
+            coarse_points = [np.asarray(grid_c[name], float) / 1000.0 for name in ("xc", "yc", "zc")]
+            shape_c = tuple(grid_c["shape"])
+            centre_c = np.asarray(first["velocity"], float).reshape(shape_c + (3,))
+            for c in range(3):
+                fine_points = [F[a] if a == c else C[a] for a in range(3)]
+                velocity[c][...] = np.where(active[c], _resample_field(centre_c[..., c], coarse_points, fine_points), fixed[c])
+            p[...] = _resample_field(np.asarray(first["pressure"], float).reshape(shape_c), coarse_points, C)
+            T[...] = _resample_field(np.asarray(first["cell_temperature"], float).reshape(shape_c), coarse_points, C)
+            if sst is not None and (first.get("turbulence") or {}).get("model") == "sst":
+                k_c = np.asarray(first["turbulence"]["k"], float).reshape(shape_c)
+                w_c = np.asarray(first["turbulence"]["omega"], float).reshape(shape_c)
+                sst["k"] = np.where(sst_cells, np.maximum(_resample_field(k_c, coarse_points, C), 1e-12), sst["k"])
+                sst["w"] = np.where(sst_cells, np.maximum(_resample_field(w_c, coarse_points, C), 1e-6), sst["w"])
+            messages.append(f"Started from the solution on a coarse grid ({int(np.prod(shape_c)):,} cells, "
+                            f"{first['seconds']:.0f} s).".replace(",", " "))
+            del first
+    coarse_inputs = None
+    if imposed is not None:
+        # the fields of another solver: shown with everything a run of this study shows
+        step(50, "Taking the fields...")
+        given = imposed(C, owner, [body["name"] for body in bodies], liquid_region,
+                        [region["condition"]["name"] for region in regions])
+        T[...] = given["T"]
+        p[...] = given["p"]
+        for c in range(3):
+            centre = np.pad(np.asarray(given["U"], float)[..., c],
+                            [(1, 1) if axis == c else (0, 0) for axis in range(3)], mode="edge")
+            velocity[c][...] = np.where(active[c], 0.5 * (centre[sl(c, 0, -1)] + centre[sl(c, 1, None)]), fixed[c])
+        if any_turbulent:
+            update_turbulence() if sst is None else update_sst()
+        energy_parts["G"] = conductances()
+        energy_parts.setdefault("fixed", [])
+        max_iterations, converged = 0, True
+        balance_error = 0.0
     if not transient:
         if thermostats is not None:
             thermostats.duty[:] = 1.0
@@ -9784,7 +10287,7 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
     # air summary: flow through the open sides, fans, air temperatures
     open_flow = 0.0
     for c in range(3):
-        area = np.broadcast_to(face_area[c], active[c].shape)
+        area = np.broadcast_to(flow_area[c], active[c].shape)
         for side, face in ((0, 0), (1, shape[c])):
             if side_kind[c][side] in ("open", "inlet"):
                 f = (velocity[c] * area)[sl(c, face, face + 1)] * (1.0 if side == 0 else -1.0)
@@ -9795,7 +10298,7 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
         if not device.get("area"):
             continue
         c = device["axis"]
-        area_face = np.broadcast_to(face_area[c], active[c].shape)
+        area_face = np.broadcast_to(flow_area[c], active[c].shape)
         q = float((velocity[c][device["faces"]] * area_face[device["faces"]]).sum()) * device["sign"] * 3600.0
         if device["kind"] == "fan":
             device_text.append(f"{device['name']}: {q:.3g} m³/h" +
@@ -10244,6 +10747,54 @@ def solve_study(study, progress=None, cancelled=None):
         result = solve_thermal(jobs, settings, progress, cancelled, conditions, contacts)
     result["messages"] = notes + result["messages"]
     return result
+
+
+REFINE_FACTOR = 1.5            # Refine and compare: cells this much smaller (about 3.4 × as many)
+
+
+def refined_study(study, result, factor=REFINE_FACTOR):
+    """A copy of the study that solves on cells `factor` times smaller than those of `result`."""
+    finer = copy.deepcopy(study)
+    settings = finer["settings"]
+    cell, limit = ("flow_cell_mm", "flow_max_cells") if result.get("mode") == "airflow" else \
+        ("cell_mm", "max_cells")
+    settings[cell] = float(result["cell_mm"]) / factor
+    settings[limit] = int(max(settings.get(limit, 0), 1.3 * factor ** 3 * result.get("elements", 0)))
+    return finer
+
+
+def compare_runs(coarse, fine):
+    """Lines that say how far a run on a finer grid moved the results of a run: the highest
+    temperature, the hottest part that changed most, the pressure drop and outlet temperature
+    of solved coolant channels. The first line holds the verdict."""
+    ambient = coarse["ambient"]
+    rise = max(abs(coarse["hot_value"] - ambient), abs(fine["hot_value"] - ambient), 1e-9)
+    change = fine["hot_value"] - coarse["hot_value"]
+    share = abs(change) / rise
+    lines = [f"Maximum temperature {coarse['hot_value']:.2f} °C → {fine['hot_value']:.2f} °C on cells of "
+             f"{fine['cell_mm']:.3g} mm instead of {coarse['cell_mm']:.3g} mm: {change:+.2f} K, "
+             f"{share:.1%} of the rise above ambient."]
+    parts = []
+    for before, after in zip(coarse["bodies"], fine["bodies"]):
+        if before["max"] is not None and after["max"] is not None and before["name"] == after["name"]:
+            parts.append((abs(after["max"] - before["max"]), before["name"], before["max"], after["max"]))
+    if len(parts) > 1:
+        _delta, name, before, after = max(parts)
+        lines.append(f"Largest change of a part: {name} {before:.2f} °C → {after:.2f} °C.")
+    worst = share
+    for before, after in zip(coarse.get("liquids") or [], fine.get("liquids") or []):
+        if before.get("kind") != "coolant" or before["name"] != after["name"]:
+            continue
+        if before.get("dp_pa") and after.get("dp_pa"):
+            ratio = after["dp_pa"] / before["dp_pa"] - 1.0
+            worst = max(worst, abs(ratio))
+            lines.append(f"{before['name']}: pressure drop {before['dp_pa']:.4g} Pa → {after['dp_pa']:.4g} Pa "
+                         f"({ratio:+.1%}), outlet {before['t_out']:.2f} °C → {after['t_out']:.2f} °C.")
+    verdict = "the grid is fine enough" if worst < 0.03 else \
+        "the finer grid is the better answer; the difference shows the error to expect" if worst < 0.10 else \
+        "the result still depends on the grid: use the finer cells, or refine once more"
+    lines[0] += f" Changes up to {worst:.1%}: {verdict}."
+    return lines
 
 
 _STRUCTURAL_MISSING = []
@@ -11551,6 +12102,51 @@ class ThermalWorker(QThread):
             self.failed.emit(f"{type(ex).__name__}: {ex}")
         else:
             self.succeeded.emit(result)
+
+
+class FoamWorker(QThread):
+    """Reads the results of an OpenFOAM case and puts them on the grid of the study."""
+    progressed = pyqtSignal(int, str)
+    succeeded = pyqtSignal(object)
+    failed = pyqtSignal(str)            # "" = cancelled
+
+    def __init__(self, study, folder, parent=None):
+        super().__init__(parent)
+        self._study, self._folder, self._cancel = study, folder, False
+
+    def cancel(self):
+        self._cancel = True
+
+    def run(self):
+        import simplecad_openfoam as foam
+        try:
+            self.progressed.emit(2, "Reading the OpenFOAM results...")
+            results = foam.read_results(self._folder)
+            result = None
+            if "" not in results["regions"]:            # a flow case has no temperatures to show
+                self.progressed.emit(30, "Putting the fields on the grid of the study...")
+                model = foam.collect(_ADDON_MODULE(), self._study, None)
+                result = show_fields(self._study, foam.grid_fields(results, model),
+                                     lambda percent, text: self.progressed.emit(30 + int(0.7 * percent), text),
+                                     lambda: self._cancel)
+                result["messages"] = [f"Fields of the OpenFOAM case {self._folder} (time "
+                                      f"{results['time']})."] + results["summary"] + result["messages"]
+        except ThermalCancelled:
+            self.failed.emit("")
+        except (ThermalError, foam.FoamError, OSError, ValueError) as ex:
+            self.failed.emit(str(ex))
+        except MemoryError:
+            self.failed.emit("Not enough memory for these results.")
+        except Exception as ex:          # report, never crash the application
+            cad._trace("OpenFOAM import error:\n" + traceback.format_exc())
+            self.failed.emit(f"{type(ex).__name__}: {ex}")
+        else:
+            self.succeeded.emit({"results": results, "result": result})
+
+
+def _ADDON_MODULE():
+    import sys
+    return sys.modules[__name__]
 
 
 # ── small helpers ─────────────────────────────────────────────────────────────
@@ -13855,6 +14451,11 @@ class ThermalDialog(QDialog):
         self.import_menu.addAction("Parts of the open project", self._import_project_parts)
         self.import_menu.addSeparator()
         self.import_menu.addAction("PCB (KiCad board or Gerber files)", self._import_pcb)
+        self.import_menu.addSeparator()
+        self.act_import_foam = self.import_menu.addAction("OpenFOAM results (case folder)",
+                                                          self._import_openfoam)
+        self.act_import_foam.setToolTip("Temperatures, velocities and pressures of a finished OpenFOAM "
+                                        "run of this study, shown like a result of its own")
         self.act_import = action(
             "import.png", "Import", "Import — STEP, STL or OBJ files, a SimpleCAD project, an "
             "assembly, or parts of the open project", lambda: None)
@@ -13870,6 +14471,9 @@ class ThermalDialog(QDialog):
                                                          self._export_vtu)
         self.act_export_vtu.setToolTip("Temperatures (and air velocities) of the whole mesh as a "
                                        "VTK file for ParaView; a transient run also as a series")
+        self.act_export_foam = self.export_menu.addAction("OpenFOAM case (folder)", self._export_openfoam)
+        self.act_export_foam.setToolTip("The Airflow study as a case for OpenFOAM: geometry, mesh "
+                                        "settings, materials, conditions and a run script")
         self.act_export_png = self.export_menu.addAction("Image of the view (PNG)", self._export_png)
         self.export_menu.aboutToShow.connect(self._update_export_menu)
         self.act_export = action(
@@ -13895,6 +14499,11 @@ class ThermalDialog(QDialog):
                                         "restore the setup, compare and export")
         self.act_runs.triggered.connect(lambda _checked=False: self._open_run_history())
         self.act_runs.setEnabled(False)
+        self.act_refine = QAction("Refine and compare", self,
+                                  toolTip="Solve again on cells 1.5 times smaller and report how far the "
+                                          "maximum temperature (and the pressure drop of channels) moves")
+        self.act_refine.triggered.connect(lambda _checked=False: self._refine_and_compare())
+        self.act_refine.setEnabled(False)
         self.act_undo = action("undo.png", "Undo", "Undo the last study change", self._undo,
                                shortcut=QKeySequence.Undo)
         self.act_redo = action("redo.png", "Redo", "Redo the last undone study change", self._redo,
@@ -14034,7 +14643,8 @@ class ThermalDialog(QDialog):
         simulation_menu.addAction(self.act_probe)
         simulation_menu.addAction(self.act_materials)
         simulation_menu.addSeparator()
-        for item in (self.act_start, self.act_sweep, self.act_sweep_results, self.act_runs, self.act_cancel,
+        for item in (self.act_start, self.act_refine, self.act_sweep, self.act_sweep_results, self.act_runs,
+                     self.act_cancel,
                      self.act_results):
             simulation_menu.addAction(item)
 
@@ -19169,6 +19779,32 @@ class ThermalDialog(QDialog):
             self._worker.cancel()
             self._set_status("Stopping the simulation...")
 
+    def _refine_and_compare(self):
+        """Solve the study again on a finer grid; the comparison goes to the messages."""
+        coarse = self._result
+        if self._worker is not None or coarse is None or coarse.get("mode") == "structural":
+            return
+        cells = int(REFINE_FACTOR ** 3 * coarse.get("elements", 0))
+        if cells > 1500000 and QMessageBox.question(
+                self, ADDON_TITLE, f"The finer grid has about {cells / 1e6:.1f} million cells and can take "
+                                   "long. Start it?") != QMessageBox.Yes:
+            return
+        study = refined_study(self.study, coarse)
+        jobs, settings, conditions, contacts, flow_items, notes = study_inputs(study)
+        if self.view.pick_mode is not None:
+            self._set_pick_mode(None)
+        self._run_state = study_state(self.study)
+        self._compare_with = coarse
+        worker = ThermalWorker(jobs, settings, conditions, contacts, flow_items)
+        worker.progressed.connect(self._on_progress)
+        worker.succeeded.connect(self._on_simulation_done)
+        worker.failed.connect(self._on_simulation_failed)
+        worker.finished.connect(self._on_worker_finished)
+        self._worker = worker
+        self._set_running(True)
+        self._set_status("Refine and compare: solving on a finer grid...")
+        worker.start()
+
     def _pause_main_redraw(self, pause):
         """The main window's continuous FPS redraw holds the Python interpreter lock so often
         that it slows the solver thread several times; it pauses while a simulation runs."""
@@ -19197,6 +19833,8 @@ class ThermalDialog(QDialog):
         self.act_results.setEnabled(not running and self._result is not None)
         self.act_sweep_results.setEnabled(not running and self._sweep_result is not None)
         self.act_runs.setEnabled(not running and bool(self._runs))
+        self.act_refine.setEnabled(not running and self._result is not None and
+                                   self._result.get("mode") != "structural")
         self._update_history_actions()
         self._left_content.setEnabled(not running)
         if running:
@@ -19434,6 +20072,14 @@ class ThermalDialog(QDialog):
                                  f"Mises {hot['vm_max']:.4g} MPa in {hot['name']}, maximum "
                                  f"displacement {result['disp_max']:.4g} mm")
             return
+        coarse, self._compare_with = getattr(self, "_compare_with", None), None
+        if coarse is not None:
+            lines = compare_runs(coarse, result)
+            result["messages"] = ["Refine and compare: " + lines[0]] + lines[1:] + result["messages"]
+            self._result_note = "Finer grid (Refine and compare)"
+            self._show_result()
+            self._set_status(lines[0])
+            return
         hottest = max((b for b in result["bodies"] if b["max"] is not None),
                       key=lambda b: b["max"], default=None)
         self._set_status(f"Simulation finished in {result['seconds']:.1f} s — maximum "
@@ -19441,6 +20087,7 @@ class ThermalDialog(QDialog):
                          (f" in {hottest['name']}" if hottest else ""))
 
     def _on_simulation_failed(self, text):
+        self._compare_with = None
         if text:
             notes = self.txt_messages.toPlainText().strip()
             self.txt_messages.setPlainText(text + ("\n\n" + notes if notes else ""))
@@ -19591,6 +20238,188 @@ class ThermalDialog(QDialog):
         self.act_export_csv.setEnabled(result is not None)
         self.act_export_series.setEnabled(result is not None and result["analysis"] == "transient")
         self.act_export_vtu.setEnabled(result is not None)
+        self.act_export_foam.setEnabled(self.study["settings"].get("mode") == "airflow")
+
+    # ── OpenFOAM ──────────────────────────────────────────────────────────────
+    def _export_openfoam(self):
+        import simplecad_openfoam as foam
+        if self.study["settings"].get("mode") != "airflow":
+            QMessageBox.information(self, ADDON_TITLE, "An OpenFOAM case is written from an Airflow + heat study.")
+            return
+        if not self._check_runnable():
+            return
+        last = getattr(self, "_foam_options", None) or {}
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Export an OpenFOAM case")
+        form = QFormLayout(dialog)
+        physics = QComboBox()
+        for label, key in (("Automatic", "auto"), ("Airflow and heat in all parts (chtMultiRegionSimpleFoam)", "cht"),
+                           ("Flow only in the first coolant channel (simpleFoam)", "flow")):
+            physics.addItem(label, key)
+        physics.setCurrentIndex(max(physics.findData(last.get("physics", "auto")), 0))
+        iterations = QSpinBox(); iterations.setRange(10, 100000); iterations.setValue(int(last.get("iterations", 2000)))
+        processes = QSpinBox(); processes.setRange(1, 256); processes.setValue(int(last.get("processes", 1)))
+        level = QSpinBox(); level.setRange(0, 5); level.setValue(int(last.get("surface_level", 2)))
+        layers = QSpinBox(); layers.setRange(0, 10); layers.setValue(int(last.get("layers", 3)))
+        rotor = QComboBox(); rotor.addItem("None", "")
+        for component in self.study["components"]:
+            for body in component["bodies"]:
+                name = body.get("name") or component["name"]
+                if rotor.findData(name) < 0:
+                    rotor.addItem(name, name)
+        turning = (last.get("rotating") or [{}])[0]
+        rotor.setCurrentIndex(max(rotor.findData(turning.get("body", "")), 0))
+        rpm = _spin(-200000.0, 200000.0, " rpm", 100.0, 1); rpm.setValue(float(turning.get("rpm", 3000.0)))
+        axis = QComboBox(); axis.addItems(["X", "Y", "Z", "-X", "-Y", "-Z"])
+        axis.setCurrentText(str(turning.get("axis", "Z")))
+        command = foam.run_command(".")
+        start = QCheckBox("Start the run after writing" if command else
+                          "Start the run after writing (no OpenFOAM, WSL or Docker found)")
+        start.setEnabled(command is not None)
+        form.addRow("Physics", physics)
+        form.addRow("Iterations", iterations)
+        form.addRow("Processes", processes)
+        form.addRow("Refinement level at surfaces", level)
+        form.addRow("Wall layers (flow-only case)", layers)
+        form.addRow("Rotating part (impeller, MRF)", rotor)
+        form.addRow("Speed", rpm)
+        form.addRow("Axis of rotation", axis)
+        form.addRow(start)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        if dialog.exec_() != QDialog.Accepted:
+            return
+        options = {"physics": physics.currentData(), "iterations": iterations.value(),
+                   "processes": processes.value(), "surface_level": level.value(), "layers": layers.value(),
+                   "rotating": [{"body": rotor.currentData(), "rpm": rpm.value(), "axis": axis.currentText()}]
+                   if rotor.currentData() else []}
+        self._foam_options = options
+        base = os.path.splitext(self._window._thermal_file or "")[0] or \
+            os.path.join(self._start_directory(), self.study["name"] or THERMAL_DEFAULT_NAME)
+        folder = QFileDialog.getExistingDirectory(self, "Folder for the OpenFOAM case (a new, empty one)",
+                                                  os.path.dirname(base))
+        if not folder:
+            return
+        if os.listdir(folder) and not os.path.exists(os.path.join(folder, "case.foam")):
+            folder = os.path.join(folder, os.path.basename(base) + "_OpenFOAM")
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            report = foam.export_case(_ADDON_MODULE(), self.study, folder, options)
+        except (foam.FoamError, ThermalError, OSError, ValueError) as ex:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.warning(self, "Export not possible", str(ex))
+            return
+        QApplication.restoreOverrideCursor()
+        self._foam_folder = folder
+        lines = [f"OpenFOAM case written to {folder}: {len(report['regions'])} regions, about "
+                 f"{report['cells']:,} cells before refinement.".replace(",", " "),
+                 "Run it with ./Allrun (Linux), Allrun-wsl.bat (Windows with WSL) or ./Allrun-docker; "
+                 "see README.txt. Afterwards: Import, OpenFOAM results."] + list(report["notes"])
+        self.txt_messages.setPlainText("\n".join(lines))
+        self._set_status(lines[0])
+        if start.isChecked() and report["command"]:
+            self._run_openfoam(folder, report["command"])
+
+    def _run_openfoam(self, folder, command):
+        if getattr(self, "_foam_process", None) is not None:
+            return
+        process = QProcess(self)
+        process.setWorkingDirectory(folder)
+        process.setProcessChannelMode(QProcess.MergedChannels)
+
+        def output():
+            text = bytes(process.readAll()).decode("utf-8", "replace").strip()
+            if text:
+                self.txt_messages.appendPlainText(text)
+                self._set_status("OpenFOAM: " + text.splitlines()[-1][:160])
+
+        def finished(code, _status=None):
+            self._foam_process = None
+            process.deleteLater()
+            if code == 0 and os.path.isdir(os.path.join(folder, "VTK")):
+                self._set_status("OpenFOAM run finished.")
+                if QMessageBox.question(self, ADDON_TITLE, "The OpenFOAM run has finished. Show its results?") == \
+                        QMessageBox.Yes:
+                    self._import_openfoam(folder)
+            else:
+                self._set_status(f"OpenFOAM run stopped (exit code {code}); see the log.* files in {folder}")
+
+        def error(_kind):
+            if process.state() == QProcess.NotRunning and getattr(self, "_foam_process", None) is process:
+                finished(-1)
+
+        process.readyRead.connect(output)
+        process.finished.connect(finished)
+        process.errorOccurred.connect(error)
+        self._foam_process = process
+        self._set_status("OpenFOAM run started: " + " ".join(command))
+        process.start(command[0], command[1:])
+
+    def _import_openfoam(self, folder=None):
+        if self._worker is not None:
+            return
+        if not folder:
+            folder = QFileDialog.getExistingDirectory(
+                self, "Folder of the finished OpenFOAM case",
+                getattr(self, "_foam_folder", None) or self._start_directory())
+        if not folder:
+            return
+        if self.view.pick_mode is not None:
+            self._set_pick_mode(None)
+        self._run_state = study_state(self.study)
+        worker = FoamWorker(self.study, folder)
+        worker.progressed.connect(self._on_progress)
+        worker.succeeded.connect(self._on_openfoam_read)
+        worker.failed.connect(self._on_simulation_failed)
+        worker.finished.connect(self._on_worker_finished)
+        self._worker = worker
+        self._set_running(True)
+        self._set_status("Reading the OpenFOAM results...")
+        worker.start()
+
+    def _on_openfoam_read(self, data):
+        import simplecad_openfoam as foam
+        results, result = data["results"], data["result"]
+        if result is not None:
+            self._discard_results()
+            self._record_run(result, self._run_state)
+            self._result = result
+            self._result_note = "OpenFOAM"
+            self._show_result()
+            self._set_status(f"OpenFOAM results shown — maximum {result['hot_value']:.1f} °C")
+        else:
+            self.txt_messages.setPlainText("\n".join([f"OpenFOAM case {results['folder']} (time "
+                                                      f"{results['time']}):"] + results["summary"]))
+            self._set_status(results["summary"][0] if results["summary"] else "OpenFOAM results read")
+        # a run with a rotating zone gives an operating point of the pump or fan
+        if not os.path.exists(os.path.join(results["folder"], "constant", "MRFProperties")) and \
+                not any(os.path.exists(os.path.join(results["folder"], "constant", region, "MRFProperties"))
+                        for region in results["regions"]):
+            return
+        points = [(key[:-len(": flow")], flow, -results["values"][key[:-len(": flow")] + ": pressure drop"])
+                  for key, flow in results["values"].items()
+                  if key.endswith(": flow") and key[:-len(": flow")] + ": pressure drop" in results["values"]]
+        targets = [(f"Pump curve of {c['name']}", c, False) for c in self.study["conditions"]
+                   if c.get("kind") == "coolant"]
+        targets += [(f"Fan curve of {c['name']}", c.setdefault("flow", flow_new("fan")), True)
+                    for c in self.study["components"] if c.get("kind") == "fan"]
+        if not points or not targets:
+            return
+        title, flow, rise = points[0]
+        choice, ok = QInputDialog.getItem(
+            self, "Operating point of the rotating part",
+            f"The run gives {flow * 60000.0:.4g} L/min ({flow * 3600.0:.4g} m³/h) at a pressure rise of "
+            f"{rise:.4g} Pa ({title}).\nAdd it as a point of:", [t[0] for t in targets], 0, False)
+        if not ok:
+            return
+        _label, item, fan = next(t for t in targets if t[0] == choice)
+        curve = foam.add_curve_point(item, flow, rise, fan)
+        if fan:
+            item["flow_mode"] = "curve"
+        self._changed(results=False)
+        self._set_status(f"{choice}: {len(curve)} point(s)")
 
     def _export_vtu(self):
         result = self._result

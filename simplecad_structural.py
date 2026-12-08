@@ -609,6 +609,53 @@ def _mass(model, rho):
     return _assemble_elements(model, block)
 
 
+def _element_stresses(model, u, lam, mu, material=None):
+    """Stress tensors (m, q, 3, 3) at the quadrature points of every element for the
+    displacements `u` (no thermal strain)."""
+    X, t = model.mesh.p.T, model.mesh.t.T
+    G, _volume = _tet_geometry(X, t)
+    L, _w = _TET_QUAD
+    dN = _shape_gradients(G, L, model.order)                              # (m, q, n, 3)
+    Ue = u.reshape(-1, 3)[model.element_nodes()]                          # (m, n, 3)
+    grad = np.einsum("mna,mqnb->mqab", Ue, dN)                             # ∂u_a/∂x_b
+    eps = 0.5 * (grad + grad.transpose(0, 1, 3, 2))
+    if material is None:
+        trace = np.trace(eps, axis1=2, axis2=3)
+        return 2.0 * mu[:, None, None, None] * eps + (lam[:, None] * trace)[..., None, None] * np.eye(3)
+    return np.einsum("mijkl,mqkl->mqij", material["C"], eps)
+
+
+def _geometric_stiffness(model, sigma):
+    """Stress (geometric) stiffness ∫ ∇N_a · σ · ∇N_b dV δ_ij of the stresses `sigma` (m, q, 3, 3):
+    a part under tension gets stiffer against bending (a spinning blade)."""
+    X, t = model.mesh.p.T, model.mesh.t.T
+    G, volume = _tet_geometry(X, t)
+    L, w = _TET_QUAD
+    n = 4 if model.order == 1 else 10
+
+    def block(part):
+        dN = _shape_gradients(G[part], L, model.order)                     # (k, q, n, 3)
+        Ke = np.einsum("kqai,kqij,kqbj,q->kab", dN, sigma[part], dN, w) * volume[part, None, None]
+        return np.einsum("kab,ij->kaibj", Ke, np.eye(3)).reshape(len(part), 3 * n, 3 * n)
+    return _assemble_elements(model, block)
+
+
+def _spin_softening(model, rho, axis, omega, mask):
+    """−ω² ∫ ρ N_a N_b (I − a aᵀ) dV of the turning elements: the centrifugal force grows as a
+    point moves away from the axis, which softens motion across it."""
+    X, t = model.mesh.p.T, model.mesh.t.T
+    _G, volume = _tet_geometry(X, t)
+    reference = _reference_mass(model.order)
+    n = reference.shape[0]
+    a = np.asarray(axis, float)
+    across = np.eye(3) - np.outer(a, a)
+
+    def block(part):
+        Me = (rho[part] * volume[part] * mask[part])[:, None, None] * reference
+        return -omega ** 2 * np.einsum("kab,ij->kaibj", Me, across).reshape(len(part), 3 * n, 3 * n)
+    return _assemble_elements(model, block)
+
+
 def _body_load_weights(model):
     """∫ N_a dV per element node (m, n)."""
     _G, volume = _tet_geometry(model.mesh.p.T, model.mesh.t.T)
@@ -1553,6 +1600,7 @@ def solve_structural(jobs, settings, progress=None, cancelled=None, conditions=(
     step(32, f"Assembling ({len(model.mesh.t.T):,} elements, {n_dof:,} unknowns)...")
     K = _stiffness(model, lam, mu) if material is None else _stiffness_tensor(model, material["C"])
     f = np.zeros(n_dof)
+    spins = []                  # modal: the rotations, for the frequencies at speed
     nodes = model.nodes
 
     # 2. conditions ----------------------------------------------------------------------
@@ -1660,10 +1708,6 @@ def solve_structural(jobs, settings, progress=None, cancelled=None, conditions=(
             # centrifugal load ρ ω² r⊥ of the whole bodies of the picked faces about their axis
             axis, centre, _planar = _fit_axis(normals, areas, model.facet_centre[facets])
             spinning = np.unique(model.facet_body[facets])
-            if modal:
-                messages.append(f"Rotation '{condition['name']}' is left out of natural "
-                                "frequencies (no spin softening or stress stiffening).")
-                continue
             mask = np.isin(model.element_body, spinning)
             if (rho[mask] <= 0).any():
                 raise th.ThermalError(f"Rotation '{condition['name']}': the material of a turning "
@@ -1676,6 +1720,18 @@ def solve_structural(jobs, settings, progress=None, cancelled=None, conditions=(
             el = model.element_nodes()[mask]
             nodal = np.einsum("ab,mbd->mad", _reference_mass(order), acceleration[el]) * \
                 (rho[mask] * element_volume[mask])[:, None, None]
+            if modal:
+                # natural frequencies at this speed: the load prestresses the parts (see below)
+                spin_force = np.zeros(n_dof)
+                for c in range(3):
+                    np.add.at(spin_force, 3 * el.ravel() + c, nodal[:, :, c].ravel())
+                spins.append({"force": spin_force, "axis": axis, "omega": omega, "mask": mask,
+                              "name": condition["name"], "rpm": float(condition.get("rpm", 0.0))})
+                entry.update(resultant=nodal.reshape(-1, 3).sum(0), axis=axis, centre=centre,
+                             rpm=float(condition.get("rpm", 0.0)),
+                             bodies=[jobs[int(b)]["name"] for b in spinning])
+                load_entries.append(entry)
+                continue
             for c in range(3):
                 np.add.at(f, 3 * el.ravel() + c, nodal[:, :, c].ravel())
             entry.update(resultant=nodal.reshape(-1, 3).sum(0), axis=axis, centre=centre,
@@ -1832,6 +1888,25 @@ def solve_structural(jobs, settings, progress=None, cancelled=None, conditions=(
         import scipy.sparse.linalg as spla
         M = _mass(model, rho)
         M_red = (T_red.T @ M @ T_red).tocsr()
+        if spins:
+            if not support_entries:
+                raise th.ThermalError("Natural frequencies of a turning part need a support that holds "
+                                      "it (its hub or shaft), so the centrifugal load has something to "
+                                      "pull against.")
+            # at speed: the centrifugal stresses stiffen the parts (geometric stiffness) and the
+            # centrifugal force softens motion across the axis (−ω² M); frequencies in the
+            # turning frame, without Coriolis coupling (as on a Campbell diagram)
+            step(50, "Centrifugal prestress...")
+            prestress = _LinearSolver(K_red, _coarse_prolongation(model, R_support), B_red, cancelled)
+            u_spin = T_red @ prestress.solve(T_red.T @ sum(s["force"] for s in spins))
+            K_geo = _geometric_stiffness(model, _element_stresses(model, u_spin, lam, mu, material))
+            K_spin = K + K_geo
+            for s in spins:
+                K_spin = K_spin + _spin_softening(model, rho, s["axis"], s["omega"], s["mask"])
+            K_red = (T_red.T @ K_spin @ T_red).tocsr()
+            notes.append("At " + ", ".join(f"{s['rpm']:g} rpm ({s['name']})" for s in spins) +
+                         ": natural frequencies with the stiffening of the centrifugal stresses and the "
+                         "softening of the spin, in the turning frame (no Coriolis coupling).")
         count = max(1, min(30, int(settings.get("struct_modes", 6))))
         rigid = 0 if support_entries else 6 * len(groups)
         wanted = min(count + rigid, n_red - 2)

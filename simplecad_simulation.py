@@ -94,7 +94,7 @@ import ctypes
 import SimpleCAD as cad        # the running application (SimpleCAD.load_addon registers it)
 
 ADDON_TITLE = "Simulation"
-ADDON_VERSION = "2.15"          # add-on release, shown in SimpleCAD's Help → About
+ADDON_VERSION = "2.16"          # add-on release, shown in SimpleCAD's Help → About
 THERMAL_FORMAT = "simplecad-thermal-study"
 THERMAL_EXTENSION = ".thml"
 THERMAL_DEFAULT_NAME = "Untitled"
@@ -969,7 +969,7 @@ def contact_text(contact):
 
 _COMPONENT_KEYS = ("name", "kind", "visible", "position", "rotation", "pivot", "source",
                    "source_name", "signature", "path", "file_stamp", "file_root", "shape", "zone",
-                   "flow", "pcb", "package")
+                   "flow", "pcb", "package", "rotor_disc_of", "wing_of")
 
 
 def study_new(name=THERMAL_DEFAULT_NAME):
@@ -1746,7 +1746,8 @@ def flow_new(kind):
             "flow_m3h": 10.0,              # fan, fixed: m³/h
             "max_m3h": 15.0, "max_pa": 30.0,   # fan curve: free-blowing flow, stall pressure
             "curve": [],                   # fan curve table [[m³/h, Pa], …] (overrides max_*)
-            "free_area": 50.0}             # vent: open area in %
+            "free_area": 50.0,             # vent: open area in %
+            "source": ""}                  # fan: the project fan whose curve it follows
 
 
 def flow_settings(data, kind):
@@ -1762,6 +1763,7 @@ def flow_settings(data, kind):
     flow["flow_mode"] = "curve" if data.get("flow_mode") == "curve" else "fixed"
     flow["free_area"] = min(100.0, max(1.0, float(data.get("free_area", 50.0))))
     flow["curve"] = sorted([max(0.0, float(q)), max(0.0, float(p))] for q, p in data.get("curve", []))
+    flow["source"] = str(data.get("source") or "")     # fan of the project whose curve this is
     return flow
 
 
@@ -2480,6 +2482,210 @@ def flow_from_project_fan(flow, data):
         flow.update(form="disc", diameter=float(data["diameter"]) + (2.0 * float(data.get("tip_gap", 0.0))
                                                                      if data.get("frame") else 0.0))
     return flow
+
+
+def coolant_take_pump(condition, source, pumps):
+    """Copy the curve of the project pump `source` into a coolant condition (its estimate at its
+    motor speed). A pump gone from the project leaves the copy. True = the condition changed."""
+    if source not in pumps:
+        condition["pump_source"] = source
+        return False
+    try:
+        table, rpm = project_pump_curve(pumps[source])
+    except (ValueError, ArithmeticError):
+        return False
+    # a centrifugal pump's curve is for water (its pressure goes with the density); a gear
+    # pump's flow does not depend on the density
+    density = 0.0 if pumps[source].get("kind") == "gear" else 998.0
+    new = (source, table, rpm, density)
+    if (condition.get("pump_source"), condition.get("pump_curve"), condition.get("pump_rpm"),
+            condition.get("pump_density")) == new:
+        return False
+    condition.update(pump_source=source, pump_curve=table, pump_rpm=rpm, pump_density=density)
+    return True
+
+
+def study_project_curves(study, objects):
+    """Bring the curves the study took from fans and pumps of the project up to date before a run
+    (Phase 9e): Fan items set to 'Fan of the project' follow that fan, coolant channels on a pump
+    of the project follow that pump, so an edited fan or pump feeds the Thermal and Airflow
+    studies by itself. Returns messages for what changed."""
+    messages = []
+    fans = project_fans(objects)
+    for component in study["components"]:
+        flow = component.get("flow")
+        source = (flow or {}).get("source") if component.get("kind") == "fan" else None
+        if not source or source not in fans:
+            continue
+        new = flow_from_project_fan(flow_settings(flow, "fan"), fans[source])
+        new["source"] = source
+        if flow_settings(new, "fan")["curve"] != flow_settings(flow, "fan")["curve"] or \
+                new["diameter"] != flow.get("diameter"):
+            flow_set_shape(component, new)
+            messages.append(f"{component['name']}: curve of {source} updated "
+                            f"({new['max_pa']:.3g} Pa … {new['max_m3h']:.3g} m³/h)")
+    pumps = project_pumps(objects)
+    for condition in study.get("conditions", []):
+        source = condition.get("pump_source")
+        if condition.get("kind") == "coolant" and source and source in pumps and \
+                coolant_take_pump(condition, source, pumps):
+            messages.append(f"{condition['name']}: curve of {source} updated")
+    return messages
+
+
+ROTOR_DISC_SUFFIX = " disc"
+
+
+def rotor_disc_flow(data):
+    """The Fan item settings (a disc on the fan's curve) that stand for a fan or propeller rotor
+    of the project in an Airflow study (an actuator disk), with the disc's centre on the rotor
+    axis (local z, mm). A propeller gets the curve of the same blades as an unframed axial fan."""
+    curve = data.get("curve") or []
+    if data.get("kind") == "propeller":
+        curve = cad.fan_curve(dict(cad.fan_parameters(data), kind="axial", frame=False))
+    flow = flow_from_project_fan(flow_new("fan"), dict(data, curve=curve, kind="axial"))
+    geometry = cad.fan_geometry(dict(cad.fan_parameters(data), kind="axial"))
+    # the disc reaches over the blades along the axis: the solver turns the rotor there into air
+    flow["thickness"] = float(geometry["ahead"] + geometry["behind"]) + 1.0
+    return flow, 0.5 * float(geometry["behind"] - geometry["ahead"])
+
+
+def study_rotor_discs(study, objects):
+    """Actuator disks for the rotors in the study (Phase 9e): every visible part that is the
+    rotor of an axial fan or a propeller made with the Fan tool gets a Fan item of its size on its
+    curve, on its axis and blowing its way; one already there is updated, one whose rotor has
+    gone is removed. The disc turns the rotor's cells into air, so the air passes the blades and
+    takes the fan's pressure rise. Returns (names added or updated, messages)."""
+    changed, messages, wanted = [], [], set()
+    for component in list(study["components"]):
+        if component.get("kind") != "project" or not component.get("visible", True) or not component.get("bodies"):
+            continue
+        source = cad.assembly_find_source(component.get("source_name"), objects)
+        data = (source or {}).get("fan")
+        if not data or data.get("role") != "rotor":
+            continue
+        if data.get("kind") == "centrifugal":
+            messages.append(f"{component['name']}: a centrifugal wheel blows outwards all round; place a "
+                            "Fan item at its outlet and use 'Fan of the project' for its curve")
+            continue
+        try:
+            flow, middle = rotor_disc_flow(data)
+        except (ValueError, KeyError) as ex:
+            messages.append(f"⚠ {component['name']}: no disc ({ex})")
+            continue
+        name = component["name"] + ROTOR_DISC_SUFFIX
+        wanted.add(component["name"])
+        position = [float(x) for x in cad.assembly_world_point(component, np.array([0.0, 0.0, middle]))]
+        rotation = [float(x) for x in component.get("rotation", [0.0, 0.0, 0.0])]
+        disc = next((c for c in study["components"] if c.get("rotor_disc_of") == component["name"]), None)
+        if disc is None:
+            disc = study_add_flow_item(study, "fan", flow, name, position, rotation)
+            disc["rotor_disc_of"] = component["name"]
+        else:
+            flow_set_shape(disc, flow)
+            disc["position"], disc["rotation"] = position, rotation
+        changed.append(disc["name"])
+        flows, pressures = flow_curve(flow_settings(flow, "fan"))
+        messages.append(f"{disc['name']}: actuator disk Ø {flow['diameter']:g} mm on the curve of "
+                        f"{component['name']} ({pressures[0]:.3g} Pa … {flows[-1]:.3g} m³/h)")
+    for component in list(study["components"]):
+        owner = component.get("rotor_disc_of")
+        if owner and owner not in wanted:
+            study["components"].remove(component)
+            messages.append(f"{component['name']} removed: its rotor is no longer in the study")
+    return changed, messages
+
+
+def wing_tunnel_alpha(component):
+    """Angle of attack (degrees) of a wing part in the wind tunnel: its root chord (the wing's +X,
+    leading edge at −X) against the stream along +X, nose up positive."""
+    chord = cad._import_rotation_matrix(component.get("rotation", (0.0, 0.0, 0.0))) @ np.array([1.0, 0.0, 0.0])
+    return math.degrees(math.atan2(-chord[2], chord[0]))
+
+
+def _wind_tunnel_settings(study, speed):
+    settings = study["settings"]
+    settings.update(mode="airflow", analysis="steady", inlet_speed=float(speed), radiation=False,
+                    flow_sides={side: "open" for side in FLOW_SIDES})
+    settings["flow_sides"]["-X"] = "inlet"
+
+
+def study_wind_tunnel(study, objects, alpha=None):
+    """Turn the study into a virtual wind tunnel for the wings made with the Wing tool (Phase 9e):
+    Airflow mode, the air blowing in through −X at the wing's speed and leaving through the other
+    sides; every wing part is turned to its angle of attack (or `alpha`) about Y. The results then
+    give each wing's lift and drag, compared with the lifting line. Returns (names, messages)."""
+    changed, messages, speed = [], [], None
+    for component in study["components"]:
+        if component.get("kind") != "project" or not component.get("visible", True) or not component.get("bodies"):
+            continue
+        source = cad.assembly_find_source(component.get("source_name"), objects)
+        data = (source or {}).get("wing")
+        if not data:
+            continue
+        parameters = cad.wing_parameters(data.get("parameters", data))
+        angle = float(parameters["alpha"] if alpha is None else alpha)
+        component["rotation"] = [0.0, angle, 0.0]
+        component["wing_of"] = parameters
+        speed = parameters["speed"] if speed is None else speed
+        changed.append(component["name"])
+        messages.append(f"{component['name']}: in the wind at {parameters['speed']:g} m/s, α {angle:g}°")
+    if changed:
+        _wind_tunnel_settings(study, speed)
+        if len(changed) > 1:
+            messages.append(f"One inlet speed for all: {speed:g} m/s")
+    return changed, messages
+
+
+def wind_tunnel_study(parameters, alpha=None, speed=None, cells=None):
+    """A new study with one wing of the Wing tool in a virtual wind tunnel (for checks and scripts)."""
+    p = cad.wing_parameters(parameters)
+    if speed is not None:
+        p["speed"] = float(speed)
+    study = study_new()
+    vertices, triangles = cad.wing_meshes(p)["wing"]
+    body = thermal_body("Wing", vertices, triangles, cad._mesh_face_records([], triangles),
+                        material="Aluminium")
+    component = cad.assembly_add_component(study, "Wing", "project", [body], source="Wing tool")
+    component["pivot"] = [0.0, 0.0, 0.0]
+    component["position"] = [0.0, 0.0, 0.0]
+    component["rotation"] = [0.0, float(p["alpha"] if alpha is None else alpha), 0.0]
+    component["wing_of"] = p
+    _wind_tunnel_settings(study, p["speed"])
+    if cells:
+        study["settings"]["flow_max_cells"] = int(cells)
+    return study
+
+
+def wind_tunnel_lines(study, result):
+    """Lift and drag coefficients of the wing parts from an Airflow result, beside the lifting line
+    at the same angle and speed (rough: the grid resolves the airfoil only coarsely, and the
+    friction less well). Adds "wings" to the result; returns summary lines."""
+    lines, rows = [], []
+    speed = float(study["settings"].get("inlet_speed", 0.0))
+    for index, component in enumerate(study["components"]):
+        p = component.get("wing_of")
+        if not p or speed <= 0.0:
+            continue
+        mine = [b for b in result.get("bodies", []) if tuple(b.get("key", (None,)))[0] == index and "lift" in b]
+        if not mine:
+            continue
+        lift, drag = sum(b["lift"] for b in mine), sum(b["drag"] for b in mine)
+        alpha = wing_tunnel_alpha(component)
+        theory = cad.wing_solve(p, alpha=alpha, speed=speed)
+        q = 0.5 * theory["density"] * speed ** 2
+        area = theory["area_m2"]
+        cl, cd = lift / (q * area), drag / (q * area)
+        chord = float(p["chord_root"])
+        across = chord / max(float(result.get("cell_mm", chord)), 1e-9)
+        rows.append({"name": component["name"], "alpha": alpha, "speed": speed, "lift": lift, "drag": drag,
+                     "cl": cl, "cd": cd, "cl_line": theory["cl"], "cd_line": theory["cd"]})
+        lines.append(f"Wind tunnel '{component['name']}' at α {alpha:.3g}°, {speed:g} m/s: CL {cl:.3g} "
+                     f"(lifting line {theory['cl']:.3g}), CD {cd:.3g} ({theory['cd']:.3g}); lift "
+                     f"{lift:.3g} N, drag {drag:.3g} N; rough, about {across:.0f} cells along the root chord")
+    if rows:
+        result["wings"] = rows
+    return lines
 
 
 def project_pump_curve(parameters, samples=24):
@@ -7938,6 +8144,39 @@ def _resample_field(values, source, target):
     return values
 
 
+def airflow_body_forces(owner, p, centre_velocity, faces_mm, viscosity, count):
+    """Force of the air on every body (N, world axes), from the pressure on its faces next to air
+    and the friction of the air beside them (velocity of the first air cell over half its width,
+    times the viscosity there, turbulent included). On the staircase of the grid the pressure
+    still acts on the projected area, so lift and drag come out roughly; friction at a coarse
+    grid less well. Returns (pressure (count, 3), friction (count, 3))."""
+    pressure, friction = np.zeros((count, 3)), np.zeros((count, 3))
+    D = [np.diff(np.asarray(f, float)) / 1000.0 for f in faces_mm]            # cell widths, m
+    for c in range(3):
+        a, b = [k for k in range(3) if k != c]
+        lo = [slice(None)] * 3
+        hi = [slice(None)] * 3
+        lo[c], hi[c] = slice(0, -1), slice(1, None)
+        o_lo, o_hi = owner[tuple(lo)], owner[tuple(hi)]
+        for body_side, air_side, sign in ((o_lo, o_hi, 1.0), (o_hi, o_lo, -1.0)):
+            # body cell on one side, air on the other: the air pushes the body away from itself
+            faces = (body_side >= 0) & (air_side < 0)
+            if not faces.any():
+                continue
+            index = np.nonzero(faces)
+            air = list(index)
+            air[c] = air[c] + (1 if sign > 0 else 0)
+            air = tuple(air)
+            body = owner[tuple(index[k] + (0 if sign > 0 else 1) if k == c else index[k]
+                               for k in range(3))].astype(np.int64)
+            A = D[a][index[a]] * D[b][index[b]]
+            np.add.at(pressure[:, c], body, -sign * p[air] * A)
+            gap = D[c][air[c]] / 2.0
+            for k in (a, b):
+                np.add.at(friction[:, k], body, viscosity[air] * centre_velocity[k][air] / gap * A)
+    return pressure, friction
+
+
 def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), contacts=(),
                   flow_items=()):
     """Air flow and temperatures of air and solids together (conjugate heat transfer), steady
@@ -7984,7 +8223,8 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
         any("wall_fixed" in pair for pair in side_kind)
     power = [profile_steady_power(body["profile"], body["power"]) for body in bodies]
     if not any(p > 0 for p in power) and not has_fixed and \
-            not any(c["kind"] == "flux" and c["targets"] for c in conditions):
+            not any(c["kind"] == "flux" and c["targets"] for c in conditions) and \
+            not any("inlet" in pair for pair in side_kind):        # a wind tunnel: flow only
         raise ThermalError("No heat source: give a body a power (W), add a heat source, or put a "
                            "heat flux or fixed temperature on faces.")
     closed_box = not any(kind in ("open", "inlet", "wall_fixed") for pair in side_kind for kind in pair)
@@ -10009,8 +10249,14 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
             flow = float((velocity[c][device["faces"]] * area_face[device["faces"]]).sum()) * \
                 device["sign"] * 3600.0
             flows, pressures = flow_curve(device["flow"])
-            target = float(np.interp(flow, flows, pressures, left=pressures[0], right=0.0))
+            # a fan curve gives the static pressure the fan builds (zero when it blows freely); the
+            # jump across the disc is its total pressure rise: that plus the dynamic pressure of
+            # the air leaving it, else a freely blowing fan would move too little
+            static = float(np.interp(flow, flows, pressures, left=pressures[0], right=0.0))
+            outlet = flow / 3600.0 / device["area"]
+            target = static + 0.5 * rho * outlet * abs(outlet)
             device["dp"] = 0.8 * device["dp"] + 0.2 * target
+            device["static"] = static
             device["q"] = flow
         imbalance = pressure_correction(d, refresh)
         top_speed = max(float(np.abs(v).max()) for v in velocity)
@@ -10369,6 +10615,27 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
                                     np.broadcast_to(volume, shape)[mask].sum()),
                          max=float(values.max()))
         body_results.append(entry)
+    # forces of the air on the parts: lift and drag in a wind tunnel (an inlet side)
+    on_pressure, on_friction = airflow_body_forces(
+        owner, p, centre_velocity, faces_mm, np.broadcast_to(mu_cell + mu_t, shape), len(bodies))
+    force_lines = []
+    stream = next(((c, 1.0 if pair[0] == "inlet" else -1.0) for c, pair in enumerate(side_kind)
+                   if "inlet" in pair), None)
+    for index, entry in enumerate(body_results):
+        entry["force"] = (on_pressure[index] + on_friction[index]).tolist()
+        entry["force_friction"] = on_friction[index].tolist()
+        if stream is None or bodies[index].get("synthetic"):
+            continue
+        c, sign = stream
+        up = 2 if c != 2 else 1
+        across = 3 - c - up
+        F = on_pressure[index] + on_friction[index]
+        entry.update(drag=float(sign * F[c]), lift=float(F[up]), side=float(F[across]))
+        force_lines.append(f"Air force on '{entry['name']}' (pressure and friction, rough): drag "
+                       f"{entry['drag']:.3g} N along the flow ({on_friction[index][c] * sign:.2g} N of it "
+                       f"friction), lift {entry['lift']:.3g} N towards {'+Z' if up == 2 else '+Y'}" +
+                       (f", side force {entry['side']:.3g} N" if abs(entry["side"]) > 0.05 * max(
+                           abs(entry["drag"]), abs(entry["lift"]), 1e-12) else ""))
     if solid.any():
         hottest = int(np.argmax(np.where(solid, T, -np.inf).ravel()))
     else:
@@ -10438,7 +10705,8 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
         q = float((velocity[c][device["faces"]] * area_face[device["faces"]]).sum()) * device["sign"] * 3600.0
         if device["kind"] == "fan":
             device_text.append(f"{device['name']}: {q:.3g} m³/h" +
-                               (f" at {device['dp']:.3g} Pa" if device["flow"]["flow_mode"] == "curve" else ""))
+                               (f" at {device.get('static', device['dp']):.3g} Pa"
+                                if device["flow"]["flow_mode"] == "curve" else ""))
         else:
             device_text.append(f"{device['name']}: {abs(q):.3g} m³/h")
     air_text = (f"Air: up to {float(air_T.max()):.1f} °C, speeds up to {float(speed.max()):.2g} m/s, "
@@ -10507,7 +10775,7 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
                            f"{abs(entry['heat']):.4g} W" +
                            (f", temperature step ≈ {abs(entry['jump']):.3g} K"
                             if entry["kind"] != "bonded" else ""))
-    summary += liquid_lines
+    summary += liquid_lines + force_lines
     junction_results = []
     for n, j in enumerate(junctions):
         flat_T = T.ravel()
@@ -10879,6 +11147,7 @@ def solve_study(study, progress=None, cancelled=None):
         result = solve_structural_run(jobs, settings, progress, cancelled, conditions, contacts)
     elif settings["mode"] == "airflow":
         result = solve_airflow(jobs, settings, progress, cancelled, conditions, contacts, flow_items)
+        result["summary"] += wind_tunnel_lines(study, result)
     else:
         result = solve_thermal(jobs, settings, progress, cancelled, conditions, contacts)
     result["messages"] = notes + result["messages"]
@@ -17297,8 +17566,9 @@ class ThermalDialog(QDialog):
              f"{fans[n].get('speed', 0.0):g} rpm" for n in names], 0, False)
         if not ok:
             return
-        data = fans[name.split(":")[0]] if name.split(":")[0] in fans else fans[names[0]]
-        flow = flow_from_project_fan(flow_settings(component.get("flow"), "fan"), data)
+        source = name.split(":")[0] if name.split(":")[0] in fans else names[0]
+        flow = flow_from_project_fan(flow_settings(component.get("flow"), "fan"), fans[source])
+        flow["source"] = source
         flow_set_shape(component, flow)
         self._selected_body = 0
         self._rebuild_scene()
@@ -17871,12 +18141,46 @@ class ThermalDialog(QDialog):
                               "study) become Remote loads on its bores and faces")
             self.condition_menu.setToolTipsVisible(True)
         else:
+            action = self.condition_menu.addAction("Discs for the fan rotors", self._rotor_discs)
+            action.setToolTip("Every rotor of an axial fan or propeller made with the Fan tool gets a "
+                              "Fan item on its curve, on its axis (an actuator disk). Airflow does this "
+                              "by itself before it solves")
+            action = self.condition_menu.addAction("Wind tunnel for the wings", self._wind_tunnel)
+            action.setToolTip("Airflow with the air blowing in through −X at the speed of the wings made "
+                              "with the Wing tool, each turned to its angle of attack: the results give "
+                              "their lift and drag beside the lifting line")
             action = self.condition_menu.addAction("Heat from the coils", self._heat_from_coils)
             action.setToolTip("Every coil made with the Electromagnet tool gets its loss (I²R) as "
                               "its power. With a voltage drive the loss follows the coil temperature "
                               "of the last result: solve and apply again until it stays")
             self.condition_menu.setToolTipsVisible(True)
         self._update_condition_action(mode)
+
+    def _rotor_discs(self):
+        if self._worker is not None:
+            return
+        changed, messages = study_rotor_discs(self.study, self._window.state["objects"])
+        if not changed and not messages:
+            self._set_status("No fan rotors found: add the rotor of an axial fan or propeller made with "
+                             "the Fan tool to the study.")
+            return
+        self._rebuild_scene()
+        self._rebuild_tree()
+        self._changed()
+        self._set_status(" · ".join(messages))
+
+    def _wind_tunnel(self):
+        if self._worker is not None:
+            return
+        changed, messages = study_wind_tunnel(self.study, self._window.state["objects"])
+        if not changed:
+            self._set_status("No wings found: add a wing made with the Wing tool to the study.")
+            return
+        self._show_settings()
+        self._rebuild_scene()
+        self._rebuild_tree()
+        self._changed()
+        self._set_status(" · ".join(messages))
 
     def _heat_from_coils(self):
         if self._worker is not None:
@@ -18164,22 +18468,7 @@ class ThermalDialog(QDialog):
                 condition.update(pump_source="", pump_curve=[], pump_rpm=0.0, pump_density=0.0)
             return
         pumps = project_pumps(self._window.state["objects"]) if pumps is None else pumps
-        if source not in pumps:                         # gone from the project: keep the copy
-            condition["pump_source"] = source
-            return
-        try:
-            table, rpm = project_pump_curve(pumps[source])
-        except (ValueError, ArithmeticError):
-            return
-        # a centrifugal pump's curve is for water (its pressure goes with the density); a gear
-        # pump's flow does not depend on the density
-        density = 0.0 if pumps[source].get("kind") == "gear" else 998.0
-        new = (source, table, rpm, density)
-        if (condition.get("pump_source"), condition.get("pump_curve"), condition.get("pump_rpm"),
-                condition.get("pump_density")) == new:
-            return
-        condition.update(pump_source=source, pump_curve=table, pump_rpm=rpm, pump_density=density)
-        if quiet:
+        if coolant_take_pump(condition, source, pumps) and quiet:
             self._changed()
 
     @staticmethod
@@ -19895,8 +20184,20 @@ class ThermalDialog(QDialog):
             return
         if not self._check_runnable():
             return
+        # curves of fans and pumps of the project follow their edits
+        disc_notes = study_project_curves(self.study, self._window.state["objects"])
+        if disc_notes:
+            self._rebuild_scene()
+            self._rebuild_tree()
+        if self.study["settings"].get("mode") == "airflow":
+            # fans and propellers of the project blow in the study as actuator disks
+            discs, rotor_notes = study_rotor_discs(self.study, self._window.state["objects"])
+            disc_notes += rotor_notes
+            if discs or disc_notes:
+                self._rebuild_scene()
+                self._rebuild_tree()
         jobs, settings, conditions, contacts, flow_items, notes = study_inputs(self.study)
-        self.txt_messages.setPlainText("\n".join(notes))
+        self.txt_messages.setPlainText("\n".join(disc_notes + notes))
         if self.view.pick_mode is not None:
             self._set_pick_mode(None)
         self._discard_results()

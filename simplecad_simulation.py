@@ -94,7 +94,7 @@ import ctypes
 import SimpleCAD as cad        # the running application (SimpleCAD.load_addon registers it)
 
 ADDON_TITLE = "Simulation"
-ADDON_VERSION = "2.14"          # add-on release, shown in SimpleCAD's Help → About
+ADDON_VERSION = "2.15"          # add-on release, shown in SimpleCAD's Help → About
 THERMAL_FORMAT = "simplecad-thermal-study"
 THERMAL_EXTENSION = ".thml"
 THERMAL_DEFAULT_NAME = "Untitled"
@@ -2451,6 +2451,35 @@ def project_pumps(objects):
             continue
         pumps[str(parameters.get("group") or entry.get("name"))] = parameters
     return pumps
+
+
+def project_fans(objects):
+    """Fans made with the Fan tool in the project (axial fans and centrifugal wheels, not
+    propellers): {set name: the rotor's data with its curve [[m³/h, Pa], …]}."""
+    fans = {}
+    for entry in objects:
+        data = entry.get("fan") if isinstance(entry, dict) else None
+        if data and data.get("role") == "rotor" and data.get("kind") != "propeller" and \
+                not entry.get("preview") and len(data.get("curve") or []) >= 2:
+            fans[str(data.get("set") or entry.get("name"))] = data
+    return fans
+
+
+def flow_from_project_fan(flow, data):
+    """The settings of a Fan item with the curve and the size of a fan of the project: its
+    curve at the speed saved with it, for air; the item becomes a disc as large as the fan's
+    opening (an axial fan) or keeps its size (a wheel)."""
+    flow = dict(flow)
+    curve = [[float(q), max(float(p), 0.0)] for q, p in data["curve"]]
+    # the solver follows a curve that falls with the flow: from the peak on (left of it an
+    # axial fan stalls)
+    peak = max(range(len(curve)), key=lambda i: curve[i][1])
+    curve = [[0.0, curve[peak][1]]] + curve[peak + 1:] if peak > 0 else curve
+    flow.update(curve=curve, flow_mode="curve", max_m3h=curve[-1][0], max_pa=curve[0][1])
+    if data.get("kind") == "axial":
+        flow.update(form="disc", diameter=float(data["diameter"]) + (2.0 * float(data.get("tip_gap", 0.0))
+                                                                     if data.get("frame") else 0.0))
+    return flow
 
 
 def project_pump_curve(parameters, samples=24):
@@ -15979,12 +16008,18 @@ class ThermalDialog(QDialog):
         self.btn_flow_curve.setToolTip("Fan curve as two columns: flow in m³/h, pressure in Pa "
                                        "(replaces the two datasheet values)")
         self.btn_flow_curve.clicked.connect(self._import_fan_curve)
+        self.btn_flow_project = QPushButton("Fan of the project")
+        self.btn_flow_project.setFixedWidth(value_width)
+        self.btn_flow_project.setToolTip("Curve and diameter of a fan made with the Fan tool of the "
+                                         "open project (its estimate at the speed saved with it)")
+        self.btn_flow_project.clicked.connect(self._use_project_fan)
         self._fan_rows = {
             "mode": [self.cb_flow_mode, put_row(self.cb_flow_mode, "Fan:")],
             "fixed": [self.sp_flow_m3h, put_row(self.sp_flow_m3h, "Flow:")],
             "curve": [self.sp_flow_max_m3h, put_row(self.sp_flow_max_m3h, "Max flow:"),
                       self.sp_flow_max_pa, put_row(self.sp_flow_max_pa, "Max pressure:"),
-                      self.btn_flow_curve, put_row(self.btn_flow_curve, "")]}
+                      self.btn_flow_curve, put_row(self.btn_flow_curve, ""),
+                      self.btn_flow_project, put_row(self.btn_flow_project, "")]}
         self.sp_free_area = _spin(1.0, 100.0, " % open", 5.0, decimals=1)
         self.sp_free_area.setToolTip("Open share of the vent area (grille, perforated plate); "
                                      "100 % = a plain opening")
@@ -17243,6 +17278,32 @@ class ThermalDialog(QDialog):
         self._rebuild_scene()
         self._rebuild_tree()
         self._show_properties()
+        self._changed()
+
+    def _use_project_fan(self):
+        component = self._selected
+        if component is None or component.get("kind") != "fan":
+            return
+        fans = project_fans(self._window.state["objects"])
+        if not fans:
+            QMessageBox.information(self, "Fan of the project",
+                                    "The open project has no fan made with the Fan tool (an axial fan "
+                                    "or a centrifugal fan wheel).")
+            return
+        names = sorted(fans)
+        name, ok = QInputDialog.getItem(
+            self, "Fan of the project", "Take the curve and the diameter of:",
+            [f"{n}: {fans[n].get('free_m3h', 0.0):.3g} m³/h, {fans[n].get('max_pa', 0.0):.3g} Pa at "
+             f"{fans[n].get('speed', 0.0):g} rpm" for n in names], 0, False)
+        if not ok:
+            return
+        data = fans[name.split(":")[0]] if name.split(":")[0] in fans else fans[names[0]]
+        flow = flow_from_project_fan(flow_settings(component.get("flow"), "fan"), data)
+        flow_set_shape(component, flow)
+        self._selected_body = 0
+        self._rebuild_scene()
+        self._show_properties()
+        self._rebuild_tree()
         self._changed()
 
     def _import_fan_curve(self):

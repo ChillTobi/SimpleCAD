@@ -84,7 +84,7 @@ ol.steps li{margin-bottom:6px}
 <div class="layout">
 
 <nav>
-  <div class="brand"><img src="../icons/cad_app_dark.png" alt=""><div><b>SimpleCAD</b><span>User documentation · v2.1b · Simulation 2.14</span></div></div>
+  <div class="brand"><img src="../icons/cad_app_dark.png" alt=""><div><b>SimpleCAD</b><span>User documentation · v2.1b · Simulation 2.15</span></div></div>
   <ol>
     <li><a href="#intro">Introduction</a></li>
     <li><a href="#install">Installation &amp; start</a></li>
@@ -94,7 +94,8 @@ ol.steps li{margin-bottom:6px}
     <li><a href="#sketcher">Sketcher</a>
       <ol><li><a href="#sk-plane">Starting a sketch</a></li><li><a href="#sk-modes">Modes</a></li><li><a href="#sk-draw">Drawing tools</a></li><li><a href="#sk-edit">Editing geometry</a></li><li><a href="#sk-group">Groups &amp; arrays</a></li><li><a href="#sk-constraints">Constraints</a></li><li><a href="#sk-references">References &amp; Sketch Explorer</a></li><li><a href="#sk-finish">Accepting a sketch</a></li></ol></li>
     <li><a href="#features">3-D features</a>
-      <ol><li><a href="#f-surface">Surface</a></li><li><a href="#f-cutsurface">Cut Surface</a></li><li><a href="#f-extrude">Extrusion</a></li><li><a href="#f-ring">Ring Extrusion</a></li><li><a href="#f-draft">Angle Extrusion</a></li><li><a href="#f-bridge">Bridge / Merge</a></li><li><a href="#f-chamfer">Chamfer &amp; Fillet</a></li><li><a href="#f-gear">Gear generator</a></li><li><a href="#f-thread">Thread generator</a></li><li><a href="#f-spring">Spring generator</a></li><li><a href="#f-fastener">Fasteners &amp; joint check</a></li><li><a href="#f-magnet">Electromagnets &amp; relays</a></li><li><a href="#f-pump">Water pump</a></li><li><a href="#f-gearpump">Gear pump</a></li><li><a href="#f-measure">Measure</a></li></ol></li>
+      <ol><li><a href="#f-surface">Surface</a></li><li><a href="#f-cutsurface">Cut Surface</a></li><li><a href="#f-extrude">Extrusion</a></li><li><a href="#f-ring">Ring Extrusion</a></li><li><a href="#f-draft">Angle Extrusion</a></li><li><a href="#f-bridge">Bridge / Merge</a></li><li><a href="#f-chamfer">Chamfer &amp; Fillet</a></li><li><a href="#f-gear">Gear generator</a></li><li><a href="#f-thread">Thread generator</a></li><li><a href="#f-spring">Spring generator</a></li><li><a href="#f-fastener">Fasteners &amp; joint check</a></li><li><a href="#f-magnet">Electromagnets &amp; relays</a></li><li><a href="#f-pump">Water pump</a></li><li><a href="#f-gearpump">Gear pump</a></li>
+<li><a href="#f-fan">Fan / propeller</a></li><li><a href="#f-measure">Measure</a></li></ol></li>
     <li><a href="#manage">Managing objects</a></li>
     <li><a href="#io">Import &amp; export</a></li>
     <li><a href="#drawing">Technical Drawing</a></li>
@@ -496,6 +497,27 @@ python build.py --platform linux --venv</code></pre>
 <p>In a Thermal study, a gear pump of the project can drive a <a href="#th-liquid">Coolant channel</a>: choose it under <i>Pump</i>. Its curve is nearly a vertical line, so the channel gets almost the full displacement flow whatever its resistance.</p>
 <div class="note">An estimate, typically within 10–20 %: real clearances, wear, the housing bending under pressure, relief grooves and trapped liquid are not included, and the leak is calculated for the liquid chosen in the tool.</div>
 
+<h3 id="f-fan"><img src="../icons/fan.png" alt="" width="24"> Fan / propeller</h3>
+<p>The <b>Fan / propeller</b> tool (toolbar, next to the gear pump) builds the turning part of a fan as a normal solid and estimates what it does: an <b>axial fan</b> (with or without a square frame like a device fan), a free <b>propeller</b>, or a <b>centrifugal fan wheel</b>. The dialog shows the curve with the working point and the key numbers; <b>Insert</b> places the rotor (and the frame) at the origin. The axis is Z, the air leaves towards +Z, and the rotor turns counter-clockwise seen from +Z unless <i>Turns clockwise</i> is ticked.</p>
+<div class="table-wrap"><table>
+<tr><th>Setting</th><th>Meaning</th></tr>
+<tr><td>Diameter, Hub Ø, Blades, Hub length, Bore</td><td>The size of the rotor. The blades run from the hub to the tip diameter; the bore takes the shaft (0 = none).</td></tr>
+<tr><td>Airfoil</td><td>The blade section: NACA 4412, 2412, 0012 or 6409 (from the NACA four-digit formula), a <b>curved plate</b> or a <b>flat plate</b> with the thickness and camber given in % of the chord. Thin curved plates are what small fans and printed blades use; a NACA section suits a propeller.</td></tr>
+<tr><td>Blade angle</td><td><b>Angle at root and tip</b>: chord and blade angle (from the plane of rotation) at the hub and at the tip, straight in between. <b>Constant pitch</b>: the angle follows tan(angle) = pitch / (2π · radius), as propellers are named ("10 × 7" = 10 in diameter, 7 in pitch). <b>Table</b>: one section per line as <i>r/R  c/R  angle°</i>, for a measured or published blade.</td></tr>
+<tr><td>Square frame with struts, Tip gap, Frame depth, Frame wall</td><td>Axial fan only. The frame is a second part; the gap between the blade tips and the frame costs pressure, so keep it small.</td></tr>
+<tr><td>Inlet Ø, Blade width, Angle at the inlet / outlet, Blade thickness, Back plate, Cover ring</td><td>Centrifugal wheel only. An outlet angle below 90° is backward curved (efficient, stable curve), 90° radial, above 90° forward curved (much flow from a small wheel).</td></tr>
+<tr><td>Speed, Fluid, Back pressure, Speed of travel</td><td>The working point: air or water; the static pressure a fan works against, or the speed of a propeller through the fluid.</td></tr>
+</table></div>
+<div class="table-wrap"><table>
+<tr><th>Result</th><th>How it is found</th></tr>
+<tr><td>Propeller: thrust, torque, power, efficiency</td><td>Blade element momentum theory: the blade is cut into 16 rings; in each, the lift and drag of the airfoil at its angle of attack are balanced against the momentum given to the air, with Prandtl's loss at the tip and hub. The curve shows the thrust against the speed of travel.</td></tr>
+<tr><td>Axial fan: curve of pressure over flow</td><td>The same blade elements with the air speed through the blade ring set by the flow. The static pressure is the blade thrust per area, less the loss through the tip gap, the speed of the air leaving and the inlet loss of the frame.</td></tr>
+<tr><td>Centrifugal wheel: curve</td><td>Euler's turbine equation with Wiesner's slip factor, less friction and the shock loss away from the design flow. No spiral housing is built or reckoned; the pressure is what the wheel alone gives.</td></tr>
+<tr><td>Airfoil lift and drag</td><td>An approximate model, not a table of measurements: thin-airfoil theory for the lift up to a stall that depends on thickness, camber and Reynolds number; a flat-plate law beyond the stall; skin friction plus a share that grows with the lift for the drag.</td></tr>
+<tr><td>Warnings</td><td>Stalled blades at the working point, a dip in the fan curve, a Reynolds number too small for the airfoil model, a tip speed above Mach 0.6, and the centrifugal stress at the blade root of a plastic rotor.</td></tr>
+</table></div>
+<p><b>How good the numbers are.</b> Checked against wind-tunnel measurements of two model propellers (UIUC Propeller Database: APC Thin Electric 10×7 and APC Slow Flyer 10×4.7, with their measured blade shapes), the static thrust is within about 6 % and the power within about 12 %; with the propeller moving, both stay within about 12 %. For device fans there is no such check: makers publish the curve but not the blade shape. The default 120 mm fan gives 143 m³/h and 28 Pa at 2000 rpm, where data sheets of 120 mm fans at that speed name 102 … 122 m³/h and 23 … 39 Pa: the right size, but expect 20–30 % either way. Stator vanes, the shape of the blade tips and whatever stands in front of or behind the fan are not included. Where it matters, measure the built fan, or run the case in <a href="#th-openfoam">OpenFOAM</a> with a rotating zone.</p>
+<p>In an Airflow study, a <b>Fan</b> item with a fan curve can take the curve of such a fan: <i>Fan of the project</i> copies the curve (from its peak on), the free flow, the highest pressure and the diameter. The rotor itself does not turn in the study: it would stand in the air as a fixed solid, so leave it out where the Fan item is.</p>
 <h3 id="f-measure"><img src="../icons/measurement.png" alt="" width="24"> Measure</h3>
 <p>Click any number of edges and corners. Results appear in the status bar and in the Measurement panel: edge lengths, the relations between edges (connected, same face, parallel, perpendicular, with 3-D and 2-D XY values), and between corners the 3-D distance, ΔX / ΔY / ΔZ and angles. Measured items are highlighted in the inverted body colour. Right-click an item to remove it. Right-click elsewhere or press <kbd>Esc</kbd> to clear everything.</p>
 </section>
@@ -803,7 +825,7 @@ python build.py --platform linux --venv</code></pre>
 <p>Fans and vents are only used by the <b>Airflow + heat (CHT)</b> solver. They are not solids; they open the domain walls or housing walls they overlap.</p>
 <div class="table-wrap"><table>
 <tr><th>Item</th><th>Settings</th></tr>
-<tr><td><b>Fan</b></td><td>Round (Ø) or rectangular (W × H), thickness, blowing direction (±X / ±Y / ±Z). Flow either as a <b>fixed volume flow</b> (m³/h, default 10) or a <b>fan curve</b>: free-blowing flow and stall pressure, or a table of pressure over flow. With a part selected, <i>Next to &lt;part&gt;, blowing onto it</i> places the fan upstream of the part.</td></tr>
+<tr><td><b>Fan</b></td><td>Round (Ø) or rectangular (W × H), thickness, blowing direction (±X / ±Y / ±Z). Flow either as a <b>fixed volume flow</b> (m³/h, default 10) or a <b>fan curve</b>: free-blowing flow and stall pressure, or a table of pressure over flow. With a part selected, <i>Next to &lt;part&gt;, blowing onto it</i> places the fan upstream of the part. <i>Fan of the project</i> takes the curve of a fan built with the <a href="#f-fan">Fan / propeller</a> tool.</td></tr>
 <tr><td><b>Vent / opening</b></td><td>Shape, size, direction and the <b>free area</b> in % (default 50 %). The pressure loss is computed from the free area (perforated plate / grille, Idelchik). <i>In the face of &lt;part&gt;</i> places it in the wall the air leaves through.</td></tr>
 </table></div>
 <p>A fan that is not aligned with a grid axis acts along the nearest axis. A device without a free air face has no effect; both cases are reported in the messages.</p>

@@ -334,6 +334,45 @@ class Conduction(unittest.TestCase):
         # without the lid the air inside is free air: 7 K cooler than closed in Airflow
         without = self.check(housing(()), EXPECTED["fem_housing_open"], tolerance=1.5, cell_mm=1.0)
         self.assertFalse(any("enclosed" in message for message in without["messages"]))
+        # a hole of 16 mm above the chip: its warm air rises through the hole and takes 0.16 W
+        # of the 1.5 W along. (The Airflow solver finds the chip 2.9 K cooler than closed with
+        # a hole of 20 mm, Conduction 3.0 K with its own cell size; while such a hole counted
+        # as closed, the chip read 2.5 K warmer than closed instead.)
+        wide = self.check(housing(lid_with_hole(16.0)), EXPECTED["fem_housing_hole"], tolerance=1.0,
+                          cell_mm=1.0)
+        self.assertLess(hottest(wide), hottest(hole) - 0.7)
+        self.assertTrue(any("rises" in message for message in wide["messages"]))
+        self.assertTrue(any("openings in the top" in line for line in wide["summary"]))
+
+    def test_air_below_an_opening(self):
+        # a box of 20 × 20 × 14 cells with enclosed air (owner 1) and a hole of 6 × 6 cells in
+        # its top, above a part of 4 × 4 × 2 cells on the floor
+        from scipy import ndimage
+        owner = np.full((22, 22, 16), -1)
+        owner[1:21, 1:21, 1:15] = 0
+        owner[2:20, 2:20, 2:14] = 1
+        owner[8:14, 8:14, 14] = 1
+        owner[8:12, 8:12, 2:4] = 0
+        column, area, width, depth = sim._open_columns(owner, 1, ndimage)
+        self.assertEqual(area.tolist(), [36])
+        self.assertAlmostEqual(width[0], 6.0, delta=1.0)
+        self.assertEqual(int((column >= 0).sum()), 36 * 13 - 16 * 2)      # down to the first part
+        self.assertAlmostEqual(depth[0], 13.0 - 32.0 / 36.0)
+        self.assertEqual(int(column[:, :, :14][owner[:, :, :14] != 1].max()), -1)
+        # with a part above the hole it no longer opens to the top
+        owner[6:16, 6:16, 15] = 0
+        self.assertIsNone(sim._open_columns(owner, 1, ndimage))
+        # the flow through a round hole of 20 mm above deep, 30 K warmer air: 0.17 · √(g·D⁵·ΔT/T)
+        # (three times the exchange between two rooms of still air, Epstein 1988)
+        diameter, mean_k = 0.02, 308.0
+        flow = sim._column_flow(30.0, math.pi * diameter ** 2 / 4.0, diameter, 0.05, mean_k) / \
+            (sim.AIR_DENSITY * sim.AIR_HEAT_CAPACITY)
+        self.assertAlmostEqual(flow / math.sqrt(sim.GRAVITY * diameter ** 5 * 30.0 / mean_k), 0.167,
+                               delta=0.002)
+        # air only 5 mm deep drives less, colder air stays where it is
+        self.assertAlmostEqual(sim._column_flow(30.0, 1e-4, diameter, 0.005, mean_k) /
+                               sim._column_flow(30.0, 1e-4, diameter, 0.05, mean_k), math.sqrt(0.5))
+        self.assertEqual(float(sim._column_flow(-5.0, 1e-4, diameter, 0.05, mean_k)), 0.0)
 
     def test_air_in_a_cavity(self):
         # between a warm and a cold wall the enclosed air carries more than still air; flow
@@ -1006,6 +1045,7 @@ EXPECTED = {            # °C of the hottest body (packages: of the junction)
     "fem_heat_sink_black": 79.8,
     "fem_housing": 122.5,
     "fem_housing_open": 114.8,
+    "fem_housing_hole": 120.9,
     "fem_board": 111.1,
     "fem_cavity_side": 2.73,
     "fem_crossed_bars": 97.4,

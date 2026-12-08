@@ -5257,6 +5257,43 @@ def airfoil_coefficients(name, alpha, reynolds, plate_t=4.0, plate_camber=6.0):
     return lift, max(drag, friction), min(max(FAN_LIFT_SLOPE * (alpha - zero), -2.0), 2.0)
 
 
+def airfoil_coefficients_array(name, alpha, reynolds, plate_t=4.0, plate_camber=6.0):
+    """`airfoil_coefficients` for arrays of angles and Reynolds numbers at once (the same model):
+    (lift, drag, linear lift) arrays."""
+    m, p, t = airfoil_shape(name, plate_t, plate_camber)
+    alpha = np.asarray(alpha, dtype=float)
+    reynolds = np.maximum(np.asarray(reynolds, dtype=float), 1.0e3) * np.ones_like(alpha)
+    alpha = (alpha + math.pi) % (2.0 * math.pi) - math.pi
+    zero = airfoil_zero_lift(m, p)
+    scale = np.clip((reynolds / 5.0e5) ** 0.06, 0.8, 1.1)
+    lift_max = (0.9 + 2.0 * min(t, 0.15) + 6.0 * m) * scale
+    lift_min = -np.maximum((0.9 + 2.0 * min(t, 0.15) - 6.0 * m) * scale, 0.4)
+    linear = FAN_LIFT_SLOPE * (alpha - zero)
+    friction = 2.0 * 0.074 / reynolds ** 0.2 * (1.0 + 2.0 * t) + (0.006 if not name.startswith("naca") else 0.0)
+    growth = 0.012 * np.minimum(1.0, np.sqrt(2.0e5 / reynolds))
+    lift = linear.copy()
+    drag = friction + growth * linear ** 2
+    out = (linear < lift_min) | (linear > lift_max)
+    if np.any(out):
+        lin, lmax, lmin = linear[out], lift_max[out], lift_min[out]
+        fr, gr, al = friction[out], growth[out], alpha[out]
+        lift_stall = np.where(lin > 0, lmax, lmin)
+        sign = np.where(lin > 0, 1.0, -1.0)
+        stall = np.clip(np.abs(zero + lift_stall / FAN_LIFT_SLOPE), math.radians(3.0), math.radians(40.0))
+        angle = np.minimum(np.maximum(np.abs(al), stall), math.pi - stall)
+        drag_max = 1.9
+        drag_stall = fr + gr * lift_stall ** 2
+        a2 = (np.abs(lift_stall) - drag_max * np.sin(stall) * np.cos(stall)) * np.sin(stall) / np.cos(stall) ** 2
+        b2 = (drag_stall - drag_max * np.sin(stall) ** 2) / np.cos(stall)
+        lift[out] = sign * (drag_max / 2.0 * np.sin(2.0 * angle) + a2 * np.cos(angle) ** 2 / np.sin(angle))
+        d = drag_max * np.sin(angle) ** 2 + b2 * np.cos(angle)
+        d = np.where(angle > math.pi / 2.0, drag_max * np.sin(angle) ** 2, d)
+        drag[out] = np.maximum(d, fr)
+        linear = linear.copy()
+        linear[out] = np.clip(lin, -2.0, 2.0)
+    return lift, drag, linear
+
+
 def fan_sections(parameters):
     """Blade sections from the hub to the tip: [(radius mm, chord mm, angle rad), …] from the
     pitch law (angles at root and tip, a constant pitch, or a table "r/R c/R angle°")."""
@@ -6345,6 +6382,511 @@ def turbine_meshes(parameters, segments=96):
         vertices = np.asarray(data.vert_properties)[:, :3].astype(float)
         return vertices.tolist(), [tuple(int(i) for i in tri) for tri in np.asarray(data.tri_verts)]
     return {role: mesh(solid) for role, solid in solids.items()}
+
+
+# ── wing: a parametric wing (span, chord, taper or elliptical, sweep, dihedral, twist, winglets),
+# lift and drag by a nonlinear lifting line of horseshoe vortices ──
+WING_PLANFORMS = {"tapered": "Straight taper", "elliptic": "Elliptical"}
+WING_AIRFOILS = dict(TURBINE_AIRFOILS)
+WING_DEFAULTS = {
+    "span": 1000.0,             # mm, tip to tip (without winglets)
+    "chord_root": 200.0,        # mm
+    "planform": "tapered",
+    "taper": 0.5,               # tip chord over root chord ("tapered")
+    "sweep": 0.0,               # ° of the quarter-chord line, backwards
+    "dihedral": 0.0,            # ° upwards
+    "twist": 0.0,               # ° of the tip against the root (negative: washout, the tip nose down)
+    "airfoil": "naca2412", "plate_t": 4.0, "plate_camber": 6.0,
+    "winglet": False,
+    "winglet_height": 80.0,     # mm along the winglet
+    "winglet_cant": 15.0,       # ° the winglet leans outwards from upright
+    "winglet_taper": 0.6,       # winglet tip chord over the wing tip chord
+    "fluid": "air",
+    "speed": 15.0,              # m/s
+    "alpha": 4.0,               # ° angle of attack of the root chord
+}
+WING_PANELS = 24                # lifting-line panels per half wing (and 8 more on a winglet)
+WING_ALPHAS = (-8.0, 22.0)      # ° range of the lift curve
+
+
+def wing_parameters(data=None):
+    p = dict(WING_DEFAULTS)
+    for key, value in (data or {}).items():
+        if key in p:
+            p[key] = bool(value) if isinstance(p[key], bool) else str(value) if isinstance(p[key], str) \
+                else type(p[key])(value)
+    for key, choices in (("planform", WING_PLANFORMS), ("airfoil", WING_AIRFOILS), ("fluid", FAN_FLUIDS)):
+        if p[key] not in choices:
+            p[key] = WING_DEFAULTS[key]
+    return p
+
+
+def _wing_chord(p, share):
+    """Chord (mm) of the wing at the share 0 … 1 of the half span."""
+    if p["planform"] == "elliptic":
+        return p["chord_root"] * math.sqrt(max(1.0 - share ** 2, 0.0))
+    return p["chord_root"] * (1.0 - (1.0 - p["taper"]) * share)
+
+
+def wing_stations(parameters, panels=WING_PANELS):
+    """Stations along the right half wing (and its winglet) from the root out: [(quarter-chord
+    point (x, y, z) mm, spanwise direction (0, cos, sin), chord mm, twist rad, on winglet)].
+    x points downstream, y to the right, z up. The wing's stations are closer near the root and
+    the tip (cosine spacing)."""
+    p = wing_parameters(parameters)
+    half = p["span"] / 2.0
+    sweep, dihedral = math.radians(p["sweep"]), math.radians(p["dihedral"])
+    twist = math.radians(p["twist"])
+    root = p["chord_root"]
+    stations = []
+    for index in range(panels + 1):
+        s = half * 0.5 * (1.0 - math.cos(math.pi * index / panels))
+        share = s / half
+        chord = _wing_chord(p, share)
+        stations.append(((s * math.tan(sweep), s * math.cos(dihedral), s * math.sin(dihedral)),
+                         (0.0, math.cos(dihedral), math.sin(dihedral)), chord, twist * share, False))
+    if p["winglet"] and p["winglet_height"] > 0.0:
+        x0, y0, z0 = stations[-1][0]
+        tip = stations[-1][2]
+        top = math.radians(90.0 - p["winglet_cant"])
+        height = p["winglet_height"]
+        bend = 0.25 * height                                  # radius of the bend into the winglet
+        turn = top - dihedral
+        sign = 1.0 if turn >= 0.0 else -1.0
+        arc = bend * abs(turn)
+        straight = max(height - arc, 0.0)
+        length = arc + straight
+        count = 8
+        for index in range(1, count + 1):
+            u = length * index / count                        # path length along the winglet
+            if u <= arc and arc > 0.0:
+                angle = dihedral + turn * u / arc
+                # along a circle of radius `bend` that starts at the tip, tangent to the wing
+                y = y0 + sign * bend * (math.sin(angle) - math.sin(dihedral))
+                z = z0 - sign * bend * (math.cos(angle) - math.cos(dihedral))
+            else:
+                angle = top
+                ya = y0 + sign * bend * (math.sin(top) - math.sin(dihedral))
+                za = z0 - sign * bend * (math.cos(top) - math.cos(dihedral))
+                y, z = ya + (u - arc) * math.cos(top), za + (u - arc) * math.sin(top)
+            chord = tip * (1.0 - (1.0 - p["winglet_taper"]) * u / length)
+            stations.append(((x0 + u * math.tan(sweep), y, z), (0.0, math.cos(angle), math.sin(angle)),
+                             chord, twist, True))
+    return stations
+
+
+def wing_geometry(parameters):
+    """Checked dimensions of a wing: span, area, aspect ratio, mean chord; ValueError when they
+    do not fit."""
+    p = wing_parameters(parameters)
+    if p["span"] <= 0 or p["chord_root"] <= 0:
+        raise ValueError("Span and root chord must be positive.")
+    if not 0.05 <= p["taper"] <= 1.5:
+        raise ValueError("The taper (tip chord over root chord) must lie between 0.05 and 1.5.")
+    if not -60.0 <= p["sweep"] <= 60.0 or not -30.0 <= p["dihedral"] <= 30.0:
+        raise ValueError("Sweep must lie within ±60°, dihedral within ±30°.")
+    if not -20.0 <= p["twist"] <= 20.0:
+        raise ValueError("The twist must lie within ±20°.")
+    if p["winglet"]:
+        if p["planform"] == "elliptic":
+            raise ValueError("An elliptical wing ends in a point: it takes no winglet.")
+        if p["winglet_height"] <= 0 or not 0.1 <= p["winglet_taper"] <= 1.5 or not -45.0 <= p["winglet_cant"] <= 75.0:
+            raise ValueError("Winglet: a positive height, taper 0.1 … 1.5 and a cant within −45 … 75°.")
+    if p["speed"] <= 0:
+        raise ValueError("The speed must be positive.")
+    stations = wing_stations(p)
+    wing = [s for s in stations if not s[4]]
+    area = 0.0
+    for a, b in zip(wing, wing[1:]):
+        area += 0.5 * (a[2] + b[2]) * (b[0][1] - a[0][1]) / max(math.cos(math.radians(p["dihedral"])), 1e-9)
+    area *= 2.0
+    span = p["span"]
+    if p["planform"] == "elliptic":
+        area = math.pi / 4.0 * span * p["chord_root"]           # exact, the sum misses the round tip
+    return {"stations": stations, "area_mm2": area, "aspect": span ** 2 / area, "mean_chord": area / span,
+            "tip_chord": wing[-1][2]}
+
+
+def _wing_panels(p, stations):
+    """Horseshoe vortices from the left tip to the right tip: node points (m), and per panel the
+    control point, the bound segment, chord (m), spanwise width (m), chord and normal unit
+    vectors, and whether it lies on a winglet."""
+    import numpy as np
+    right = [(np.array(s[0]) / 1000.0, np.array(s[1]), s[2] / 1000.0, s[3], s[4]) for s in stations]
+    left = [(q * np.array([1.0, -1.0, 1.0]), t * np.array([1.0, -1.0, 1.0]), c, tw, w) for q, t, c, tw, w in right]
+    nodes = [s[0] for s in left[::-1]] + [s[0] for s in right[1:]]
+    # per panel: the mean of its two stations; the spanwise direction is that of travel (left → right)
+    ordered = left[::-1] + right[1:]
+    data = []
+    for a, b in zip(ordered, ordered[1:]):
+        travel = b[0] - a[0]
+        tangent = np.array([0.0, travel[1], travel[2]])
+        tangent /= max(np.linalg.norm(tangent), 1e-12)
+        chord_dir = np.array([1.0, 0.0, 0.0])
+        normal = np.cross(chord_dir, tangent)
+        twist = 0.5 * (a[3] + b[3])
+        chord_vec = math.cos(twist) * chord_dir - math.sin(twist) * normal
+        normal_vec = math.sin(twist) * chord_dir + math.cos(twist) * normal
+        chord = 0.5 * (a[2] + b[2])
+        mid = 0.5 * (a[0] + b[0])
+        if not (a[4] or b[4]):
+            # on the wing the stations follow a cosine: the control point sits in the middle of the
+            # panel's angle (Phillips and Snyder), with the exact chord there
+            half = p["span"] / 2000.0
+            sa, sb = math.hypot(a[0][1], a[0][2]), math.hypot(b[0][1], b[0][2])
+            ta = math.acos(min(max(1.0 - 2.0 * sa / half, -1.0), 1.0))
+            tb = math.acos(min(max(1.0 - 2.0 * sb / half, -1.0), 1.0))
+            sm = half * 0.5 * (1.0 - math.cos(0.5 * (ta + tb)))
+            share = (sm - sa) / (sb - sa) if abs(sb - sa) > 1e-15 else 0.5
+            mid = a[0] + share * (b[0] - a[0])
+            chord = _wing_chord(p, min(sm / half, 1.0)) / 1000.0
+        data.append({"a": a[0], "b": b[0], "mid": mid, "chord": chord,
+                     "width": float(abs(np.dot(travel, tangent))), "tangent": tangent,
+                     "chord_vec": chord_vec, "normal": normal_vec, "winglet": bool(a[4] or b[4])})
+    return np.array(nodes), data
+
+
+def _horseshoe_matrix(data, stream):
+    """Velocity (per unit circulation) that each horseshoe vortex j induces at the control point
+    of panel i: array (i, j, 3) (Phillips and Snyder's form; the trailing legs run downstream
+    along the free stream)."""
+    import numpy as np
+    P = np.array([d["mid"] for d in data])[:, None, :]
+    A = np.array([d["a"] for d in data])[None, :, :]
+    B = np.array([d["b"] for d in data])[None, :, :]
+    r1, r2 = P - A, P - B
+    n1, n2 = np.linalg.norm(r1, axis=2), np.linalg.norm(r2, axis=2)
+    u = np.asarray(stream)[None, None, :]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        leg2 = np.cross(u, r2) / (n2 * (n2 - np.sum(u * r2, axis=2)))[..., None]
+        leg1 = np.cross(u, r1) / (n1 * (n1 - np.sum(u * r1, axis=2)))[..., None]
+        cross = np.cross(r1, r2)
+        bound = (n1 + n2)[..., None] * cross / (n1 * n2 * (n1 * n2 + np.sum(r1 * r2, axis=2)))[..., None]
+    small = np.linalg.norm(cross, axis=2) < 1e-9 * n1 * n2
+    bound[small] = 0.0
+    leg1 = np.nan_to_num(leg1, nan=0.0, posinf=0.0, neginf=0.0)
+    leg2 = np.nan_to_num(leg2, nan=0.0, posinf=0.0, neginf=0.0)
+    return (leg2 + bound - leg1) / (4.0 * math.pi)
+
+
+def wing_solve(parameters, alpha=None, speed=None, start=None, section_slope=None):
+    """Lift and drag of the wing at the angle of attack `alpha` (°, of the root chord) by the
+    nonlinear lifting line: each panel's lift from Kutta and Joukowski equals the airfoil's lift
+    at its local angle of attack, the downwash of all horseshoe vortices included. Induced drag
+    from the forces on the bound vortices, profile drag from the airfoil model.
+    `section_slope` (per radian) replaces the airfoil model by a straight, drag-free lift line
+    (for checks against theory). Returns {"cl", "cd", "cdi", "cdp", "lift_n", "drag_n",
+    "efficiency" (span efficiency e), "ld", "stalled" (share of the span), "stall_where",
+    "reynolds", "sections": [(y mm, local lift coefficient, stalled)], "circulation",
+    "converged"}."""
+    import numpy as np
+
+    def cross(u, v):                                   # rows of 3-vectors (faster than np.cross here)
+        return np.stack([u[:, 1] * v[:, 2] - u[:, 2] * v[:, 1], u[:, 2] * v[:, 0] - u[:, 0] * v[:, 2],
+                         u[:, 0] * v[:, 1] - u[:, 1] * v[:, 0]], axis=1)
+    p = wing_parameters(parameters)
+    g = wing_geometry(p)
+    alpha_deg = p["alpha"] if alpha is None else float(alpha)
+    velocity = p["speed"] if speed is None else float(speed)
+    _label, rho, mu = FAN_FLUIDS[p["fluid"]]
+    a = math.radians(alpha_deg)
+    stream = np.array([math.cos(a), 0.0, math.sin(a)])
+    nodes, data = _wing_panels(p, g["stations"])
+    count = len(data)
+    influence = _horseshoe_matrix(data, stream)
+    dl = np.array([d["b"] - d["a"] for d in data])
+    chord = np.array([d["chord"] for d in data])
+    width = np.array([d["width"] for d in data])
+    chord_vec = np.array([d["chord_vec"] for d in data])
+    normal = np.array([d["normal"] for d in data])
+    m, pos, _t = airfoil_shape(p["airfoil"], p["plate_t"], p["plate_camber"])
+    zero = airfoil_zero_lift(m, pos)
+
+    def polar(angle, reynolds):
+        if section_slope is not None:
+            return section_slope * (angle - zero), 0.0 * angle, section_slope * (angle - zero)
+        return airfoil_coefficients_array(p["airfoil"], angle, reynolds, p["plate_t"], p["plate_camber"])
+
+    def state(gamma):
+        local = velocity * stream[None, :] + np.einsum("ijk,j->ik", influence, gamma)
+        attack = np.arctan2(np.sum(local * normal, axis=1), np.sum(local * chord_vec, axis=1))
+        planar = local - np.sum(local * np.array([d["tangent"] for d in data]), axis=1)[:, None] * \
+            np.array([d["tangent"] for d in data])
+        speed2 = np.sum(planar ** 2, axis=1)
+        reynolds = rho * np.sqrt(speed2) * chord / mu
+        return local, attack, speed2, reynolds
+
+    tangent = np.array([d["tangent"] for d in data])
+    cross_len = None
+    down = np.einsum("ijk,ik->ij", influence, normal)          # normal wash at i per unit circulation at j
+
+    def residual(gamma, slope=False):
+        local, attack, speed2, reynolds = state(gamma)
+        lift = polar(attack, reynolds)[0]
+        r = np.linalg.norm(cross(local, dl), axis=1) * gamma - 0.5 * speed2 * chord * width * lift
+        if not slope:
+            return r
+        # the slope of each section's lift (for the Newton step)
+        steep = (polar(attack + 1e-4, reynolds)[0] - lift) / 1e-4
+        return r, local, speed2, steep, attack
+
+    # start: the straight lift line with small angles (a linear system)
+    if start is not None and len(start) == count:
+        gamma = np.array(start, dtype=float)
+    else:
+        slope = FAN_LIFT_SLOPE if section_slope is None else section_slope
+        geometric = np.arctan2(velocity * stream @ normal.T, velocity * stream @ chord_vec.T)
+        matrix = np.diag(velocity * np.linalg.norm(np.cross(stream[None, :], dl), axis=1)) - \
+            0.5 * velocity * (chord * width * slope)[:, None] * down
+        gamma = np.linalg.solve(matrix, 0.5 * velocity ** 2 * chord * width * slope * (geometric - zero))
+    converged = False
+    scale = max(float(np.max(np.abs(0.5 * velocity ** 2 * chord * width))), 1e-12)
+    reference = 0.5 * velocity * float(np.max(chord))          # circulation of a section at lift coefficient 1
+    bound = 3.0 * reference                                    # no section lifts more than CL 3
+    gamma = np.clip(gamma, -bound, bound)
+    best, best_error = gamma.copy(), float("inf")
+    for _ in range(80):
+        r, local, speed2, steep, attack = residual(gamma, slope=True)
+        error = float(np.max(np.abs(r)))
+        if error < best_error:
+            best, best_error = gamma.copy(), error
+        if error < 1e-8 * scale:
+            converged = True
+            break
+        # Newton with the main terms of the Jacobian: the Kutta-Joukowski side and the change of each
+        # section's angle of attack with the downwash of all vortices
+        size = np.linalg.norm(local, axis=1)
+        along = np.sum(local * chord_vec, axis=1)
+        turn = along / np.maximum(along ** 2 + np.sum(local * normal, axis=1) ** 2, 1e-12)
+        jac = np.diag(np.linalg.norm(cross(local, dl), axis=1)) - \
+            (0.5 * speed2 * chord * width * steep * turn)[:, None] * down
+        try:
+            change = np.linalg.solve(jac, -r)
+        except np.linalg.LinAlgError:
+            break
+        # damped: never more than a fifth of a reference circulation at once (past the stall)
+        limit = 0.2 * max(float(np.max(np.abs(gamma))), reference)
+        largest = float(np.max(np.abs(change)))
+        gamma = np.clip(gamma + change * min(1.0, limit / largest if largest > 0 else 1.0), -bound, bound)
+    if not converged:
+        # past the stall Newton's step can wander: settle by small steps towards each section's own
+        # lift, from the best state found, and keep the best
+        gamma = best.copy()
+        for _ in range(120):
+            local, attack, speed2, reynolds = state(gamma)
+            target = 0.5 * speed2 * chord * width * polar(attack, reynolds)[0] / \
+                np.maximum(np.linalg.norm(cross(local, dl), axis=1), 1e-12)
+            gamma = np.clip(gamma + 0.1 * (target - gamma), -bound, bound)
+            error = float(np.max(np.abs(residual(gamma))))
+            if error < best_error:
+                best, best_error = gamma.copy(), error
+            if error < 1e-6 * scale:
+                converged = True
+                break
+        gamma = best
+    local, attack, speed2, reynolds = state(gamma)
+    lift_c, drag_c, linear = polar(attack, reynolds)
+    force = rho * gamma[:, None] * cross(local, dl)
+    unit = local / np.linalg.norm(local, axis=1)[:, None]
+    profile = (0.5 * rho * speed2 * chord * width * drag_c)[:, None] * unit
+    lift_dir = np.array([-math.sin(a), 0.0, math.cos(a)])
+    drag_dir = stream
+    q = 0.5 * rho * velocity ** 2
+    area = g["area_mm2"] / 1e6
+    lift = float(np.sum(force @ lift_dir) + np.sum(profile @ lift_dir))
+    # induced drag in the Trefftz plane far behind the wing: the trailing vortices (one from each
+    # node, of the difference of the circulations beside it) and the normal wash they cause there
+    side = np.array([0.0, 1.0, 0.0])
+    plane = np.stack([nodes @ side, nodes @ lift_dir], axis=1)
+    strength = np.diff(np.concatenate([[0.0], gamma, [0.0]]))           # node k: Γ(k) − Γ(k−1)
+    middle = np.stack([np.array([d["mid"] for d in data]) @ side, np.array([d["mid"] for d in data]) @ lift_dir], axis=1)
+    offset = middle[:, None, :] - plane[None, :, :]
+    distance2 = np.maximum(np.sum(offset ** 2, axis=2), 1e-18)
+    # a trailing vortex turning like the circulation step that sheds it
+    wash = np.stack([offset[..., 1], -offset[..., 0]], axis=2) * (-strength / (2.0 * math.pi))[None, :, None] / distance2[..., None]
+    wash = wash.sum(axis=1)
+    planar_normal = np.stack([np.cross(np.array([1.0, 0.0, 0.0]), d["tangent"]) for d in data])
+    normal2 = np.stack([planar_normal @ side, planar_normal @ lift_dir], axis=1)
+    widths = np.linalg.norm(np.diff(plane, axis=0), axis=1)
+    induced = float(0.5 * rho * np.sum(gamma * np.sum(wash * normal2, axis=1) * widths))
+    profile_drag = float(np.sum(profile @ drag_dir))
+    cl, cdi, cdp = lift / (q * area), induced / (q * area), profile_drag / (q * area)
+    stalled_flags = (linear > 0) & (lift_c < 0.95 * linear) if section_slope is None else np.zeros(count, bool)
+    wing_mask = np.array([not d["winglet"] for d in data])
+    span = p["span"] / 1000.0
+    stalled = float(np.sum(width[stalled_flags & wing_mask])) / span
+    where = ""
+    if np.any(stalled_flags & wing_mask):
+        ys = np.abs(np.array([d["mid"][1] for d in data]))[stalled_flags & wing_mask]
+        where = "tips" if float(np.mean(ys)) > 0.6 * span / 2.0 else "root" if float(np.mean(ys)) < 0.35 * span / 2.0 \
+            else "middle of each half"
+    sections = [(float(d["mid"][1] * 1000.0), float(c), bool(s)) for d, c, s in zip(data, lift_c, stalled_flags)]
+    return {"alpha": alpha_deg, "speed": velocity, "cl": cl, "cd": cdi + cdp, "cdi": cdi, "cdp": cdp,
+            "lift_n": lift, "drag_n": induced + profile_drag, "ld": cl / (cdi + cdp) if cdi + cdp > 0 else 0.0,
+            "efficiency": cl ** 2 / (math.pi * g["aspect"] * cdi) if cdi > 1e-12 else 0.0,
+            "stalled": stalled, "stall_where": where,
+            "reynolds": float(np.median(reynolds[wing_mask])), "sections": sections,
+            "circulation": gamma.tolist(), "converged": converged, "density": rho,
+            "area_m2": area, "aspect": g["aspect"]}
+
+
+def wing_polar(parameters, step=1.0, results=None):
+    """[[alpha °, CL, CD, converged], …] over WING_ALPHAS, each point started from the one before;
+    the full results are appended to the list `results` if one is given."""
+    p = wing_parameters(parameters)
+    rows, start = [], None
+    low, high = WING_ALPHAS
+    count = int(round((high - low) / step))
+    for index in range(count + 1):
+        alpha = low + step * index
+        result = wing_solve(p, alpha=alpha, start=start)
+        start = result["circulation"] if result["converged"] else None
+        rows.append([alpha, round(result["cl"], 6), round(result["cd"], 6), result["converged"]])
+        if results is not None:
+            results.append(result)
+    return rows
+
+
+def wing_design(parameters):
+    """Geometry, working point, lift curve, stall and warnings of a wing."""
+    p = wing_parameters(parameters)
+    g = wing_geometry(p)
+    results = []
+    rows = wing_polar(p, results=results)
+    point = wing_solve(p)
+    good = [row for row in rows if row[3]]
+    best = max(good, key=lambda row: row[1]) if good else rows[0]
+    # the lift slope from two small angles
+    low, high = wing_solve(p, alpha=0.0), wing_solve(p, alpha=4.0)
+    slope = (high["cl"] - low["cl"]) / math.radians(4.0)
+    zero_alpha = -low["cl"] / slope if slope else 0.0
+    best_ld = max(good, key=lambda row: row[1] / row[2] if row[2] > 0 else 0.0) if good else rows[0]
+    design = {"parameters": p, "geometry": g, "point": point, "curve": [[row[0], row[1]] for row in rows],
+              "polar": rows, "cl_max": best[1], "stall_alpha": best[0], "slope": slope,
+              "zero_alpha": math.degrees(zero_alpha), "best_ld": best_ld[1] / best_ld[2] if best_ld[2] else 0.0,
+              "best_ld_alpha": best_ld[0]}
+    warnings = []
+    if point["stalled"] > 0.0:
+        where = f" (it starts at the {point['stall_where']})" if point["stall_where"] else ""
+        warnings.append(f"{point['stalled'] * 100.0:.0f} % of the span is stalled at {point['alpha']:g}°"
+                        f"{where}: lift falls, drag rises and the wing may drop. The lift is greatest near "
+                        f"{best[0]:g}°.")
+    elif point["alpha"] > best[0] - 3.0:
+        warnings.append(f"Within {best[0] - point['alpha']:.0f}° of the stall (greatest lift near {best[0]:g}°).")
+    first = next((row for row, result in zip(rows, results) if row[0] >= -2.0 and result["stalled"] > 0.0), None)
+    if first is not None and point["stalled"] == 0.0:
+        stall = results[rows.index(first)]
+        if stall["stall_where"] == "tips":
+            warnings.append(f"The stall starts at the tips (from about {first[0]:g}°): ailerons there lose "
+                            "effect first. Washout (negative twist) or less taper and sweep help.")
+    if not point["converged"]:
+        warnings.append("Far past the stall the lifting line found no settled solution: the numbers there "
+                        "are rough.")
+    if point["reynolds"] < 5.0e4:
+        warnings.append(f"Chord Reynolds number {point['reynolds']:.2g}: small and slow, the airfoil model "
+                        "is hardly meaningful; thin cambered plates work best here.")
+    if abs(p["sweep"]) > 25.0:
+        warnings.append("Strong sweep: the lifting line gives only a rough lift and stall for it.")
+    if p["fluid"] == "air" and p["speed"] > 0.3 * 343.0:
+        warnings.append("Above Mach 0.3 compressibility is not in the estimate.")
+    design["warnings"] = warnings
+    design["stall_first"] = first[0] if first else None
+    return design
+
+
+def wing_text(design):
+    p, g, point = design["parameters"], design["geometry"], design["point"]
+    fluid = FAN_FLUIDS[p["fluid"]][0]
+    shape = WING_PLANFORMS[p["planform"]] + (f", taper {p['taper']:g}" if p["planform"] == "tapered" else "")
+    extras = []
+    if p["sweep"]:
+        extras.append(f"sweep {p['sweep']:g}°")
+    if p["dihedral"]:
+        extras.append(f"dihedral {p['dihedral']:g}°")
+    if p["twist"]:
+        extras.append(f"twist {p['twist']:g}°")
+    if p["winglet"]:
+        extras.append(f"winglets {p['winglet_height']:g} mm")
+    return [
+        f"Wing: span {p['span']:g} mm, root chord {p['chord_root']:g} mm, {shape}, {WING_AIRFOILS[p['airfoil']]}"
+        + (", " + ", ".join(extras) if extras else ""),
+        f"Area {g['area_mm2'] / 1e6:.4g} m², aspect ratio {g['aspect']:.3g}, mean chord {g['mean_chord']:.3g} mm",
+        f"At {point['alpha']:g}° and {point['speed']:g} m/s: lift {point['lift_n']:.3g} N, drag {point['drag_n']:.3g} N "
+        f"(L/D {point['ld']:.3g})",
+        f"CL {point['cl']:.3f}, CD {point['cd']:.4f} = induced {point['cdi']:.4f} + profile {point['cdp']:.4f}; "
+        f"span efficiency e {point['efficiency']:.3f}",
+        f"Lift slope {design['slope']:.3g} per rad ({design['slope'] * math.pi / 180.0:.3g} per °), zero lift at "
+        f"{design['zero_alpha']:.2g}°, greatest CL {design['cl_max']:.3g} near {design['stall_alpha']:g}°, "
+        f"best L/D {design['best_ld']:.3g} at {design['best_ld_alpha']:g}°",
+        f"Chord Reynolds number {point['reynolds']:.2g}; {fluid}",
+    ]
+
+
+def wing_data(parameters):
+    design = wing_design(parameters)
+    point = design["point"]
+    return dict(design["parameters"], curve=design["curve"], polar=[row[:3] for row in design["polar"]],
+                cl=point["cl"], cd=point["cd"], lift_n=point["lift_n"], drag_n=point["drag_n"],
+                area_m2=point["area_m2"], aspect=point["aspect"], cl_max=design["cl_max"],
+                stall_alpha=design["stall_alpha"], slope=design["slope"], zero_alpha=design["zero_alpha"])
+
+
+def _loft_rings(rings, count):
+    """A closed solid through rings of points (each the upper side of an airfoil from the
+    leading to the trailing edge, then back along the lower side; `count` points per side)."""
+    import manifold3d as m3
+    vertices, triangles = [], []
+    for ring in rings:
+        vertices += [tuple(map(float, point)) for point in ring]
+    size = 2 * count - 2
+    for station in range(len(rings) - 1):
+        a, b = station * size, (station + 1) * size
+        for i in range(size):
+            j = (i + 1) % size
+            triangles += [(a + i, b + i, b + j), (a + i, b + j, a + j)]
+    for station, flip in ((0, False), (len(rings) - 1, True)):
+        base = station * size
+        for i in range(count - 1):
+            corners = [base + i, base + i + 1, base + (size - i - 1) % size, base + (size - i) % size]
+            for tri in ((corners[0], corners[1], corners[2]), (corners[0], corners[2], corners[3])):
+                if len(set(tri)) == 3:
+                    triangles.append((tri[0], tri[2], tri[1]) if flip else tri)
+    solid = m3.Manifold(m3.Mesh(np.asarray(vertices, np.float32), np.asarray(triangles, np.uint32)))
+    if solid.is_empty() or solid.volume() < 0:
+        solid = m3.Manifold(m3.Mesh(np.asarray(vertices, np.float32), np.asarray(triangles, np.uint32)[:, ::-1].copy()))
+    if solid.is_empty():
+        raise ValueError("The wing could not be built from these sections.")
+    return solid
+
+
+def wing_meshes(parameters):
+    """The wing as one solid: the quarter-chord point of the root at the origin, x downstream,
+    y along the right half, z up. {"wing": (vertices, triangles)}."""
+    p = wing_parameters(parameters)
+    g = wing_geometry(p)
+    upper, lower = airfoil_outline(p["airfoil"], 20, p["plate_t"], p["plate_camber"])
+    profile = upper + lower[-2:0:-1]
+    stations = list(g["stations"])
+    # the root reaches a little across the middle so that the halves overlap and join
+    q0, t0, c0, tw0, _w = stations[0]
+    overlap = 0.01 * p["chord_root"]
+    stations.insert(0, ((q0[0] - overlap * t0[0], q0[1] - overlap * t0[1], q0[2] - overlap * t0[2]), t0, c0, tw0, False))
+    floor = 0.03 * p["chord_root"]
+    rings = []
+    for q, t, chord, twist, _w in stations:
+        chord = max(chord, floor)
+        tangent = np.array(t, float)
+        along = np.array([1.0, 0.0, 0.0])
+        normal = np.cross(along, tangent)
+        chord_vec = math.cos(twist) * along - math.sin(twist) * normal
+        normal_vec = math.sin(twist) * along + math.cos(twist) * normal
+        lead = np.array(q, float) - 0.25 * chord * chord_vec
+        rings.append([lead + x * chord * chord_vec + y * chord * normal_vec for x, y in profile])
+    half = _loft_rings(rings, len(upper))
+    wing = half + half.mirror([0.0, 1.0, 0.0])
+    data = wing.to_mesh()
+    vertices = np.asarray(data.vert_properties)[:, :3].astype(float)
+    return {"wing": (vertices.tolist(), [tuple(int(i) for i in tri) for tri in np.asarray(data.tri_verts)])}
 
 
 # ── pump: hollow housing, lid with smooth round intake, bladed impeller and an optional motor
@@ -34135,11 +34677,12 @@ class FanCurvePlot(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setMinimumSize(360, 190)
-        self._rows, self._point, self._labels, self._limit = None, None, ("", ""), None
+        self._rows, self._point, self._labels, self._limit, self._signed = None, None, ("", ""), None, False
 
-    def set_curve(self, rows, point=None, labels=("flow m³/h", "pressure Pa"), limit=None):
-        """`limit`: (value, text) drawn as a dashed line across the plot."""
-        self._rows, self._point, self._labels, self._limit = rows, point, labels, limit
+    def set_curve(self, rows, point=None, labels=("flow m³/h", "pressure Pa"), limit=None, signed=False):
+        """`limit`: (value, text) drawn as a dashed line across the plot; `signed`: the axes reach
+        below zero where the curve does (a lift curve), with the zero lines drawn."""
+        self._rows, self._point, self._labels, self._limit, self._signed = rows, point, labels, limit, signed
         self.update()
 
     def paintEvent(self, _event):
@@ -34151,11 +34694,14 @@ class FanCurvePlot(QWidget):
         left, top, right, bottom = 52, 10, self.width() - 12, self.height() - 26
         xs, ys = [row[0] for row in self._rows], [row[1] for row in self._rows]
         high_x, high_y = max(max(xs), 1e-9), max(max(ys), 1e-9) * 1.1
+        low_x = min(min(xs), 0.0) if self._signed else 0.0
+        low_y = min(min(ys), 0.0) * 1.1 if self._signed else 0.0
         if self._limit is not None:
             high_y = max(high_y, self._limit[0] * 1.08)
 
         def point(x, y):
-            return QPointF(left + x / high_x * (right - left), bottom - max(y, 0.0) / high_y * (bottom - top))
+            return QPointF(left + (x - low_x) / (high_x - low_x) * (right - left),
+                           bottom - (max(y, low_y) - low_y) / (high_y - low_y) * (bottom - top))
         painter.setPen(QPen(QColor(90, 96, 106), 1))
         painter.drawRect(left, top, right - left, bottom - top)
         painter.setPen(QColor(170, 178, 189))
@@ -34163,9 +34709,16 @@ class FanCurvePlot(QWidget):
         for share in (0.0, 0.5, 1.0):
             y = bottom - share * (bottom - top)
             painter.drawText(QRectF(0, y - 8, left - 5, 16), Qt.AlignRight | Qt.AlignVCenter,
-                             f"{share * high_y:.3g}")
+                             f"{low_y + share * (high_y - low_y):.3g}")
             painter.drawText(QRectF(left + share * (right - left) - 30, bottom + 3, 60, 16),
-                             Qt.AlignCenter, f"{share * high_x:.3g}")
+                             Qt.AlignCenter, f"{low_x + share * (high_x - low_x):.3g}")
+        if self._signed:
+            painter.setPen(QPen(QColor(90, 96, 106), 1, Qt.DotLine))
+            if low_y < 0.0:
+                painter.drawLine(point(low_x, 0.0), point(high_x, 0.0))
+            if low_x < 0.0:
+                painter.drawLine(point(0.0, low_y), point(0.0, high_y))
+            painter.setPen(QColor(170, 178, 189))
         painter.drawText(QRectF(left, bottom - 16, right - left - 4, 14), Qt.AlignRight, self._labels[0])
         painter.drawText(QRectF(left + 4, top + 2, 160, 14), Qt.AlignLeft, self._labels[1])
         if self._limit is not None:
@@ -34572,6 +35125,141 @@ class TurbineDialog(QDialog):
             self.curve.set_curve([[row[0], row[2]] for row in design["curve"]],
                                  (point["flow"] * 3600.0, max(point["power_w"], 0.0)), ("flow m³/h", "power W"))
         self.info.setText("\n".join(turbine_text(design) + [""] +
+                                    [f"⚠ {text}" for text in design["warnings"]]).rstrip())
+
+
+class WingDialog(QDialog):
+    """Wing tool: a wing from span, chord, taper, sweep, dihedral, twist, airfoil and winglets,
+    with its lift curve, drag and stall from the lifting line."""
+
+    def __init__(self, parent, parameters=None):
+        super().__init__(parent)
+        self.setWindowTitle("Wing")
+        p = wing_parameters(parameters)
+        layout = QHBoxLayout(self)
+        left = QVBoxLayout()
+        layout.addLayout(left)
+        self.form = form = QFormLayout()
+        left.addLayout(form)
+        left.addStretch(1)
+        self._inputs = {}
+
+        def spin(key, low, high, suffix, step, decimals=2, tip=None):
+            box = QDoubleSpinBox()
+            box.setRange(low, high); box.setDecimals(decimals); box.setSingleStep(step)
+            box.setSuffix(suffix); box.setValue(p[key]); box.setKeyboardTracking(False)
+            if tip:
+                box.setToolTip(tip)
+            box.valueChanged.connect(self._update)
+            self._inputs[key] = box
+            return box
+
+        def combo(key, items):
+            box = QComboBox()
+            for name, text in items:
+                box.addItem(text, name)
+            box.setCurrentIndex(max(0, box.findData(p[key])))
+            box.currentIndexChanged.connect(self._update)
+            self._inputs[key] = box
+            return box
+
+        def check(key, text, tip=None):
+            box = QCheckBox(text)
+            box.setChecked(bool(p[key]))
+            if tip:
+                box.setToolTip(tip)
+            box.toggled.connect(self._update)
+            self._inputs[key] = box
+            return box
+        form.addRow("Span:", spin("span", 20.0, 100000.0, " mm", 10.0, tip="Tip to tip, without winglets"))
+        form.addRow("Root chord:", spin("chord_root", 5.0, 20000.0, " mm", 5.0))
+        form.addRow("Planform:", combo("planform", WING_PLANFORMS.items()))
+        form.addRow("Taper:", spin("taper", 0.05, 1.5, "", 0.05, 2,
+                                   tip="Tip chord over root chord: 1 = rectangular; about 0.4 gives nearly "
+                                       "the low induced drag of an elliptical wing"))
+        form.addRow("Sweep:", spin("sweep", -60.0, 60.0, " °", 1.0, 1, tip="Of the quarter-chord line, backwards"))
+        form.addRow("Dihedral:", spin("dihedral", -30.0, 30.0, " °", 1.0, 1, tip="Each half tilted upwards"))
+        form.addRow("Twist:", spin("twist", -20.0, 20.0, " °", 0.5, 1,
+                                   tip="Of the tip against the root; negative (washout, the tip nose down) "
+                                       "makes the stall start at the root, so the ailerons keep working"))
+        form.addRow("Airfoil:", combo("airfoil", WING_AIRFOILS.items()))
+        form.addRow("Plate thickness:", spin("plate_t", 1.0, 20.0, " % of chord", 0.5, 1))
+        form.addRow("Plate camber:", spin("plate_camber", 0.0, 15.0, " % of chord", 0.5, 1))
+        form.addRow("", check("winglet", "Winglets", "Turned-up wing tips: less induced drag"))
+        form.addRow("Winglet height:", spin("winglet_height", 1.0, 20000.0, " mm", 5.0, tip="Along the winglet"))
+        form.addRow("Winglet cant:", spin("winglet_cant", -45.0, 75.0, " °", 1.0, 1,
+                                          tip="Lean outwards from upright"))
+        form.addRow("Winglet taper:", spin("winglet_taper", 0.1, 1.5, "", 0.05, 2,
+                                           tip="Winglet tip chord over the wing's tip chord"))
+        form.addRow(QLabel("<b>Working point</b>"))
+        form.addRow("Speed:", spin("speed", 0.1, 300.0, " m/s", 1.0, 1))
+        form.addRow("Angle of attack:", spin("alpha", -10.0, 25.0, " °", 0.5, 1, tip="Of the root chord to the flow"))
+        form.addRow("Fluid:", combo("fluid", [(key, item[0]) for key, item in FAN_FLUIDS.items()]))
+        right = QVBoxLayout()
+        layout.addLayout(right, 1)
+        self.curve = FanCurvePlot()
+        right.addWidget(self.curve)
+        self.info = QLabel()
+        self.info.setTextFormat(Qt.PlainText)
+        self.info.setWordWrap(True)
+        self.info.setMinimumWidth(480)
+        self.info.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        right.addWidget(self.info, 1)
+        note = QLabel("Lifting line with horseshoe vortices along the quarter-chord line and a simple model "
+                      "of the airfoil's lift and drag: induced drag and lift slope agree with theory, the "
+                      "profile drag and the stall are estimates (10–20 %, the stall rougher). A body, tail "
+                      "or propeller wash is not included; strong sweep is rough.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color:#aab2bd;")
+        right.addWidget(note)
+        self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.buttons.button(QDialogButtonBox.Ok).setText("Insert")
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        right.addWidget(self.buttons)
+        _style_dialog_widgets(self)
+        self._update()
+
+    def parameters(self):
+        data = {}
+        for key, box in self._inputs.items():
+            data[key] = box.currentData() if isinstance(box, QComboBox) else box.isChecked() \
+                if isinstance(box, QCheckBox) else box.value()
+        return wing_parameters(data)
+
+    def _show_rows(self, p):
+        hidden = set()
+        if p["airfoil"] not in ("arc", "flat"):
+            hidden |= {"plate_t", "plate_camber"}
+        if p["airfoil"] == "flat":
+            hidden.add("plate_camber")
+        if p["planform"] != "tapered":
+            hidden |= {"taper", "winglet", "winglet_height", "winglet_cant", "winglet_taper"}
+        if not p["winglet"]:
+            hidden |= {"winglet_height", "winglet_cant", "winglet_taper"}
+        for key, box in self._inputs.items():
+            box.setVisible(key not in hidden)
+            label = self.form.labelForField(box)
+            if label is not None:
+                label.setVisible(key not in hidden)
+
+    def _update(self, *_):
+        p = self.parameters()
+        self._show_rows(p)
+        if p["planform"] != "tapered":
+            p["winglet"] = False
+        try:
+            design = wing_design(p)
+        except ValueError as ex:
+            self.info.setText(f"⚠ {ex}")
+            self.curve.set_curve(None)
+            self.buttons.button(QDialogButtonBox.Ok).setEnabled(False)
+            return
+        self.buttons.button(QDialogButtonBox.Ok).setEnabled(True)
+        point = design["point"]
+        self.curve.set_curve(design["curve"], (point["alpha"], point["cl"]),
+                             ("angle of attack °", "lift coefficient CL"), signed=True)
+        self.info.setText("\n".join(wing_text(design) + [""] +
                                     [f"⚠ {text}" for text in design["warnings"]]).rstrip())
 
 
@@ -43380,6 +44068,10 @@ class MainWindow(QMainWindow):
                                            "shafts: flow from the displacement and the speed, leak "
                                            "through the clearances, torque and power; its curve can "
                                            "drive a Coolant channel in a Thermal study")
+        self.act_wing=QAction(QIcon(os.path.join(icon_dir, "wing.png")),
+                             "Wing", self, triggered=self._create_wing,
+                             toolTip="Wing - Span, chord, taper, sweep, dihedral, twist, airfoil and "
+                                     "winglets: lift curve, drag and stall by the lifting line")
         self.act_turbine=QAction(QIcon(os.path.join(icon_dir, "turbine.png")),
                              "Turbine", self, triggered=self._create_turbine,
                              toolTip="Turbine - Wind turbine rotor or Kaplan-type water runner from blade "
@@ -43431,7 +44123,7 @@ class MainWindow(QMainWindow):
         self.act_measure=QAction(QIcon(os.path.join(icon_dir, "measurement.png")), "Measurement", self,
                                  checkable=True,toggled=self._set_measure_mode,
                                  toolTip="Measurement — Click edges and corners to measure")
-        tb2.addAction(self.act_gear); tb2.addAction(self.act_thread); tb2.addAction(self.act_pump); tb2.addAction(self.act_gear_pump); tb2.addAction(self.act_fan); tb2.addAction(self.act_turbine)
+        tb2.addAction(self.act_gear); tb2.addAction(self.act_thread); tb2.addAction(self.act_pump); tb2.addAction(self.act_gear_pump); tb2.addAction(self.act_fan); tb2.addAction(self.act_turbine); tb2.addAction(self.act_wing)
         tb2.addAction(self.act_bearing); tb2.addAction(self.act_spring); tb2.addAction(self.act_fastener); tb2.addAction(self.act_magnet)
         tb2.addAction(self.act_measure)
         tb2.addSeparator()
@@ -46833,6 +47525,49 @@ class MainWindow(QMainWindow):
         else:
             self._st(f"{title} {number}: {data['power_w']:.3g} W at {data['head']:g} m head, "
                      f"{data['flow_m3h']:.3g} m³/h, efficiency {data['efficiency'] * 100.0:.0f} %")
+
+    def _create_wing(self, _checked=False):
+        """Wing tool: the wing as one part, the quarter-chord point of its root at the origin, x
+        downstream, the span along y, z up. It carries the wing's data ("wing")."""
+        if self._busy():
+            return
+        dialog = WingDialog(self, getattr(self, "_last_wing", None))
+        if dialog.exec_() != QDialog.Accepted:
+            return
+        parameters = dialog.parameters()
+        if parameters["planform"] != "tapered":
+            parameters["winglet"] = False
+        try:
+            data = wing_data(parameters)
+            meshes = wing_meshes(parameters)
+        except Exception as ex:                       # (manifold3d missing or failing)
+            QMessageBox.critical(self, "Wing", f"The wing could not be built:\n{ex}")
+            return
+        self._last_wing = parameters
+        names = {o["name"] for o in self.state["objects"]}
+        number = 1
+        while f"Wing {number}" in names:
+            number += 1
+        vertices, triangles = meshes["wing"]
+        entry = {
+            "type": "imported", "name": f"Wing {number}", "tree_item": None, "parent": None,
+            "visible": True, "opacity": 1.0, "color": (0.85, 0.87, 0.90),
+            "position": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0],
+            "mesh_vertices": vertices, "triangles": triangles,
+            "faces": _mesh_face_records([], triangles),
+            "mesh_faces": [], "source_format": "wing", "fixed_position": False,
+            "solid": (list(vertices), triangles),
+            "material": "ABS",
+            "wing": dict(data, set=f"Wing {number}"),
+        }
+        self._cache_normals(entry)
+        self.state["objects"].append(entry)
+        self.state["selected"] = entry
+        self._rebuild_tree()
+        self._mark_dirty()
+        self.view3d.update()
+        self._st(f"Wing {number}: lift {data['lift_n']:.3g} N, drag {data['drag_n']:.3g} N at {data['alpha']:g}° "
+                 f"and {data['speed']:g} m/s · Simulation: wind tunnel in an Airflow study")
 
     def _fastener_target(self):
         """The hole the Fastener tool places into: from the selected face of a solid (a hole
@@ -55401,6 +56136,11 @@ class MainWindow(QMainWindow):
                                         set=od["fan"].get("set", ""))
                     except ValueError:
                         pass
+                if isinstance(od.get("wing"), dict):
+                    try:
+                        e["wing"] = dict(wing_data(od["wing"]), set=od["wing"].get("set", ""))
+                    except ValueError:
+                        pass
                 if isinstance(od.get("turbine"), dict):
                     try:
                         e["turbine"] = dict(turbine_data(od["turbine"]), role=od["turbine"].get("role", "rotor"),
@@ -55582,6 +56322,8 @@ class MainWindow(QMainWindow):
                     d["fan"]=_json_safe_value(o["fan"])
                 if o.get("turbine"):
                     d["turbine"]=_json_safe_value(o["turbine"])
+                if o.get("wing"):
+                    d["wing"]=_json_safe_value(o["wing"])
                 if o.get("material"):
                     d["material"]=o["material"]
             else:

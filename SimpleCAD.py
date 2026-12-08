@@ -5109,6 +5109,701 @@ def gear_pump_meshes(parameters, segments=96):
             "idler gear": mesh(gears[1]), "drive shaft": mesh(drive), "idler shaft": mesh(idler)}
 
 
+# ── fans and propellers: blades on a hub, fan curve by blade element momentum (Turbomachinery, 9b) ──
+# An axial fan or a propeller is a row of airfoil sections along the radius; each section sees the
+# air from its own turning and from the flow through the rotor, and its lift and drag give thrust
+# and torque (blade element theory). The flow the rotor induces follows from the momentum of the
+# air (a free propeller) or from the volume flow through the duct (a fan in a frame). A centrifugal
+# wheel follows the Euler equation with slip and losses. All numbers are estimates: the lift and
+# drag of the airfoils come from a simple model, not from measured polars.
+FAN_KINDS = {"axial": "Axial fan", "propeller": "Propeller", "centrifugal": "Centrifugal fan wheel"}
+FAN_AIRFOILS = {"naca4412": "NACA 4412", "naca2412": "NACA 2412", "naca0012": "NACA 0012",
+                "naca6409": "NACA 6409 (thin, cambered)", "arc": "Curved plate", "flat": "Flat plate"}
+FAN_FLUIDS = {"air": ("Air (20 °C)", 1.204, 1.81e-5), "water": ("Water (20 °C)", 998.0, 1.0e-3)}
+FAN_PITCH_LAWS = {"angles": "Angle at root and tip", "pitch": "Constant pitch", "table": "Table"}
+FAN_DEFAULTS = {
+    "kind": "axial",
+    "diameter": 110.0, "hub_d": 42.0, "blades": 7,
+    "chord_root": 30.0, "chord_tip": 44.0,
+    "pitch_law": "angles", "angle_root": 42.0, "angle_tip": 24.0,   # ° from the plane of rotation
+    "pitch": 120.0,             # mm per turn ("pitch")
+    "table": "",                # "r/R c/R angle" per line ("table")
+    "airfoil": "arc", "plate_t": 4.0, "plate_camber": 6.0,          # plates: thickness, camber in % of the chord
+    "hub_length": 16.0, "bore": 4.0, "clockwise": False,
+    "frame": True, "tip_gap": 1.0, "frame_depth": 25.0, "frame_wall": 2.5,
+    # centrifugal wheel
+    "inlet_d": 60.0, "width": 25.0, "angle_in": 30.0, "angle_out": 40.0, "blade_t": 1.6,
+    "plate": 2.0, "shroud": True,
+    "speed": 2000.0,            # rpm
+    "fluid": "air",
+    "pressure": 0.0,            # Pa the fan works against (axial, centrifugal)
+    "advance": 0.0,             # m/s the propeller moves through the fluid
+}
+FAN_ROLES = ("rotor", "frame")
+FAN_STATIONS = 16               # blade elements along the radius
+FAN_STRUT = 2.5                 # mm thickness of the struts and the motor carrier of a frame
+FAN_FRAME_CLEARANCE = 0.5       # mm between the rotor and the frame's front face and its struts
+FAN_LIFT_SLOPE = 0.9 * 2.0 * math.pi   # per radian: thin-airfoil theory less the boundary layer
+FAN_INLET_LOSS = 0.3            # of the dynamic pressure: entry into the frame and the struts
+FAN_GAP_LOSS = 2.5              # share of the pressure lost per share of the blade length that is tip gap
+FAN_LOW_REYNOLDS = 2.0e4        # below this chord Reynolds number the airfoil model is hardly meaningful
+FAN_WHEEL_EFFICIENCY = 0.7      # hydraulic efficiency of a centrifugal wheel at its design flow
+FAN_WHEEL_STATIC = 0.75         # share of a wheel's pressure that is static behind it (no volute: the rest is lost)
+
+
+def fan_parameters(data=None):
+    p = dict(FAN_DEFAULTS)
+    for key, value in (data or {}).items():
+        if key in p:
+            p[key] = bool(value) if isinstance(p[key], bool) else str(value) if isinstance(p[key], str) \
+                else type(p[key])(value)
+    for key, choices in (("kind", FAN_KINDS), ("airfoil", FAN_AIRFOILS), ("fluid", FAN_FLUIDS),
+                         ("pitch_law", FAN_PITCH_LAWS)):
+        if p[key] not in choices:
+            p[key] = FAN_DEFAULTS[key]
+    return p
+
+
+def airfoil_shape(name, plate_t=4.0, plate_camber=6.0):
+    """(camber m, its position p, thickness t) as shares of the chord: a NACA 4-digit airfoil
+    from its digits, a plate from its thickness and camber in %."""
+    if name.startswith("naca") and len(name) == 8 and name[4:].isdigit():
+        return int(name[4]) / 100.0, max(int(name[5]) / 10.0, 0.1), int(name[6:]) / 100.0
+    if name == "arc":
+        return plate_camber / 100.0, 0.5, plate_t / 100.0
+    return 0.0, 0.5, plate_t / 100.0
+
+
+def _airfoil_camber(m, p, x):
+    """(height, slope) of the camber line at x (0 … 1): two parabolas (NACA 4-digit)."""
+    if m <= 0.0:
+        return 0.0, 0.0
+    if x < p:
+        return m / p ** 2 * (2.0 * p * x - x * x), 2.0 * m / p ** 2 * (p - x)
+    return m / (1.0 - p) ** 2 * (1.0 - 2.0 * p + 2.0 * p * x - x * x), 2.0 * m / (1.0 - p) ** 2 * (p - x)
+
+
+def airfoil_outline(name, points=24, plate_t=4.0, plate_camber=6.0):
+    """(upper, lower): points (x, y) of the two sides from the leading edge (0, 0) to the
+    trailing edge (1, 0), chord 1; both lists share their first and their last point. A plate
+    has the same thickness all along, with rounded ends."""
+    m, p, t = airfoil_shape(name, plate_t, plate_camber)
+    plate = not name.startswith("naca")
+    upper, lower = [], []
+    for index in range(points + 1):
+        x = 0.5 * (1.0 - math.cos(math.pi * index / points))           # close together at both ends
+        if plate:
+            half = t / 2.0 * math.sqrt(max(1.0 - (1.0 - min(x, 1.0 - x) / (t / 2.0)) ** 2, 0.0)) \
+                if min(x, 1.0 - x) < t / 2.0 else t / 2.0
+        else:
+            half = 5.0 * t * (0.2969 * math.sqrt(x) - 0.1260 * x - 0.3516 * x ** 2 + 0.2843 * x ** 3
+                              - 0.1036 * x ** 4)                        # closed trailing edge
+        height, slope = _airfoil_camber(m, p, x)
+        angle = math.atan(slope)
+        if index in (0, points):
+            half = 0.0
+        upper.append((x - half * math.sin(angle), height + half * math.cos(angle)))
+        lower.append((x + half * math.sin(angle), height - half * math.cos(angle)))
+    return upper, lower
+
+
+_AIRFOIL_ZERO_LIFT = {}
+
+
+def airfoil_zero_lift(m, p):
+    """Angle of attack (rad) without lift, from thin-airfoil theory for the camber line."""
+    key = (round(m, 5), round(p, 5))
+    if key not in _AIRFOIL_ZERO_LIFT:
+        total, steps = 0.0, 400
+        for index in range(steps):
+            theta = math.pi * (index + 0.5) / steps
+            total += _airfoil_camber(m, p, 0.5 * (1.0 - math.cos(theta)))[1] * (math.cos(theta) - 1.0)
+        _AIRFOIL_ZERO_LIFT[key] = -total / steps
+    return _AIRFOIL_ZERO_LIFT[key]
+
+
+def airfoil_coefficients(name, alpha, reynolds, plate_t=4.0, plate_camber=6.0):
+    """(lift, drag) coefficient of an airfoil at the angle of attack `alpha` (rad): the straight
+    lift line of thin-airfoil theory up to a stall that depends on camber, thickness and
+    Reynolds number, a flat plate beyond it. An approximation, not a measured polar."""
+    m, p, t = airfoil_shape(name, plate_t, plate_camber)
+    reynolds = max(float(reynolds), 1.0e3)
+    alpha = (alpha + math.pi) % (2.0 * math.pi) - math.pi
+    zero = airfoil_zero_lift(m, p)
+    scale = min(max((reynolds / 5.0e5) ** 0.06, 0.8), 1.1)
+    lift_max = (0.9 + 2.0 * min(t, 0.15) + 6.0 * m) * scale
+    lift_min = -max((0.9 + 2.0 * min(t, 0.15) - 6.0 * m) * scale, 0.4)
+    linear = FAN_LIFT_SLOPE * (alpha - zero)
+    friction = 2.0 * 0.074 / reynolds ** 0.2 * (1.0 + 2.0 * t) + (0.006 if not name.startswith("naca") else 0.0)
+    if lift_min <= linear <= lift_max:
+        return linear, friction + 0.012 * linear ** 2, linear
+    # past the stall (Viterna and Corrigan): the curves of a flat plate, joined to the stall point
+    lift_stall = lift_max if linear > 0 else lift_min
+    sign = 1.0 if linear > 0 else -1.0
+    stall = abs(zero + lift_stall / FAN_LIFT_SLOPE)
+    stall = min(max(stall, math.radians(3.0)), math.radians(40.0))
+    angle = min(max(abs(alpha), stall), math.pi - stall)
+    drag_max = 1.9
+    drag_stall = friction + 0.012 * lift_stall ** 2
+    a2 = (abs(lift_stall) - drag_max * math.sin(stall) * math.cos(stall)) * math.sin(stall) / math.cos(stall) ** 2
+    b2 = (drag_stall - drag_max * math.sin(stall) ** 2) / math.cos(stall)
+    lift = sign * (drag_max / 2.0 * math.sin(2.0 * angle) + a2 * math.cos(angle) ** 2 / math.sin(angle))
+    drag = drag_max * math.sin(angle) ** 2 + b2 * math.cos(angle)
+    if angle > math.pi / 2.0:                         # blown from behind
+        drag = drag_max * math.sin(angle) ** 2
+    return lift, max(drag, friction), min(max(FAN_LIFT_SLOPE * (alpha - zero), -2.0), 2.0)
+
+
+def fan_sections(parameters):
+    """Blade sections from the hub to the tip: [(radius mm, chord mm, angle rad), …] from the
+    pitch law (angles at root and tip, a constant pitch, or a table "r/R c/R angle°")."""
+    p = fan_parameters(parameters)
+    tip, hub = p["diameter"] / 2.0, p["hub_d"] / 2.0
+    rows = []
+    if p["pitch_law"] == "table":
+        for line in p["table"].replace(";", "\n").splitlines():
+            parts = line.replace(",", " ").split()
+            try:
+                rows.append(tuple(float(v) for v in parts[:3]))
+            except ValueError:
+                continue                                      # a heading line
+        rows = sorted(row for row in rows if len(row) == 3 and row[0] > 0 and row[1] > 0)
+        if len(rows) < 2:
+            raise ValueError("The table needs at least two lines of r/R, c/R and angle in degrees.")
+    sections = []
+    for index in range(FAN_STATIONS + 1):
+        r = hub + (tip - hub) * index / FAN_STATIONS
+        share = index / FAN_STATIONS
+        if rows:
+            x = min(max(r / tip, rows[0][0]), rows[-1][0])
+            at = max(1, min(len(rows) - 1, next((i for i, row in enumerate(rows) if row[0] >= x), len(rows) - 1)))
+            w = (x - rows[at - 1][0]) / max(rows[at][0] - rows[at - 1][0], 1e-12)
+            chord = (rows[at - 1][1] + w * (rows[at][1] - rows[at - 1][1])) * tip
+            angle = math.radians(rows[at - 1][2] + w * (rows[at][2] - rows[at - 1][2]))
+        else:
+            chord = p["chord_root"] + share * (p["chord_tip"] - p["chord_root"])
+            angle = math.atan2(p["pitch"], 2.0 * math.pi * r) if p["pitch_law"] == "pitch" else \
+                math.radians(p["angle_root"] + share * (p["angle_tip"] - p["angle_root"]))
+        sections.append((r, chord, angle))
+    return sections
+
+
+def fan_geometry(parameters):
+    """Checked dimensions of a fan, propeller or wheel; ValueError when they do not fit."""
+    p = fan_parameters(parameters)
+    tip, hub = p["diameter"] / 2.0, p["hub_d"] / 2.0
+    blades = int(p["blades"])
+    if p["diameter"] <= 0 or p["speed"] <= 0:
+        raise ValueError("Diameter and speed must be positive.")
+    if blades < 2:
+        raise ValueError("At least two blades are needed.")
+    if p["bore"] < 0 or p["bore"] >= p["hub_d"] - 2.0:
+        raise ValueError(f"The bore must be smaller than {p['hub_d'] - 2.0:.3g} mm (the hub less a wall).")
+    g = {"kind": p["kind"], "tip_r": tip, "hub_r": hub, "blades": blades}
+    if p["kind"] == "centrifugal":
+        inner = p["inlet_d"] / 2.0
+        if not hub < inner < tip - 2.0:
+            raise ValueError(f"The inlet diameter must lie between the hub ({p['hub_d']:g} mm) and "
+                             f"{p['diameter'] - 4.0:g} mm.")
+        if p["width"] <= 0 or p["blade_t"] <= 0 or p["plate"] <= 0:
+            raise ValueError("Blade width, blade thickness and plate must be positive.")
+        if not 5.0 <= p["angle_in"] <= 90.0 or not 5.0 <= p["angle_out"] <= 170.0:
+            raise ValueError("Blade angles: 5 … 90° at the inlet, 5 … 170° at the outlet "
+                             "(below 90° backward curved, above forward curved).")
+        if blades * p["blade_t"] > 0.6 * 2.0 * math.pi * inner:
+            raise ValueError("The blades close more than 60 % of the inlet: fewer or thinner blades.")
+        g.update(inner_r=inner, width=p["width"])
+        return g
+    if hub <= 0 or hub >= 0.9 * tip:
+        raise ValueError(f"The hub must be smaller than {1.8 * tip:.3g} mm (90 % of the diameter).")
+    if p["hub_length"] <= 0:
+        raise ValueError("The hub length must be positive.")
+    sections = fan_sections(p)
+    for r, chord, angle in sections:
+        if chord <= 0:
+            raise ValueError("The chord must be positive along the whole blade.")
+        if not math.radians(1.0) <= angle <= math.radians(89.0):
+            raise ValueError("The blade angle must stay between 1° and 89°.")
+    root_space = 2.0 * math.pi * hub / blades
+    if sections[0][1] * math.cos(sections[0][2]) > root_space * 1.6:
+        raise ValueError(f"The blades overlap too far at the hub: at most {int(1.6 * 2.0 * math.pi * hub / (sections[0][1] * math.cos(sections[0][2])))} "
+                         "blades with this root chord and angle.")
+    g.update(sections=sections, solidity=blades * sections[len(sections) // 2][1] /
+             (2.0 * math.pi * sections[len(sections) // 2][0]))
+    # how far the rotor reaches along the axis: upstream (−Z) and downstream of the blade axis
+    upper, lower = airfoil_outline(p["airfoil"], 16, p["plate_t"], p["plate_camber"])
+    reach = [(x - 0.4) * chord * math.sin(angle) - y * chord * math.cos(angle)
+             for _r, chord, angle in sections for x, y in upper + lower]
+    g.update(ahead=max(-min(reach), p["hub_length"] / 2.0), behind=max(max(reach), p["hub_length"] / 2.0))
+    if p["kind"] == "axial" and p["frame"]:
+        if p["tip_gap"] <= 0 or p["frame_wall"] < 0.8:
+            raise ValueError("The tip gap must be positive, the frame wall at least 0.8 mm.")
+        needed = g["ahead"] + g["behind"] + FAN_STRUT + 2.0 * FAN_FRAME_CLEARANCE
+        if p["frame_depth"] < needed:
+            raise ValueError(f"The frame must be at least {math.ceil(needed * 10.0) / 10.0:g} mm deep for "
+                             "these blades and the struts behind them (or use a smaller chord or angle).")
+        g.update(bore_r=tip + p["tip_gap"], frame_size=2.0 * (tip + p["tip_gap"] + p["frame_wall"]),
+                 frame_front=-g["ahead"] - FAN_FRAME_CLEARANCE)
+    return g
+
+
+def _fan_element(p, section, omega, axial, swirl, rho, mu):
+    """Forces per metre of radius on all blades at one section: (thrust N/m, tangential N/m,
+    inflow angle, angle of attack, Reynolds number); `axial` and `swirl` are the air speeds
+    through the rotor and with it (m/s)."""
+    r, chord, angle = section[0] / 1000.0, section[1] / 1000.0, section[2]
+    tangential = omega * r - swirl
+    speed = math.hypot(axial, tangential)
+    inflow = math.atan2(axial, tangential)
+    reynolds = rho * speed * chord / mu
+    lift, drag, linear = airfoil_coefficients(p["airfoil"], angle - inflow, reynolds, p["plate_t"],
+                                              p["plate_camber"])
+    # a turning blade stalls later than a wing, most near the hub (Snel's correction)
+    lift += math.tanh(3.0 * (chord / r) ** 2) * (linear - lift)
+    load = 0.5 * rho * speed ** 2 * int(p["blades"]) * chord
+    return (load * (lift * math.cos(inflow) - drag * math.sin(inflow)),
+            load * (lift * math.sin(inflow) + drag * math.cos(inflow)), inflow, angle - inflow, reynolds)
+
+
+def propeller_solve(parameters, speed=None, advance=None):
+    """A free propeller by blade element momentum theory with Prandtl's tip and hub loss:
+    {"thrust_n", "torque_nm", "power_w", "ct", "cp", "j", "efficiency", "stalled", "reynolds",
+    "tip_speed"} at `speed` rpm moving at `advance` m/s (0 = standing still)."""
+    p = fan_parameters(parameters)
+    g = fan_geometry(p)
+    rpm = p["speed"] if speed is None else float(speed)
+    forward = max(p["advance"] if advance is None else float(advance), 0.0)
+    _label, rho, mu = FAN_FLUIDS[p["fluid"]]
+    omega = 2.0 * math.pi * rpm / 60.0
+    tip, hub, blades = g["tip_r"] / 1000.0, g["hub_r"] / 1000.0, g["blades"]
+    sections = g["sections"]
+    thrust = torque = stalled = 0.0
+    reynolds = []
+    for index in range(len(sections) - 1):
+        low, high = sections[index], sections[index + 1]
+        section = tuple(0.5 * (a + b) for a, b in zip(low, high))
+        r, dr = section[0] / 1000.0, (high[0] - low[0]) / 1000.0
+
+        def state(induced):
+            axial, swirl = forward + induced, 0.0
+            for _ in range(8):                      # the swirl is small: a few steps settle it
+                d_thrust, d_tangential, inflow, attack, re = _fan_element(p, section, omega, axial, swirl, rho, mu)
+                sine = max(abs(math.sin(inflow)), 1e-3)
+                loss = 2.0 / math.pi * math.acos(min(math.exp(-blades * (tip - r) / (2.0 * r * sine)), 1.0)) * \
+                    2.0 / math.pi * math.acos(min(math.exp(-blades * (r - hub) / (2.0 * max(hub, 1e-6) * sine)), 1.0))
+                loss = max(loss, 1e-3)
+                swirl = 0.5 * swirl + 0.5 * min(max(d_tangential / (4.0 * math.pi * r * rho * loss * max(axial, 1e-3)),
+                                                    0.0), 0.5 * omega * r)
+            return d_thrust, d_tangential, attack, re, loss
+        # the induced speed at which the blade thrust equals the momentum the air takes up: the
+        # largest one (with a stalled blade there can be a second, smaller solution)
+        def excess(induced):
+            values = state(induced)
+            return values[0] - 4.0 * math.pi * r * rho * values[4] * (forward + induced) * induced, values
+        top, steps = 0.6 * omega * tip, 24
+        low_v = high_v = None
+        for step in range(steps, 0, -1):
+            if excess(top * (step - 1) / steps)[0] > 0.0:
+                low_v, high_v = top * (step - 1) / steps, top * step / steps
+                break
+        if low_v is None:
+            _value, (d_thrust, d_tangential, attack, re, loss) = excess(0.0)
+        else:
+            for _ in range(30):
+                middle = 0.5 * (low_v + high_v)
+                value, (d_thrust, d_tangential, attack, re, loss) = excess(middle)
+                if value > 0.0:
+                    low_v = middle
+                else:
+                    high_v = middle
+        thrust += d_thrust * dr
+        torque += d_tangential * r * dr
+        m, _p, t = airfoil_shape(p["airfoil"], p["plate_t"], p["plate_camber"])
+        limit = (0.9 + 2.0 * min(t, 0.15) + 6.0 * m) / FAN_LIFT_SLOPE + airfoil_zero_lift(m, _p)
+        stalled += dr if attack > limit else 0.0
+        reynolds.append(re)
+    n, d = rpm / 60.0, 2.0 * tip
+    power = torque * omega
+    return {"speed": rpm, "advance": forward, "thrust_n": thrust, "torque_nm": torque, "power_w": power,
+            "ct": thrust / (rho * n ** 2 * d ** 4), "cp": power / (rho * n ** 3 * d ** 5),
+            "j": forward / (n * d), "efficiency": thrust * forward / power if power > 0 else 0.0,
+            "stalled": stalled / (tip - hub), "reynolds": sorted(reynolds)[len(reynolds) // 2],
+            "tip_speed": omega * tip, "density": rho}
+
+
+def fan_solve(parameters, flow, speed=None):
+    """An axial fan in its frame at the volume flow `flow` (m³/s): {"pressure_pa" (static, into
+    still air on both sides), "rotor_pa", "torque_nm", "power_w", "efficiency", "stalled",
+    "reynolds", "axial"}. The air crosses the blade ring evenly; each blade element adds
+    pressure and swirl; the swirl and the speed of the jet behind the fan are lost."""
+    p = fan_parameters(parameters)
+    g = fan_geometry(p)
+    rpm = p["speed"] if speed is None else float(speed)
+    _label, rho, mu = FAN_FLUIDS[p["fluid"]]
+    omega = 2.0 * math.pi * rpm / 60.0
+    tip, hub = g["tip_r"] / 1000.0, g["hub_r"] / 1000.0
+    bore = g.get("bore_r", g["tip_r"]) / 1000.0
+    area = math.pi * (bore ** 2 - hub ** 2)
+    axial = max(flow, 0.0) / area
+    sections = g["sections"]
+    force = torque = stalled = 0.0
+    reynolds = []
+    m, cp_, t = airfoil_shape(p["airfoil"], p["plate_t"], p["plate_camber"])
+    limit = (0.9 + 2.0 * min(t, 0.15) + 6.0 * m) / FAN_LIFT_SLOPE + airfoil_zero_lift(m, cp_)
+    for index in range(len(sections) - 1):
+        low, high = sections[index], sections[index + 1]
+        section = tuple(0.5 * (a + b) for a, b in zip(low, high))
+        r, dr = section[0] / 1000.0, (high[0] - low[0]) / 1000.0
+        swirl = 0.0
+        for _ in range(30):
+            d_thrust, d_tangential, _inflow, attack, re = _fan_element(p, section, omega, axial, swirl, rho, mu)
+            # the air leaves with twice the swirl it has at the blade: torque = flow × radius × swirl
+            wanted = d_tangential / (4.0 * math.pi * r * rho * max(axial, 0.02 * omega * tip))
+            swirl = 0.6 * swirl + 0.4 * min(max(wanted, 0.0), 0.5 * omega * r)
+        force += d_thrust * dr
+        torque += d_tangential * r * dr
+        stalled += dr if attack > limit else 0.0
+        reynolds.append(re)
+    gap = max(bore - tip, 0.0) / max(tip - hub, 1e-9) if p["kind"] == "axial" and p["frame"] else 0.0
+    rotor = force / area * max(1.0 - FAN_GAP_LOSS * gap, 0.3)
+    pressure = rotor - 0.5 * rho * axial ** 2 * (1.0 + (FAN_INLET_LOSS if p["frame"] else 0.0))
+    power = torque * omega
+    return {"speed": rpm, "flow": flow, "pressure_pa": pressure, "rotor_pa": rotor, "torque_nm": torque,
+            "power_w": power, "efficiency": max(pressure, 0.0) * flow / power if power > 0 else 0.0,
+            "stalled": stalled / (tip - hub), "reynolds": sorted(reynolds)[len(reynolds) // 2],
+            "axial": axial, "tip_speed": omega * tip, "density": rho}
+
+
+def wheel_solve(parameters, flow, speed=None):
+    """A centrifugal fan wheel at the volume flow `flow` (m³/s): the Euler equation with
+    Wiesner's slip, a loss for the air meeting the blades at the wrong angle and a friction
+    loss that grows with the flow; the static share of the pressure counts (no volute)."""
+    p = fan_parameters(parameters)
+    g = fan_geometry(p)
+    rpm = p["speed"] if speed is None else float(speed)
+    _label, rho, mu = FAN_FLUIDS[p["fluid"]]
+    omega = 2.0 * math.pi * rpm / 60.0
+    r2, r1, width, blades = g["tip_r"] / 1000.0, g["inner_r"] / 1000.0, g["width"] / 1000.0, g["blades"]
+    thickness = p["blade_t"] / 1000.0
+    beta1, beta2 = math.radians(p["angle_in"]), math.radians(p["angle_out"])
+    u1, u2 = omega * r1, omega * r2
+    open1 = max(2.0 * math.pi * r1 - blades * thickness / math.sin(beta1), 0.2 * 2.0 * math.pi * r1) * width
+    open2 = max(2.0 * math.pi * r2 - blades * thickness / max(math.sin(beta2), 0.2), 0.2 * 2.0 * math.pi * r2) * width
+    c1, c2 = flow / open1, flow / open2
+    slip = 1.0 - math.sqrt(math.sin(beta2)) / blades ** 0.7
+    whirl = max(slip * u2 - c2 / math.tan(beta2), 0.0)               # of the air leaving the wheel
+    euler = rho * u2 * whirl
+    design = u1 * math.tan(beta1) * open1                            # flow that meets the blades head-on
+    shock = 0.5 * rho * (u1 - c1 / math.tan(beta1)) ** 2 * 0.7
+    friction = (1.0 - FAN_WHEEL_EFFICIENCY) * rho * u2 * max(slip * u2 - design / open2 / math.tan(beta2), 0.0) * \
+        (flow / design) ** 2 if design > 0 else 0.0
+    total = euler - shock - friction
+    pressure = FAN_WHEEL_STATIC * total
+    disc = 0.004 * rho * omega ** 3 * r2 ** 5                        # friction of the plates on the air
+    power = euler * flow + disc
+    return {"speed": rpm, "flow": flow, "pressure_pa": pressure, "rotor_pa": euler, "torque_nm": power / omega,
+            "power_w": power, "efficiency": max(pressure, 0.0) * flow / power if power > 0 else 0.0,
+            "stalled": 0.0, "reynolds": rho * u2 * 2.0 * r2 / mu, "axial": c1, "tip_speed": u2,
+            "density": rho, "design_flow": design, "slip": slip}
+
+
+def fan_point(parameters, flow, speed=None):
+    p = fan_parameters(parameters)
+    return wheel_solve(p, flow, speed) if p["kind"] == "centrifugal" else fan_solve(p, flow, speed)
+
+
+def fan_free_flow(parameters, speed=None):
+    """Volume flow (m³/s) without back pressure: where the fan curve reaches zero."""
+    p = fan_parameters(parameters)
+    g = fan_geometry(p)
+    rpm = p["speed"] if speed is None else float(speed)
+    omega = 2.0 * math.pi * rpm / 60.0
+    tip = g["tip_r"] / 1000.0
+    top = omega * tip * math.pi * tip ** 2 * (2.0 if p["kind"] == "centrifugal" else 1.0)
+    low, high = 0.0, top
+    steps = 60
+    previous = 0.0
+    for index in range(1, steps + 1):               # the first crossing from above, coming from large flows down
+        flow = top * index / steps
+        if fan_point(p, flow, rpm)["pressure_pa"] <= 0.0 and index > 1 and \
+                fan_point(p, previous, rpm)["pressure_pa"] > 0.0:
+            low, high = previous, flow
+            break
+        previous = flow
+    else:
+        return 0.0 if fan_point(p, top / steps, rpm)["pressure_pa"] <= 0.0 else top
+    for _ in range(40):
+        middle = 0.5 * (low + high)
+        if fan_point(p, middle, rpm)["pressure_pa"] > 0.0:
+            low = middle
+        else:
+            high = middle
+    return 0.5 * (low + high)
+
+
+def fan_curve(parameters, samples=25, speed=None):
+    """Fan curve at the set speed: [[m³/h, Pa], …] from no flow to the free flow, in the form
+    of the curve table of a Fan item in an Airflow study."""
+    p = fan_parameters(parameters)
+    free = fan_free_flow(p, speed)
+    rows = []
+    for index in range(samples):
+        flow = free * index / (samples - 1)
+        rows.append([round(flow * 3600.0, 6), round(max(fan_point(p, flow, speed)["pressure_pa"], 0.0), 6)])
+    return rows
+
+
+def fan_working_flow(parameters, pressure=None, speed=None):
+    """Volume flow (m³/s) against the back pressure `pressure` (Pa): the point of the falling
+    branch of the curve next to the free flow; 0 when the fan cannot reach the pressure."""
+    p = fan_parameters(parameters)
+    wanted = p["pressure"] if pressure is None else float(pressure)
+    free = fan_free_flow(p, speed)
+    if wanted <= 0.0:
+        return free
+    low, steps = None, 40
+    for index in range(steps - 1, -1, -1):
+        flow = free * index / steps
+        if fan_point(p, flow, speed)["pressure_pa"] >= wanted:
+            low, high = flow, free * (index + 1) / steps
+            break
+    if low is None:
+        return 0.0
+    for _ in range(30):
+        middle = 0.5 * (low + high)
+        if fan_point(p, middle, speed)["pressure_pa"] >= wanted:
+            low = middle
+        else:
+            high = middle
+    return 0.5 * (low + high)
+
+
+def fan_design(parameters):
+    """Geometry, working point, curve and warnings of a fan, propeller or wheel."""
+    p = fan_parameters(parameters)
+    g = fan_geometry(p)
+    _label, rho, mu = FAN_FLUIDS[p["fluid"]]
+    warnings = []
+    if p["kind"] == "propeller":
+        point = propeller_solve(p)
+        static = propeller_solve(p, advance=0.0)
+        top = max(point["tip_speed"] * 0.5, 1.0)
+        curve = []
+        for index in range(25):                      # thrust against the speed of travel
+            row = propeller_solve(p, advance=top * index / 24.0)
+            curve.append([round(row["advance"], 6), round(row["thrust_n"], 6)])
+            if row["thrust_n"] <= 0.0:
+                break
+        design = {"parameters": p, "geometry": g, "point": point, "static": static, "curve": curve}
+    else:
+        flow = fan_working_flow(p)
+        point = fan_point(p, flow)
+        curve = fan_curve(p)
+        design = {"parameters": p, "geometry": g, "point": point, "curve": curve,
+                  "free_m3h": curve[-1][0], "shutoff_pa": curve[0][1],
+                  "max_pa": max(row[1] for row in curve)}
+        if flow <= 0.0 and p["pressure"] > 0.0:
+            warnings.append(f"The fan does not reach {p['pressure']:g} Pa at this speed "
+                            f"(at most {design['max_pa']:.3g} Pa).")
+        if p["kind"] == "axial" and design["max_pa"] > 1.15 * design["shutoff_pa"]:
+            warnings.append("The curve has a dip towards small flows: there the blades stall, the fan "
+                            "gets loud and the flow can jump. Keep the working point right of the peak.")
+    if point["reynolds"] < FAN_LOW_REYNOLDS:
+        warnings.append(f"Chord Reynolds number {point['reynolds']:.2g}: so small or slow that the airfoil "
+                        "model is hardly meaningful; expect less pressure and thrust.")
+    if point["stalled"] > 0.3:
+        warnings.append(f"{point['stalled'] * 100.0:.0f} % of the blade length is stalled at the working "
+                        "point: less blade angle, more speed of travel or more flow help.")
+    if p["fluid"] == "air" and point["tip_speed"] > 0.6 * 343.0:
+        warnings.append(f"Tip speed {point['tip_speed']:.0f} m/s is above Mach 0.6: compressibility and "
+                        "noise are not in the estimate.")
+    stress = 1250.0 * point["tip_speed"] ** 2 / 3.0 / 1e6           # MPa at the root of a plastic blade, roughly
+    if stress > 15.0:
+        warnings.append(f"Centrifugal stress at the blade root about {stress:.0f} MPa (printed plastic "
+                        "holds roughly 15 MPa in the long run): slower, smaller or a stronger material.")
+    design["warnings"] = warnings
+    return design
+
+
+def fan_text(design):
+    p, g, point = design["parameters"], design["geometry"], design["point"]
+    fluid = FAN_FLUIDS[p["fluid"]][0]
+    if p["kind"] == "propeller":
+        static = design["static"]
+        return [
+            f"Propeller: Ø {p['diameter']:g} mm, {g['blades']} blades, hub Ø {p['hub_d']:g} mm, "
+            f"{FAN_AIRFOILS[p['airfoil']]}",
+            f"Standing still at {point['speed']:g} rpm: thrust {static['thrust_n']:.3g} N, "
+            f"{static['torque_nm']:.3g} N·m, {static['power_w']:.3g} W "
+            f"(CT {static['ct']:.3g}, CP {static['cp']:.3g})",
+            f"At {point['advance']:g} m/s: thrust {point['thrust_n']:.3g} N, {point['power_w']:.3g} W, "
+            f"efficiency {point['efficiency'] * 100.0:.0f} % (J = {point['j']:.2f})",
+            f"Tip speed {point['tip_speed']:.3g} m/s, chord Reynolds number {point['reynolds']:.2g}; {fluid}",
+        ]
+    title = "Centrifugal wheel" if p["kind"] == "centrifugal" else "Axial fan"
+    lines = [
+        f"{title}: Ø {p['diameter']:g} mm, {g['blades']} blades" +
+        (f", inlet Ø {p['inlet_d']:g} mm, {p['width']:g} mm wide, blades {p['angle_in']:g}° / {p['angle_out']:g}°"
+         if p["kind"] == "centrifugal" else f", hub Ø {p['hub_d']:g} mm, {FAN_AIRFOILS[p['airfoil']]}"),
+        f"Free flow at {point['speed']:g} rpm: {design['free_m3h']:.3g} m³/h "
+        f"({design['free_m3h'] / 1.699:.3g} CFM); highest pressure {design['max_pa']:.3g} Pa "
+        f"({design['max_pa'] / 9.80665:.3g} mmH₂O)",
+        f"Against {p['pressure']:g} Pa: {point['flow'] * 3600.0:.3g} m³/h, {point['power_w']:.3g} W at the "
+        f"shaft, {point['torque_nm'] * 1000.0:.3g} mN·m, efficiency {point['efficiency'] * 100.0:.0f} %",
+        f"Tip speed {point['tip_speed']:.3g} m/s, " +
+        (f"{point['axial']:.3g} m/s into the blades; " if p["kind"] == "centrifugal"
+         else f"{point['axial']:.3g} m/s through the blade ring, chord Reynolds number {point['reynolds']:.2g}; ") + fluid,
+    ]
+    return lines
+
+
+def fan_data(parameters):
+    """What the project keeps with each part of a fan (the Simulation add-on reads the curve for
+    a Fan item of an Airflow study)."""
+    design = fan_design(parameters)
+    point = design["point"]
+    data = dict(design["parameters"], curve=design["curve"], power_w=point["power_w"],
+                torque_nm=point["torque_nm"], density=point["density"])
+    if design["parameters"]["kind"] == "propeller":
+        data.update(thrust_n=design["static"]["thrust_n"])
+    else:
+        data.update(free_m3h=design["free_m3h"], max_pa=design["max_pa"])
+    return data
+
+
+def _fan_blade_solid(p, sections, hub_r, tip_r):
+    """One blade as a solid along +X (the axis of rotation is Z, the air leaves towards +Z, the
+    rotor turns counter-clockwise seen from +Z): airfoil sections joined from inside the hub to
+    beyond the tip; the caller trims it to the tip circle."""
+    import manifold3d as m3
+    upper, lower = airfoil_outline(p["airfoil"], 16, p["plate_t"], p["plate_camber"])
+    count = len(upper)
+    # inside the hub the root section must lie within the hub's circle
+    root_chord, root_angle = sections[0][1], sections[0][2]
+    reach = 0.65 * root_chord * math.cos(root_angle)
+    start = math.sqrt(max(hub_r ** 2 - reach ** 2, (0.35 * hub_r) ** 2))
+    stations = [(start, root_chord, root_angle)] + [s for s in sections if s[0] > start + 1e-6]
+    last = stations[-1]
+    stations.append((last[0] + 0.04 * tip_r + 0.5, last[1], last[2]))
+    vertices, triangles = [], []
+    for r, chord, angle in stations:
+        cos_a, sin_a = math.cos(angle), math.sin(angle)
+        for x, y in upper + lower[-2:0:-1]:           # round the section: upper side, back along the lower
+            along, up = (x - 0.4) * chord, y * chord
+            # chord from the leading edge (+Y, −Z) to the trailing edge; the curved side looks upstream (−Z)
+            vertices.append((r, -along * cos_a - up * sin_a, along * sin_a - up * cos_a))
+    ring = 2 * count - 2
+    for station in range(len(stations) - 1):
+        a, b = station * ring, (station + 1) * ring
+        for i in range(ring):
+            j = (i + 1) % ring
+            triangles += [(a + i, b + i, b + j), (a + i, b + j, a + j)]
+    for station, flip in ((0, False), (len(stations) - 1, True)):
+        base = station * ring
+        for i in range(count - 1):                    # strips between the upper and the lower side
+            corners = [base + i, base + i + 1, base + (ring - i - 1) % ring, base + (ring - i) % ring]
+            for tri in ((corners[0], corners[1], corners[2]), (corners[0], corners[2], corners[3])):
+                if len(set(tri)) == 3:
+                    triangles.append((tri[0], tri[2], tri[1]) if flip else tri)
+    mesh = m3.Mesh(np.asarray(vertices, np.float32), np.asarray(triangles, np.uint32))
+    solid = m3.Manifold(mesh)
+    if solid.volume() < 0 or solid.is_empty():
+        mesh = m3.Mesh(np.asarray(vertices, np.float32), np.asarray(triangles, np.uint32)[:, ::-1].copy())
+        solid = m3.Manifold(mesh)
+    if solid.is_empty():
+        raise ValueError("The blade could not be built from these sections.")
+    return solid
+
+
+def _fan_wheel_blade(p, g, segments=24):
+    """Outline of one blade of a centrifugal wheel (seen from +Z, the wheel turns counter-
+    clockwise): the blade angle from the tangent changes evenly from the inlet to the outlet."""
+    r1, r2 = g["inner_r"], g["tip_r"]
+    beta1, beta2 = math.radians(p["angle_in"]), math.radians(p["angle_out"])
+    theta, centre = 0.0, []
+    for index in range(segments + 1):
+        r = r1 + (r2 - r1) * index / segments
+        beta = beta1 + (beta2 - beta1) * index / segments
+        centre.append((r, theta, beta))
+        theta -= (r2 - r1) / segments / (r * math.tan(beta)) if abs(math.tan(beta)) > 1e-9 else 0.0
+    half = p["blade_t"] / 2.0
+    left, right = [], []
+    for r, theta, beta in centre:
+        x, y = r * math.cos(theta), r * math.sin(theta)
+        # direction of the blade: outwards and against the turning by the blade angle
+        radial, tangent = (math.cos(theta), math.sin(theta)), (-math.sin(theta), math.cos(theta))
+        along = (math.sin(beta) * radial[0] - math.cos(beta) * tangent[0],
+                 math.sin(beta) * radial[1] - math.cos(beta) * tangent[1])
+        normal = (-along[1], along[0])
+        left.append((x + half * normal[0], y + half * normal[1]))
+        right.append((x - half * normal[0], y - half * normal[1]))
+    outline = left + right[::-1]
+    area = sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(outline, outline[1:] + outline[:1]))
+    return outline if area > 0 else outline[::-1]
+
+
+def fan_meshes(parameters, segments=96):
+    """The solids of a fan in its own frame (axis of rotation Z, the air leaves towards +Z; a
+    wheel draws in from +Z): {"rotor": (vertices, triangles)} and "frame" for an axial fan
+    with a frame."""
+    import manifold3d as m3
+    p = fan_parameters(parameters)
+    g = fan_geometry(p)
+    tip_r, hub_r = g["tip_r"], g["hub_r"]
+
+    def cylinder(r, z0, z1):
+        return m3.Manifold.cylinder(z1 - z0, r, r, segments).translate([0.0, 0.0, z0])
+    solids = {}
+    if p["kind"] == "centrifugal":
+        plate, width = p["plate"], p["width"]
+        rotor = cylinder(tip_r, 0.0, plate) + cylinder(hub_r, 0.0, plate + 0.5 * width)
+        blade = m3.Manifold.extrude(m3.CrossSection([_fan_wheel_blade(p, g)]), width + plate * 0.5) \
+            .translate([0.0, 0.0, plate * 0.5])
+        blade = blade ^ cylinder(tip_r, 0.0, plate + width + 1.0)
+        for index in range(g["blades"]):
+            rotor = rotor + blade.rotate([0.0, 0.0, 360.0 * index / g["blades"]])
+        if p["shroud"]:
+            rotor = rotor + (cylinder(tip_r, plate + width, 2.0 * plate + width) -
+                             cylinder(g["inner_r"], plate + width - 1.0, 2.0 * plate + width + 1.0))
+        top = 2.0 * plate + width
+    else:
+        half = p["hub_length"] / 2.0
+        rotor = cylinder(hub_r, -half, half)
+        blade = _fan_blade_solid(p, g["sections"], hub_r, tip_r) ^ cylinder(tip_r, -tip_r, tip_r)
+        for index in range(g["blades"]):
+            rotor = rotor + blade.rotate([0.0, 0.0, 360.0 * index / g["blades"]])
+        top = half
+        if p["kind"] == "axial" and p["frame"]:
+            size, depth, bore_r = g["frame_size"], p["frame_depth"], g["bore_r"]
+            z0, z1 = g["frame_front"], g["frame_front"] + depth
+            frame = m3.Manifold.cube([size, size, depth]).translate([-size / 2.0, -size / 2.0, z0]) - \
+                cylinder(bore_r, z0 - 1.0, z1 + 1.0)
+            spacing, hole = 0.875 * size / 2.0, max(min(4.3, 0.04 * size), 1.5) / 2.0
+            if spacing + hole + 0.8 < size / 2.0 and math.hypot(spacing, spacing) - hole > bore_r + 0.8:
+                for sx in (-1.0, 1.0):
+                    for sy in (-1.0, 1.0):
+                        frame = frame - cylinder(hole, z0 - 1.0, z1 + 1.0).translate([sx * spacing, sy * spacing, 0.0])
+            # the motor carrier behind the rotor (outlet side) on four struts
+            pod = cylinder(0.9 * hub_r, z1 - FAN_STRUT, z1)
+            strut_w = max(0.06 * size, 2.5)
+            for index in range(4):
+                bar = m3.Manifold.cube([bore_r + 1.0, strut_w, FAN_STRUT]).translate([0.0, -strut_w / 2.0, z1 - FAN_STRUT])
+                pod = pod + bar.rotate([0.0, 0.0, 60.0 + 90.0 * index])
+            frame = frame + (pod ^ cylinder(bore_r + 0.5, z0, z1))
+            solids["frame"] = frame
+    if p["bore"] > 0:
+        rotor = rotor - cylinder(p["bore"] / 2.0, -tip_r - 1.0, top + tip_r + 1.0)
+    if p["clockwise"]:
+        rotor = rotor.mirror([0.0, 1.0, 0.0])
+    solids["rotor"] = rotor
+
+    def mesh(solid):
+        data = solid.to_mesh()
+        vertices = np.asarray(data.vert_properties)[:, :3].astype(float)
+        return vertices.tolist(), [tuple(int(i) for i in tri) for tri in np.asarray(data.tri_verts)]
+    return {role: mesh(solid) for role, solid in solids.items()}
+
+
 # ── pump: hollow housing, lid with smooth round intake, bladed impeller and an optional motor
 # mount (separate bodies) ──
 PUMP_ROLES = ("housing", "lid", "impeller", "mount", "rotor")
@@ -32890,6 +33585,237 @@ class GearPumpDialog(QDialog):
                                     [f"⚠ {text}" for text in design["warnings"]]).rstrip())
 
 
+class FanCurvePlot(QWidget):
+    """A curve of a fan (pressure against flow) or a propeller (thrust against speed of travel),
+    with the working point."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMinimumSize(360, 190)
+        self._rows, self._point, self._labels = None, None, ("", "")
+
+    def set_curve(self, rows, point=None, labels=("flow m³/h", "pressure Pa")):
+        self._rows, self._point, self._labels = rows, point, labels
+        self.update()
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.fillRect(self.rect(), QColor(28, 31, 36))
+        if not self._rows or len(self._rows) < 2:
+            return
+        left, top, right, bottom = 52, 10, self.width() - 12, self.height() - 26
+        xs, ys = [row[0] for row in self._rows], [row[1] for row in self._rows]
+        high_x, high_y = max(max(xs), 1e-9), max(max(ys), 1e-9) * 1.1
+
+        def point(x, y):
+            return QPointF(left + x / high_x * (right - left), bottom - max(y, 0.0) / high_y * (bottom - top))
+        painter.setPen(QPen(QColor(90, 96, 106), 1))
+        painter.drawRect(left, top, right - left, bottom - top)
+        painter.setPen(QColor(170, 178, 189))
+        font = painter.font(); font.setPointSize(8); painter.setFont(font)
+        for share in (0.0, 0.5, 1.0):
+            y = bottom - share * (bottom - top)
+            painter.drawText(QRectF(0, y - 8, left - 5, 16), Qt.AlignRight | Qt.AlignVCenter,
+                             f"{share * high_y:.3g}")
+            painter.drawText(QRectF(left + share * (right - left) - 30, bottom + 3, 60, 16),
+                             Qt.AlignCenter, f"{share * high_x:.3g}")
+        painter.drawText(QRectF(left, bottom - 16, right - left - 4, 14), Qt.AlignRight, self._labels[0])
+        painter.drawText(QRectF(left + 4, top + 2, 160, 14), Qt.AlignLeft, self._labels[1])
+        painter.setPen(QPen(QColor(51, 140, 237), 2))
+        painter.drawPolyline(QPolygonF([point(x, y) for x, y in zip(xs, ys)]))
+        if self._point is not None:
+            painter.setPen(QPen(QColor(240, 150, 60), 2))
+            painter.drawEllipse(point(*self._point), 4.0, 4.0)
+
+
+class FanDialog(QDialog):
+    """Fan tool: an axial fan, a propeller or a centrifugal fan wheel from blade count, chord and
+    blade angles, with its curve from blade element momentum theory."""
+    ROWS = {   # which inputs each kind shows
+        "axial": ("hub_d", "airfoil", "plate_t", "plate_camber", "pitch_law", "chord_root", "chord_tip",
+                  "angle_root", "angle_tip", "pitch", "table", "hub_length", "clockwise", "frame", "tip_gap",
+                  "frame_depth", "frame_wall", "pressure"),
+        "propeller": ("hub_d", "airfoil", "plate_t", "plate_camber", "pitch_law", "chord_root", "chord_tip",
+                      "angle_root", "angle_tip", "pitch", "table", "hub_length", "clockwise", "advance"),
+        "centrifugal": ("hub_d", "inlet_d", "width", "angle_in", "angle_out", "blade_t", "plate", "shroud",
+                        "clockwise", "pressure"),
+    }
+
+    def __init__(self, parent, parameters=None):
+        super().__init__(parent)
+        self.setWindowTitle("Fan / propeller")
+        p = fan_parameters(parameters)
+        layout = QHBoxLayout(self)
+        left = QVBoxLayout()
+        layout.addLayout(left)
+        self.form = form = QFormLayout()
+        left.addLayout(form)
+        left.addStretch(1)
+        self._inputs = {}
+
+        def spin(key, low, high, suffix, step, decimals=2, tip=None):
+            box = QDoubleSpinBox()
+            box.setRange(low, high); box.setDecimals(decimals); box.setSingleStep(step)
+            box.setSuffix(suffix); box.setValue(p[key]); box.setKeyboardTracking(False)
+            if tip:
+                box.setToolTip(tip)
+            box.valueChanged.connect(self._update)
+            self._inputs[key] = box
+            return box
+
+        def combo(key, items):
+            box = QComboBox()
+            for name, text in items:
+                box.addItem(text, name)
+            box.setCurrentIndex(max(0, box.findData(p[key])))
+            box.currentIndexChanged.connect(self._update)
+            self._inputs[key] = box
+            return box
+
+        def check(key, text, tip=None):
+            box = QCheckBox(text)
+            box.setChecked(bool(p[key]))
+            if tip:
+                box.setToolTip(tip)
+            box.toggled.connect(self._update)
+            self._inputs[key] = box
+            return box
+        self.blades = QSpinBox()
+        self.blades.setRange(2, 80); self.blades.setValue(int(p["blades"])); self.blades.setKeyboardTracking(False)
+        self.blades.valueChanged.connect(self._update)
+        self.table = QPlainTextEdit(p["table"])
+        self.table.setFixedHeight(90)
+        self.table.setPlaceholderText("r/R  c/R  angle°   (one section per line)")
+        self.table.setToolTip("Blade sections from the hub to the tip: radius and chord as shares of the "
+                              "tip radius, blade angle in degrees from the plane of rotation")
+        self.table.textChanged.connect(self._update)
+        self._inputs["table"] = self.table
+        form.addRow("Kind:", combo("kind", FAN_KINDS.items()))
+        form.addRow("Diameter:", spin("diameter", 5.0, 5000.0, " mm", 5.0, tip="Of the blade tips"))
+        form.addRow("Hub Ø:", spin("hub_d", 2.0, 4000.0, " mm", 1.0))
+        form.addRow("Blades:", self.blades)
+        form.addRow("Airfoil:", combo("airfoil", FAN_AIRFOILS.items()))
+        form.addRow("Plate thickness:", spin("plate_t", 1.0, 20.0, " % of chord", 0.5, 1))
+        form.addRow("Plate camber:", spin("plate_camber", 0.0, 15.0, " % of chord", 0.5, 1,
+                                          tip="Height of the curved plate's arc over its chord"))
+        form.addRow("Blade angle:", combo("pitch_law", FAN_PITCH_LAWS.items()))
+        form.addRow("Chord at the hub:", spin("chord_root", 1.0, 2000.0, " mm", 1.0))
+        form.addRow("Chord at the tip:", spin("chord_tip", 1.0, 2000.0, " mm", 1.0))
+        form.addRow("Angle at the hub:", spin("angle_root", 1.0, 89.0, " °", 1.0, 1,
+                                              tip="Of the chord from the plane of rotation"))
+        form.addRow("Angle at the tip:", spin("angle_tip", 1.0, 89.0, " °", 1.0, 1))
+        form.addRow("Pitch:", spin("pitch", 1.0, 10000.0, " mm", 5.0,
+                                   tip="Distance a blade section screws forward per turn: "
+                                       "tan(angle) = pitch / (2π · radius)"))
+        form.addRow("Sections:", self.table)
+        form.addRow("Hub length:", spin("hub_length", 1.0, 1000.0, " mm", 1.0))
+        form.addRow("Inlet Ø:", spin("inlet_d", 2.0, 4000.0, " mm", 1.0, tip="Where the blades begin"))
+        form.addRow("Blade width:", spin("width", 1.0, 2000.0, " mm", 1.0, tip="Along the axis"))
+        form.addRow("Angle at the inlet:", spin("angle_in", 5.0, 90.0, " °", 1.0, 1,
+                                                tip="Of the blade from the tangent"))
+        form.addRow("Angle at the outlet:", spin("angle_out", 5.0, 170.0, " °", 1.0, 1,
+                                                 tip="Below 90° backward curved (efficient, stable), "
+                                                     "90° radial, above forward curved (much flow, small)"))
+        form.addRow("Blade thickness:", spin("blade_t", 0.3, 50.0, " mm", 0.1))
+        form.addRow("Back plate:", spin("plate", 0.5, 50.0, " mm", 0.5))
+        form.addRow("", check("shroud", "Cover ring on the blades"))
+        form.addRow("Bore:", spin("bore", 0.0, 500.0, " mm", 0.5, tip="For the shaft; 0 = none"))
+        form.addRow("", check("clockwise", "Turns clockwise", "Seen against the air it blows out"))
+        form.addRow("", check("frame", "Square frame with struts", "Like a device fan"))
+        form.addRow("Tip gap:", spin("tip_gap", 0.1, 50.0, " mm", 0.1, tip="Between the blade tips and the frame"))
+        form.addRow("Frame depth:", spin("frame_depth", 2.0, 500.0, " mm", 1.0))
+        form.addRow("Frame wall:", spin("frame_wall", 0.8, 50.0, " mm", 0.5))
+        form.addRow(QLabel("<b>Working point</b>"))
+        form.addRow("Speed:", spin("speed", 1.0, 100000.0, " rpm", 100.0, 0))
+        form.addRow("Fluid:", combo("fluid", [(key, item[0]) for key, item in FAN_FLUIDS.items()]))
+        form.addRow("Back pressure:", spin("pressure", 0.0, 100000.0, " Pa", 1.0, 1,
+                                           tip="Static pressure the fan works against (0 = free blowing)"))
+        form.addRow("Speed of travel:", spin("advance", 0.0, 300.0, " m/s", 1.0, 1,
+                                             tip="Of the propeller through the fluid (0 = standing still)"))
+        right = QVBoxLayout()
+        layout.addLayout(right, 1)
+        self.curve = FanCurvePlot()
+        right.addWidget(self.curve)
+        self.info = QLabel()
+        self.info.setTextFormat(Qt.PlainText)
+        self.info.setWordWrap(True)
+        self.info.setMinimumWidth(480)
+        self.info.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        right.addWidget(self.info, 1)
+        note = QLabel("Blade element momentum theory with a simple model of the airfoils' lift and "
+                      "drag: an estimate, typically within 10–20 % for a propeller and 20–30 % for a "
+                      "small fan. Stator vanes, the shape of the blade tips and the surroundings of "
+                      "the fan are not included.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color:#aab2bd;")
+        right.addWidget(note)
+        self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.buttons.button(QDialogButtonBox.Ok).setText("Insert")
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        right.addWidget(self.buttons)
+        _style_dialog_widgets(self)
+        self._update()
+
+    def parameters(self):
+        data = {}
+        for key, box in self._inputs.items():
+            data[key] = box.currentData() if isinstance(box, QComboBox) else box.isChecked() \
+                if isinstance(box, QCheckBox) else box.toPlainText() if isinstance(box, QPlainTextEdit) else box.value()
+        data["blades"] = self.blades.value()
+        return fan_parameters(data)
+
+    def _show_rows(self, p):
+        shown = set(self.ROWS[p["kind"]])
+        plate = p["airfoil"] in ("arc", "flat")
+        law = p["pitch_law"]
+        hidden = set()
+        if not plate:
+            hidden |= {"plate_t", "plate_camber"}
+        if p["airfoil"] == "flat":
+            hidden.add("plate_camber")
+        if law != "angles":
+            hidden |= {"angle_root", "angle_tip"}
+        if law != "pitch":
+            hidden.add("pitch")
+        if law != "table":
+            hidden.add("table")
+        else:
+            hidden |= {"chord_root", "chord_tip"}
+        if not p["frame"]:
+            hidden |= {"tip_gap", "frame_depth", "frame_wall"}
+        every = set().union(*self.ROWS.values())
+        for key, box in self._inputs.items():
+            if key not in every:
+                continue
+            visible = key in shown and key not in hidden
+            box.setVisible(visible)
+            label = self.form.labelForField(box)
+            if label is not None:
+                label.setVisible(visible)
+
+    def _update(self, *_):
+        p = self.parameters()
+        self._show_rows(p)
+        try:
+            design = fan_design(p)
+        except ValueError as ex:
+            self.info.setText(f"⚠ {ex}")
+            self.curve.set_curve(None)
+            self.buttons.button(QDialogButtonBox.Ok).setEnabled(False)
+            return
+        self.buttons.button(QDialogButtonBox.Ok).setEnabled(True)
+        point = design["point"]
+        if p["kind"] == "propeller":
+            self.curve.set_curve(design["curve"], (point["advance"], point["thrust_n"]),
+                                 ("speed of travel m/s", "thrust N"))
+        else:
+            self.curve.set_curve(design["curve"], (point["flow"] * 3600.0, max(point["pressure_pa"], 0.0)))
+        self.info.setText("\n".join(fan_text(design) + [""] +
+                                    [f"⚠ {text}" for text in design["warnings"]]).rstrip())
+
+
 class MagnetCurve(QWidget):
     """Force against the air gap of an electromagnet, with its return spring."""
 
@@ -41695,6 +42621,12 @@ class MainWindow(QMainWindow):
                                            "shafts: flow from the displacement and the speed, leak "
                                            "through the clearances, torque and power; its curve can "
                                            "drive a Coolant channel in a Thermal study")
+        self.act_fan=QAction(QIcon(os.path.join(icon_dir, "fan.png")),
+                             "Fan / propeller", self, triggered=self._create_fan,
+                             toolTip="Fan / propeller - Axial fan, propeller or centrifugal fan wheel "
+                                     "from blade count, chord and blade angles: fan curve, thrust, "
+                                     "torque and power by blade element momentum theory; its curve "
+                                     "can drive a Fan in an Airflow study")
         self.act_fastener=QAction(QIcon(os.path.join(icon_dir, "fastener.png")),
                                   "Fastener", self, triggered=self._create_fastener,
                                   toolTip="Fastener - Screw, nut, washer or heat-set insert in a "
@@ -41735,7 +42667,7 @@ class MainWindow(QMainWindow):
         self.act_measure=QAction(QIcon(os.path.join(icon_dir, "measurement.png")), "Measurement", self,
                                  checkable=True,toggled=self._set_measure_mode,
                                  toolTip="Measurement — Click edges and corners to measure")
-        tb2.addAction(self.act_gear); tb2.addAction(self.act_thread); tb2.addAction(self.act_pump); tb2.addAction(self.act_gear_pump)
+        tb2.addAction(self.act_gear); tb2.addAction(self.act_thread); tb2.addAction(self.act_pump); tb2.addAction(self.act_gear_pump); tb2.addAction(self.act_fan)
         tb2.addAction(self.act_bearing); tb2.addAction(self.act_spring); tb2.addAction(self.act_fastener); tb2.addAction(self.act_magnet)
         tb2.addAction(self.act_measure)
         tb2.addSeparator()
@@ -45031,6 +45963,59 @@ class MainWindow(QMainWindow):
         self.view3d.update()
         self._st(f"Gear pump {number}: {data['flow_lpm']:.3g} L/min at {data['speed']:g} rpm and "
                  f"{data['pressure']:g} bar, {data['power_w']:.3g} W · Thermal: pump of a Coolant channel")
+
+    def _create_fan(self, _checked=False):
+        """Fan tool: the rotor (and the frame of an axial fan) as parts at the origin, the axis of
+        rotation along +Z, the air leaving towards +Z. Each carries the fan's data ("fan"); the
+        Simulation add-on offers its curve for a Fan of an Airflow study."""
+        if self._busy():
+            return
+        dialog = FanDialog(self, getattr(self, "_last_fan", None))
+        if dialog.exec_() != QDialog.Accepted:
+            return
+        parameters = dialog.parameters()
+        try:
+            data = fan_data(parameters)
+            meshes = fan_meshes(parameters)
+        except Exception as ex:                       # (manifold3d missing or failing)
+            QMessageBox.critical(self, "Fan", f"The fan could not be built:\n{ex}")
+            return
+        self._last_fan = parameters
+        title = {"axial": "Fan", "propeller": "Propeller", "centrifugal": "Fan wheel"}[parameters["kind"]]
+        names = {o["name"] for o in self.state["objects"]}
+        number = 1
+        while any(f"{title} {number} {role}" in names for role in FAN_ROLES):
+            number += 1
+        colors = {"rotor": (0.30, 0.55, 0.85), "frame": (0.25, 0.27, 0.30)}
+        first = None
+        for role in FAN_ROLES:
+            if role not in meshes:
+                continue
+            vertices, triangles = meshes[role]
+            entry = {
+                "type": "imported", "name": f"{title} {number} {role}", "tree_item": None, "parent": None,
+                "visible": True, "opacity": 1.0, "color": colors[role],
+                "position": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0],
+                "mesh_vertices": vertices, "triangles": triangles,
+                "faces": _mesh_face_records([], triangles),
+                "mesh_faces": [], "source_format": "fan", "fixed_position": False,
+                "solid": (list(vertices), triangles),
+                "material": "ABS",
+                "fan": dict(data, role=role, set=f"{title} {number}"),
+            }
+            self._cache_normals(entry)
+            self.state["objects"].append(entry)
+            first = first or entry
+        self.state["selected"] = first
+        self._rebuild_tree()
+        self._mark_dirty()
+        self.view3d.update()
+        if parameters["kind"] == "propeller":
+            self._st(f"{title} {number}: {data['thrust_n']:.3g} N standing still at {data['speed']:g} rpm, "
+                     f"{data['power_w']:.3g} W")
+        else:
+            self._st(f"{title} {number}: {data['free_m3h']:.3g} m³/h free, up to {data['max_pa']:.3g} Pa at "
+                     f"{data['speed']:g} rpm · Simulation: curve of a Fan in an Airflow study")
 
     def _fastener_target(self):
         """The hole the Fastener tool places into: from the selected face of a solid (a hole
@@ -53593,6 +54578,12 @@ class MainWindow(QMainWindow):
                                            set=od["magnet"].get("set", ""))
                     except ValueError:
                         pass
+                if isinstance(od.get("fan"), dict):
+                    try:
+                        e["fan"] = dict(fan_data(od["fan"]), role=od["fan"].get("role", "rotor"),
+                                        set=od["fan"].get("set", ""))
+                    except ValueError:
+                        pass
                 if isinstance(od.get("gear_pump"), dict):
                     try:
                         e["gear_pump"] = dict(gear_pump_data(od["gear_pump"]),
@@ -53764,6 +54755,8 @@ class MainWindow(QMainWindow):
                     d["magnet"]=_json_safe_value(o["magnet"])
                 if o.get("gear_pump"):
                     d["gear_pump"]=_json_safe_value(o["gear_pump"])
+                if o.get("fan"):
+                    d["fan"]=_json_safe_value(o["fan"])
                 if o.get("material"):
                     d["material"]=o["material"]
             else:

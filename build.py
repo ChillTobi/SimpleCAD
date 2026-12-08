@@ -64,7 +64,7 @@ COPY_METADATA = ["numpy", "PyOpenGL", "manifold3d", "ezdxf", "cadquery", "cadque
 #               skfem have compiled or lazily loaded parts)
 #   metadata    package data (pyamg reads its own version from it at import; About shows them)
 ADDON_BUNDLE = {"simplecad_simulation": {
-    "hidden": ["gmsh", "simplecad_structural"],
+    "hidden": ["gmsh", "simplecad_structural", "simplecad_openfoam"],
     "submodules": ["scipy", "pyamg", "skfem"],
     "metadata": ["scipy", "gmsh", "pyamg", "scikit-fem"],
 }}

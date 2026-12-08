@@ -40,7 +40,7 @@ Solver "Airflow + heat (CHT)":
     number against Colebrook and Gnielinski), or the earlier mixing-length eddy viscosity; a
     thermal wall function for coarse cells. Fans (fixed flow or
     fan curve) and vents (pressure loss from the free area) open the walls they overlap.
-  * checked against the de Vahl Davis heated cavity (Ra 1e3 … 1e6, Nu within 2 %).
+  * checked against the de Vahl Davis heated cavity (Ra 1e3 … 1e6, Nu within 3 %).
 
   * steady state, or over time: implicit time steps, each converged by inner iterations.
 
@@ -94,7 +94,7 @@ import ctypes
 import SimpleCAD as cad        # the running application (SimpleCAD.load_addon registers it)
 
 ADDON_TITLE = "Simulation"
-ADDON_VERSION = "2.13"          # add-on release, shown in SimpleCAD's Help → About
+ADDON_VERSION = "2.14"          # add-on release, shown in SimpleCAD's Help → About
 THERMAL_FORMAT = "simplecad-thermal-study"
 THERMAL_EXTENSION = ".thml"
 THERMAL_DEFAULT_NAME = "Untitled"
@@ -8381,8 +8381,8 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
     # hierarchy is built with the coarse matrices (every tenth iteration) and kept in between
     multigrid_levels = {}
 
-    def multigrid(matrix, key, refresh, symmetric=True):
-        if not FLOW_MULTIGRID or matrix.shape[0] < FLOW_MULTIGRID_CELLS:
+    def multigrid(matrix, key, refresh, symmetric=True, force=False):
+        if not FLOW_MULTIGRID or (matrix.shape[0] < FLOW_MULTIGRID_CELLS and not force):
             return None
         if refresh or key not in multigrid_levels:
             multigrid_levels[key] = None
@@ -9419,22 +9419,26 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
             lu = coarse[key]
             preconditioner = spla.LinearOperator(matrix.shape, dtype=float, matvec=lambda v: inverse * v + P_ext @ lu.solve(P_ext.T @ v))
         else:
-            preconditioner = multigrid(nearby, "energy", refresh, symmetric=False) or \
+            preconditioner = multigrid(nearby, "energy", refresh, symmetric=False,
+                                       force=coarse.get("energy_slow", 0) == 1) or \
                 two_level(nearby, "energy", refresh)
-        # a thin grid (a long duct, a flat board) is solved directly once the iterative solver
-        # has needed hundreds of steps: its coarse blocks do not reach along such a domain
+        # a thin grid (a long duct, a flat board) needs hundreds of steps with the coarse blocks,
+        # which do not reach along such a domain: it goes on with multigrid and, where that is
+        # slow too, with a direct solution
         band_e = N // max(shape)
         counter = [0]
 
         def count(_x):
             counter[0] += 1
-        if coarse.get("energy_direct") and between is None and N * band_e * band_e < 5e9:
+        if coarse.get("energy_slow", 0) == 2 and between is None and N * band_e * band_e < 5e9:
             solution, _info = spla.spsolve(matrix.tocsc(), rhs), 0
         else:
             solution, _info = spla.bicgstab(matrix, rhs, x0=start, rtol=0.0, atol=tolerance,
                                             maxiter=1000, M=preconditioner, callback=count)
             if counter[0] > 150:
-                coarse["energy_direct"] = True
+                multigrid_levels.pop("energy", None)
+                coarse["energy_slow"] = coarse.get("energy_slow", 0) + 1 \
+                    if FLOW_MULTIGRID and not (face_channels or junctions) and N < FLOW_MULTIGRID_CELLS else 2
         if not np.all(np.isfinite(solution)):
             raise ThermalError("The temperatures did not converge.")
         for j in junctions:

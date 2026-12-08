@@ -658,6 +658,8 @@ VOLUME_FRAME_BUDGET = 25_000_000   # node temperatures kept for section views (a
 VELOCITY_FRAME_BUDGET = 15_000_000  # velocity components kept of a transient airflow run
 TRANSIENT_TOLERANCE = 1e-7     # relative residual of each time step (well below the step error)
 COARSE_BLOCK = 4               # grid nodes per edge of a coarse block of the preconditioner
+TOP_SHARE = 0.5              # natural convection on top of a body that loses heat all round
+CONTACT_BONDED = 1e-9          # m²K/W: a contact resistance up to this counts as bonded
 
 
 def _coarse_space(node_index, block):
@@ -1339,7 +1341,8 @@ CONDITION_HINTS = {
             "open surface losing heat to the room. 'Large volume': the faces see liquid at a "
             "fixed temperature.",
     "fixed": "The faces are held at this temperature, e.g. a part clamped to a cold plate or a "
-             "water-cooled surface.",
+             "water-cooled surface. They exchange heat with their part only, unless 'The air "
+             "touches the faces' is ticked (a heated surface standing in the air).",
     "flux": "This heat enters through the faces (e.g. a heating foil or a known load). The faces "
             "still exchange heat with the air.",
     "convection": "Own heat transfer coefficient and air temperature for these faces, e.g. a fan-"
@@ -1378,7 +1381,7 @@ CONDITION_HINTS = {
 
 def condition_new(kind, name):
     return {"name": name, "kind": kind, "enabled": True, "faces": [],
-            "temperature_c": 25.0,                                  # fixed
+            "temperature_c": 25.0, "in_air": False,                 # fixed (in_air: the air touches the faces)
             "flux_mode": "total", "power_w": 1.0, "flux_w_m2": 1000.0,  # flux
             "profile": None, "thermostat": None,                    # flux: time profile, control
             "h": 25.0, "fluid_ambient": True, "fluid_c": 25.0,      # convection
@@ -1448,6 +1451,7 @@ def condition_settings(data):
     condition["profile"] = profile_settings(data.get("profile"))
     condition["thermostat"] = thermostat_settings(data.get("thermostat"))
     condition["fluid_ambient"] = bool(data.get("fluid_ambient", True))
+    condition["in_air"] = bool(data.get("in_air", False))
     condition["faces"] = [{"component": str(ref["component"]), "body": int(ref["body"]),
                            "face": int(ref["face"]),
                            "signature": [float(x) for x in ref.get("signature", [])]}
@@ -2317,12 +2321,16 @@ def voxelize(V_cells, shape):
 def _natural_h(dT, length, orientation):
     """Natural-convection coefficient W/(m²·K) of air (simplified correlations, Holman):
     orientation 0 = vertical, 1 = hot surface facing up, 2 = facing down. `length` in m: the
-    height of a vertical surface, the side length of a horizontal one."""
+    height of a vertical surface, the side length of a horizontal one.
+    Facing down: Nu = 0.52 · Ra^(1/5) on area / perimeter, a quarter of the side length
+    (Radziemska & Lewandowski; Incropera). The older 0.27 · Ra^(1/4) on the side length
+    (0.59 · (ΔT / L)^(1/4)) is a third lower: a plate of 100 mm that loses 5 W downwards only
+    read 139 K above the air, the Airflow solver 87 K (now 88 K)."""
     dT = np.maximum(dT, 0.05)
     ra = 9.3e7 * dT * length ** 3                     # Rayleigh number of air near 300 K
     vertical = np.where(ra < 1e9, 1.42 * (dT / length) ** 0.25, 1.31 * dT ** (1.0 / 3.0))
     up = np.where(ra < 1e7, 1.32 * (dT / length) ** 0.25, 1.52 * dT ** (1.0 / 3.0))
-    down = 0.59 * (dT / length) ** 0.25
+    down = 0.92 * dT ** 0.2 / length ** 0.4
     return np.select([orientation == 0, orientation == 1], [vertical, up], down)
 
 
@@ -4961,8 +4969,28 @@ def _channel_factor(dT, gap, length, share):
     return 1.0 / np.sqrt(1.0 + c / (2.873 * np.maximum(ra, 1e-30) ** 1.5))
 
 
-def _group_extents(owner, bodies):
-    """Size (x, y, z in mm) of the group of touching bodies every body belongs to."""
+def _outline_cells(shape):
+    """Length, in cells, of the outline of a flat shape on a grid (bool, 2-D): counted along the
+    cell edges, which is exact for edges along the grid; a slanted or curved outline is a
+    staircase there, so it is also taken from its crossings with lines in four directions
+    (Cauchy–Crofton), scaled to agree for edges along the grid, and the shorter one counts."""
+    m = np.pad(np.asarray(shape, bool), 1)
+    straight = int((m[1:] != m[:-1]).sum() + (m[:, 1:] != m[:, :-1]).sum())
+    diagonal = int((m[1:, 1:] != m[:-1, :-1]).sum() + (m[1:, :-1] != m[:-1, 1:]).sum())
+    return min(float(straight), (straight + diagonal / math.sqrt(2.0)) / (1.0 + math.sqrt(2.0)))
+
+
+GROUP_GAP = 10.0               # mm: narrower gaps in a group's footprint count as filled
+
+
+def _group_extents(owner, bodies, h_mm):
+    """Size (x, y, z in mm) of the group of touching bodies every body belongs to, how much
+    shorter the side length of the group's footprint (4 · area / outline, seen from above) is
+    than that of the rectangle around it (1 for a rectangle; two crossed bars, an L or a frame
+    are much smaller than their bounding box; gaps narrower than GROUP_GAP, as between the
+    fins of a heat sink, count as filled: the air in them is no free air), and the group of
+    every body (a body index)."""
+    _sp, _spla, ndi, _tree = _scipy()
     parent = list(range(len(bodies)))
 
     def root(i):
@@ -4982,7 +5010,27 @@ def _group_extents(owner, bodies):
         r = root(index)
         low[r] = np.minimum(low.get(r, body["low"]), body["low"])
         high[r] = np.maximum(high.get(r, body["high"]), body["high"])
-    return [high[root(i)] - low[root(i)] for i in range(len(bodies))]
+    # the footprints: the grid columns (x, y) that hold cells of each group
+    roots = np.array([root(i) for i in range(len(bodies))], np.int64)
+    I, J, K = np.nonzero((owner >= 0) & (owner < len(bodies)))
+    n_columns = owner.shape[0] * owner.shape[1]
+    keys = np.unique(roots[owner[I, J, K]] * n_columns + I * owner.shape[1] + J)
+    del I, J, K
+    reach = max(1, int(math.ceil(GROUP_GAP / (2.0 * h_mm))))
+    slender = {}
+    for r in low:
+        i, j = np.divmod(keys[np.searchsorted(keys, r * n_columns):
+                              np.searchsorted(keys, (r + 1) * n_columns)] - r * n_columns,
+                         owner.shape[1])
+        if not len(i):
+            slender[r] = 1.0
+            continue
+        nx, ny = int(np.ptp(i)) + 1, int(np.ptp(j)) + 1
+        column = np.zeros((nx + 2 * reach, ny + 2 * reach), bool)
+        column[i - i.min() + reach, j - j.min() + reach] = True
+        column = ndi.binary_closing(column, np.ones((2 * reach + 1,) * 2, bool))
+        slender[r] = min(1.0, 4.0 * column.sum() / _outline_cells(column) * (nx + ny) / (2.0 * nx * ny))
+    return [high[r] - low[r] for r in roots], [slender[r] for r in roots], roots
 
 
 def detect_contacts(jobs, settings, progress=None):
@@ -5084,9 +5132,9 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
         del labels
     sheltered_cells = int(sheltered.sum()) if sheltered is not None else 0
     del sheltered
-    # liquids: a closed passage or a lidded container next to liquid faces is opened (its
-    # faces then take the liquid condition); a bath that fills its container becomes a body of
-    # its own (well mixed), the liquid below the fill level
+    # liquids: a closed passage or a lidded container next to the faces of a coolant or a large
+    # bath is opened (its faces then take the liquid condition); a bath that fills its
+    # container becomes a body of its own (well mixed), the liquid below the fill level
     container_baths = [c for c in baths if c["bath_mode"] == "container"]
     if coolants or baths:
         grid_faces = [origin[a] + np.arange(shape[a] + 1) * h_mm for a in range(3)]
@@ -5094,8 +5142,9 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
         if cavity_cells:
             labels, _count = ndi.label(owner == air_index)
             opened = set()
-            for c in coolants + baths:
-                seeds = _liquid_seed_cells(*triangles[id(c)], grid_faces, owner < 0, 0.5 * h_mm)
+            for c in coolants + [c for c in baths if c["bath_mode"] != "container"]:
+                seeds = _liquid_seed_cells(*triangles[id(c)], grid_faces, owner == air_index,
+                                           0.5 * h_mm)
                 opened |= set(np.unique(labels[seeds]).tolist()) - {0}
             if opened:
                 owner[np.isin(labels, sorted(opened))] = -1
@@ -5138,7 +5187,7 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
     I, J, K = np.nonzero(owner >= 0)
     element_body = owner[I, J, K].astype(np.int64)
     n_elements = len(I)
-    group_extent = _group_extents(owner, bodies)
+    group_extent, group_slender, group_of = _group_extents(owner, bodies, h_mm)
     cells = np.bincount(element_body, minlength=air_index + 1)
     for index, body in enumerate(bodies):
         body["cells"] = int(cells[index])
@@ -5182,41 +5231,70 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                                           np.full(len(chosen), h_mm), layer, layers,
                                           np.full(len(chosen), h_mm))
     k_element = k_base.copy()
-    contact_extra = None
-    # contacts: half of a contact's resistance goes into each of the two cell layers that touch,
-    # as a lower conductivity across the contact, h / (h / k + R / 2) (exact for the heat flow
-    # through a plane joint); the touching faces are kept for the heat through each contact
+    # contacts: the touching cell faces of each pair of bodies. With a resistance, the two bodies
+    # do not share the nodes of these faces: the smaller body gets nodes of its own there, each
+    # joined to the other body's node by the conductance of a quarter cell face, h² / (4 R). So
+    # the temperature jumps across the contact, and no heat gets around the resistance through
+    # nodes that belong to both sides (it would, sideways, wherever one body is larger than the
+    # contact). The first nodes stay the grid nodes (nodes_global); the copies follow them.
     contacts = list(contacts or ())
-    contact_faces = [[] for _contact in contacts]
+    contact_faces = [[] for _contact in contacts]    # (cells, the cells they touch at +axis, axis)
+    contact_links = {}                               # contact → [(nodes, nodes across, W/K each)]
+    n_primary = n_nodes
+    node_primary = None                              # the grid node (index) of every node
+    node_copies = {}                                 # body → its own node at each grid node, or -1
     if contacts:
         n_owner = air_index + 1
-        resistance = np.zeros((n_owner, n_owner))
         number = np.full((n_owner, n_owner), -1)
         for index, contact in enumerate(contacts):
             a, b = contact["pair"]
-            resistance[a, b] = resistance[b, a] = max(0.0, float(contact["R"]))
             number[a, b] = number[b, a] = index
         cell_id = (I.astype(np.int64) * shape[1] + J) * shape[2] + K      # ascending (C order)
-        extra = np.zeros((n_elements, 3))
         padded_owner = np.pad(owner, 1, constant_values=-1)
-        for direction in range(6):
-            axis, side = divmod(direction, 2)
-            offset = np.zeros(3, int); offset[axis] = 1 if side else -1
+        for axis in range(3):
+            offset = np.zeros(3, int); offset[axis] = 1
             neighbour = padded_owner[I + 1 + offset[0], J + 1 + offset[1],
                                      K + 1 + offset[2]].astype(np.int64)
             which = np.full(n_elements, -1)
             valid = neighbour >= 0
             which[valid] = number[element_body[valid], neighbour[valid]]
             touching = np.nonzero(which >= 0)[0]
-            extra[touching, axis] += resistance[element_body[touching], neighbour[touching]] / 2.0
-            if side == 1 and len(touching):              # each touching face once
-                other = np.searchsorted(cell_id, cell_id[touching] + (offset[0] * shape[1] + offset[1])
-                                        * shape[2] + offset[2])
-                for index in np.unique(which[touching]):
-                    chosen = which[touching] == index
-                    contact_faces[int(index)].append((touching[chosen], other[chosen], axis))
+            if not len(touching):
+                continue
+            other = np.searchsorted(cell_id, cell_id[touching] + (offset[0] * shape[1] + offset[1])
+                                    * shape[2] + offset[2])
+            for index in np.unique(which[touching]):
+                chosen = which[touching] == index
+                contact_faces[int(index)].append((touching[chosen], other[chosen], axis))
         del padded_owner
-        contact_extra = extra
+        face_high = [np.nonzero(_CORNERS[:, axis] == 1)[0] for axis in range(3)]
+        face_low = [np.nonzero(_CORNERS[:, axis] == 0)[0] for axis in range(3)]
+        resistive = [index for index, contact in enumerate(contacts)
+                     if contact["R"] > CONTACT_BONDED and contact_faces[index]]
+        own = {}                                     # body → the grid nodes it gets copies of
+        for index in resistive:
+            a, b = contacts[index]["pair"]
+            smaller = a if bodies[a]["cells"] <= bodies[b]["cells"] else b
+            own.setdefault(smaller, []).extend(conn[rows][:, face_high[axis]].ravel()
+                                               for rows, _other, axis in contact_faces[index])
+        primary = [np.arange(n_nodes)]
+        for index, parts in own.items():
+            shared = np.unique(np.concatenate(parts))
+            lookup = np.full(n_primary, -1, np.int64)
+            lookup[shared] = n_nodes + np.arange(len(shared))
+            chosen = np.nonzero(element_body == index)[0]
+            moved = lookup[conn[chosen]]
+            conn[chosen] = np.where(moved >= 0, moved, conn[chosen])
+            node_copies[index] = lookup
+            primary.append(shared)
+            n_nodes += len(shared)
+        if own:
+            node_primary = np.concatenate(primary)
+        for index in resistive:
+            each = h * h / (4.0 * contacts[index]["R"])
+            contact_links[index] = [(conn[rows][:, face_high[axis]].ravel(),
+                                     conn[other][:, face_low[axis]].ravel(), each)
+                                    for rows, other, axis in contact_faces[index]]
     # bath bodies: the film on the wetted faces (natural convection in the liquid) is a
     # resistance 1/h between the liquid cells and the solid cells they touch, split like a
     # contact resistance; h follows the temperatures (update_film)
@@ -5264,11 +5342,10 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                 messages.append(f"⚠ The liquid of '{bodies[index]['bath']['name']}' touches no part.")
 
     def effective_k(k, elements=slice(None)):
-        """Conductivities with the contact layers (and bath films) of the elements."""
-        if contact_extra is None and film_extra is None:
+        """Conductivities with the bath films of the elements."""
+        if film_extra is None:
             return k
-        extra = (0.0 if contact_extra is None else contact_extra[elements]) + \
-            (0.0 if film_extra is None else film_extra[elements])
+        extra = film_extra[elements]
         return np.where(extra > 0, h / (h / k + extra), k)
 
     k_element = np.array(effective_k(k_base))        # a copy: k_base stays the 20 °C value
@@ -5277,26 +5354,49 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
         for b in range(8):
             pairs[_offset_index(_CORNERS[b] - _CORNERS[a])].append((a, b))
 
-    def nodal_values(elements, k, pattern=None, corners=None):
+    # cells with nodes of their own at a contact: their matrix entries do not fit the 27 grid
+    # offsets of a node, they are kept entry by entry behind those of each matrix row
+    split = np.nonzero((conn >= n_primary).any(1))[0]
+    split_position = np.full(n_elements, -1)
+    split_position[split] = np.arange(len(split))
+
+    def nodal_values(elements, k, corners=None):
         """(27, nodes) conduction-matrix entries of the elements (all: slice(None)) with the
-        conductivities k (n, 3); `pattern` receives the non-zero structure. `corners` = the
+        conductivities k (n, 3), without the cells at a contact resistance. `corners` = the
         elements' corner nodes as (8, n) (contiguous rows; faster when assembled often)."""
         values = np.zeros((27, n_nodes))
+        if len(split):
+            k = np.where((split_position[elements] >= 0)[:, None], 0.0, k)
         kx, ky, kz = (k[:, axis] * h for axis in range(3))
         nodes = np.ascontiguousarray(conn[elements].T) if corners is None else corners
         for offset, offset_pairs in pairs.items():
             for a, b in offset_pairs:
                 values[offset] += np.bincount(nodes[a], kx * _KX[a, b] + ky * _KY[a, b] +
                                               kz * _KZ[a, b], n_nodes)
-                if pattern is not None:
-                    pattern[offset] |= np.bincount(nodes[a], minlength=n_nodes) > 0
         return values
 
-    present = np.zeros((27, n_nodes), bool)
-    values = nodal_values(slice(None), k_element, present)
+    present = np.zeros((27, n_nodes), bool)          # the non-zero structure, by grid offset
+    grid_corners = (conn if node_primary is None else node_primary[conn]).T
+    for offset, offset_pairs in pairs.items():
+        for a, b in offset_pairs:
+            present[offset, grid_corners[a]] = True
+    del grid_corners
     rank = (np.cumsum(present, axis=0) - present).astype(np.int32)    # entries before an offset
+    in_grid = present.sum(0)
+    extra_key = None                                 # row · nodes + column of the other entries
+    if n_nodes > n_primary:
+        rows = np.repeat(conn[split], 8, axis=1)                   # corner a of the pair (a, b)
+        cols = np.tile(conn[split], (1, 8))
+        keys = [(rows * n_nodes + cols)[(rows >= n_primary) | (cols >= n_primary)]]
+        for links in contact_links.values():
+            for near, far, _each in links:
+                keys += [near * n_nodes + far, far * n_nodes + near]
+        extra_key = np.unique(np.concatenate(keys))
+        extra_row = extra_key // n_nodes
+        del rows, cols, keys
     indptr = np.zeros(n_nodes + 1, np.int64)
-    np.cumsum(present.sum(0), out=indptr[1:])
+    np.cumsum(in_grid if extra_key is None else in_grid + np.bincount(extra_row, minlength=n_nodes),
+              out=indptr[1:])
     nnz = int(indptr[-1])
     indices = np.empty(nnz, np.int32)
     global_offset = (_OFFSETS[:, 0] * ny1 + _OFFSETS[:, 1]) * nz1 + _OFFSETS[:, 2]
@@ -5304,6 +5404,30 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
         rows = np.nonzero(present[offset])[0]
         slots = indptr[rows] + rank[offset, rows]
         indices[slots] = np.searchsorted(nodes_global, nodes_global[rows] + global_offset[offset])
+    if extra_key is not None:        # behind the grid entries of the row; their columns are higher
+        extra_slot = indptr[extra_row] + in_grid[extra_row] + np.arange(len(extra_row)) - \
+            np.searchsorted(extra_row, extra_row)
+        indices[extra_slot] = extra_key % n_nodes
+        del extra_row
+    del in_grid
+
+    def entry_slots(rows, cols, offset):
+        """Places in the matrix data of the entries (rows, cols); `offset`: the grid offset from
+        the row's node to the column's node."""
+        slots = indptr[rows] + rank[offset, rows]
+        if extra_key is not None:
+            own = (rows >= n_primary) | (cols >= n_primary)
+            slots[own] = extra_slot[np.searchsorted(extra_key, rows[own] * n_nodes + cols[own])]
+        return slots
+
+    centre = _offset_index((0, 0, 0))
+    if len(split):
+        split_slots = np.empty((len(split), 64), np.int64)
+        for a in range(8):
+            for b in range(8):
+                split_slots[:, 8 * a + b] = entry_slots(conn[split, a], conn[split, b],
+                                                        _offset_index(_CORNERS[b] - _CORNERS[a]))
+        split_matrix = np.stack([_KX.ravel(), _KY.ravel(), _KZ.ravel()]) * h      # (3, 64)
 
     def matrix_data(values):
         """CSR data of (27, nodes) matrix entries."""
@@ -5313,8 +5437,22 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
             data[indptr[rows] + rank[offset, rows]] = values[offset, rows]
         return data
 
-    data_k = matrix_data(values)
-    del values
+    def conduction_data(elements, k, corners=None):
+        """CSR data of the conduction matrix of the elements (see nodal_values)."""
+        data = matrix_data(nodal_values(elements, k, corners))
+        if len(split):
+            position = split_position[elements]
+            chosen = np.nonzero(position >= 0)[0]
+            np.add.at(data, split_slots[position[chosen]], k[chosen] @ split_matrix)
+        return data
+
+    data_k = conduction_data(slice(None), k_element)
+    for links in contact_links.values():             # the conductances across the contacts
+        for near, far, each in links:
+            np.add.at(data_k, entry_slots(near, near, centre), each)
+            np.add.at(data_k, entry_slots(far, far, centre), each)
+            np.add.at(data_k, entry_slots(near, far, centre), -each)
+            np.add.at(data_k, entry_slots(far, near, centre), -each)
     # temperature-dependent conductivity: the elements of bodies with a k(T) table are
     # re-assembled with the conductivity at their mean temperature (the rest stays as it is)
     k_tabled = [index for index, body in enumerate(bodies) if body["k_curve"] is not None and
@@ -5334,8 +5472,7 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                                                 + film_elements + [cavity_air]))
         tab_body = element_body[tab_elements]
         tab_corners = np.ascontiguousarray(conn[tab_elements].T)
-        data_static = data_k - matrix_data(nodal_values(tab_elements, k_element[tab_elements],
-                                                        corners=tab_corners))
+        data_static = data_k - conduction_data(tab_elements, k_element[tab_elements], tab_corners)
         tab_air = np.nonzero(tab_body == air_index)[0] if len(cavity_air) else np.zeros(0, np.int64)
         if len(tab_air):
             air_corners = tab_corners[:, tab_air]
@@ -5368,7 +5505,7 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
         nonlocal data_k
         k_tab = effective_k(k_base[tab_elements] * ratio[:, None], tab_elements)
         k_element[tab_elements] = k_tab
-        data_k = data_static + matrix_data(nodal_values(tab_elements, k_tab, corners=tab_corners))
+        data_k = data_static + conduction_data(tab_elements, k_tab, tab_corners)
 
     # component junctions (two-resistor model): the die is a node joined to the nodes of the
     # package top by 1/θ top and to those of the board below it by 1/θ board, each node by its
@@ -5441,7 +5578,9 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                 controlled.append((body["name"], body["thermostat"], "source", index))
             profiled.append((unit, body["profile"], body["power"], "source", index, slot))
     load_source = np.bincount(conn.ravel(), np.repeat(element_power / 8.0, 8), n_nodes) + load_junction
-    del element_power, load_junction
+    del load_junction
+    if not contacts:
+        del element_power
 
     # exposed faces (towards outside air)
     padded = np.pad(owner, 1, constant_values=-1)
@@ -5483,8 +5622,8 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
             rows = face_nodes[selected, p]
             for q in range(4):
                 offset = _offset_index(_CORNERS[corners[q]] - _CORNERS[corners[p]])
-                face_slots[selected, 4 * p + q] = indptr[rows] + rank[offset, rows]
-    diagonal_slots = indptr[:-1] + rank[_offset_index((0, 0, 0))]     # heat capacity goes here
+                face_slots[selected, 4 * p + q] = entry_slots(rows, face_nodes[selected, q], offset)
+    diagonal_slots = entry_slots(np.arange(n_nodes), np.arange(n_nodes), centre)   # heat capacity
     if not dynamic:
         del rank, present
     # staircase correction: the voxel surface of a slanted or curved face is larger than the
@@ -5509,10 +5648,12 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
     # take area / perimeter). Both lengths are those of the group of touching bodies: the air
     # flows around the whole stack, so a small part on a larger one is not cooled like a part
     # hanging alone in free air (a 2 W source on a plastic block read 18 K cooler than the
-    # Airflow solver that way, 4 K with the lengths of the group)
+    # Airflow solver that way, 4 K with the lengths of the group). The side length is that of
+    # the group's footprint, not of the rectangle around it (see _group_extents: two crossed
+    # bars read 9 K warmer than the Airflow solver with the square around them)
     group_vertical = np.array([max(e[2], 5.0) / 1000.0 for e in group_extent] + [1.0])
-    group_horizontal = np.array([max(2.0 * e[0] * e[1] / (e[0] + e[1] + 1e-12), 5.0) / 1000.0
-                                 for e in group_extent] + [1.0])
+    group_horizontal = np.array([max(2.0 * e[0] * e[1] / (e[0] + e[1] + 1e-12) * slender, 5.0) / 1000.0
+                                 for e, slender in zip(group_extent, group_slender)] + [1.0])
     air_length = np.where(orientation == 0, group_vertical[face_body], group_horizontal[face_body])
     face_emissivity = np.array([body["emissivity"] for body in bodies] + [0.0])[face_body]
     exposed_area = np.bincount(face_body, face_area, air_index + 1)
@@ -5573,7 +5714,10 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
     insulated_faces = condition_mask("insulated")
     fixed_faces = condition_mask("fixed")
     own_convection = condition_mask("convection")
-    no_exchange = insulated_faces | fixed_faces
+    # a fixed-temperature face is covered by what holds it (no convection, no radiation), unless
+    # the air touches it: then it exchanges heat like any other face, at its temperature
+    no_exchange = insulated_faces | (fixed_faces & ~np.isin(face_condition, [
+        i for i, c in enumerate(conditions) if c["kind"] == "fixed" and c.get("in_air")]))
     own_h = np.zeros(n_faces)
     face_ambient = np.full(n_faces, float(ambient))       # air temperature of every face
     load_flux = np.zeros(n_nodes)
@@ -5795,6 +5939,31 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
         t = mean @ v
         return mean.T @ (exchange["diagonal"] * t + exchange["between"] @ t)
 
+    # The air that reaches a face looking up has passed the faces below it. On a body that
+    # loses heat all round it arrives warm, so the top is cooled less than the plate heated on
+    # top only that the correlation stands for (Airflow: 0.7 of it on a plate with both faces
+    # free, 0.5 … 0.6 on blocks and cubes). Per group of touching bodies, by how much area
+    # looks down and sideways for the area that looks up, and by how warm those faces are
+    # against the faces on top: with the faces below insulated the full value stays, and
+    # nearly so with them cold (a source on a plastic block). (Without it the upper of two
+    # stacked blocks gave off 2.8 W of 5 W, in Airflow 2.2 W.)
+    group_index = np.append(group_of, air_index)[face_body]
+    in_air = ~(no_exchange | liquid_faces)
+    looks_up = in_air & (orientation == 1)
+    looks_elsewhere = in_air & (orientation != 1)
+    area_up = np.bincount(group_index[looks_up], face_area[looks_up], air_index + 1)
+    area_below = np.bincount(group_index[looks_elsewhere], face_area[looks_elsewhere], air_index + 1)
+    covered = 1.0 - np.exp(-area_below / np.maximum(area_up, 1e-30))
+
+    def top_share(face_t):
+        warm = face_area * np.maximum(face_t - ambient, 0.0)
+        above = np.bincount(group_index[looks_up], warm[looks_up], air_index + 1) / \
+            np.maximum(area_up, 1e-30)
+        below = np.bincount(group_index[looks_elsewhere], warm[looks_elsewhere], air_index + 1) / \
+            np.maximum(area_below, 1e-30)
+        share = 1.0 - (1.0 - TOP_SHARE) * covered * np.clip(below / np.maximum(above, 1e-9), 0.0, 1.0)
+        return np.where(orientation == 1, share[group_index], 1.0)
+
     def face_coefficients(T):
         """(convection h, radiation h) per exposed face for the nodal temperatures T."""
         face_t = T[face_nodes].mean(1)
@@ -5803,7 +5972,8 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
         else:
             mean = np.bincount(face_body, face_t * face_area, air_index + 1) / \
                 np.maximum(exposed_area, 1e-30)
-            convection = _natural_h(mean[face_body] - ambient, air_length, orientation)
+            convection = _natural_h(mean[face_body] - ambient, air_length, orientation) * \
+                top_share(face_t)
             if in_channel.any():
                 rise = np.maximum(mean - ambient, 0.05)
                 rise[air_index] = 0.0
@@ -5835,19 +6005,24 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
     # size; every new vertex is interpolated from (up to) 8 nodes with fixed weights, so each
     # stored temperature field (one, or one per frame of a transient run) gives its colours
     step(43, "Preparing the result surfaces...")
+    node_grid = nodes_global if node_primary is None else nodes_global[node_primary]
     node_index = np.empty((n_nodes, 3), np.int64)
-    node_index[:, 0] = nodes_global // (ny1 * nz1)
-    node_index[:, 1] = (nodes_global // nz1) % ny1
-    node_index[:, 2] = nodes_global % nz1
+    node_index[:, 0] = node_grid // (ny1 * nz1)
+    node_index[:, 1] = (node_grid // nz1) % ny1
+    node_index[:, 2] = node_grid % nz1
+    del node_grid
     node_points = origin + node_index * h_mm
     total_area = sum(body["area"] for body in bodies)
     edge = max(h_mm, math.sqrt(2.0 * total_area / DISPLAY_TRIANGLE_LIMIT))
     surface, tree = {}, None
-    for body in bodies:
+    for number, body in enumerate(bodies):
         if body.get("synthetic"):                     # the liquid of a bath has no own mesh
             continue
         vertices, triangles = refine_triangles(body["V"], body["T"], edge)
         index, weights = _surface_weights(vertices, origin, h_mm, shape, nodes_global)
+        if number in node_copies:                     # its own side of a contact resistance
+            copies = node_copies[number][index]
+            index = np.where(copies >= 0, copies, index)
         lost = weights.sum(1) <= 0
         if lost.any():                       # no node around: take the nearest one
             if tree is None:
@@ -6131,7 +6306,7 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
         frame_steps = np.array([0])
         frame_times = np.array([0.0])
         frames = T[used][None, :].astype(np.float32)
-        volume_frames = T[None, :].astype(np.float32)
+        volume_frames = T[None, :n_primary].astype(np.float32)
         volume_index = np.array([0])
         hottest = int(np.argmax(T))
         hot_points = node_points[hottest][None, :]
@@ -6182,7 +6357,7 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
         stride = max(1, int(math.ceil(len(frame_steps) * n_nodes / VOLUME_FRAME_BUDGET)))
         volume_index = np.unique(np.r_[np.arange(0, len(frame_steps), stride), len(frame_steps) - 1])
         volume_slot = {int(f): s for s, f in enumerate(volume_index)}
-        volume_frames = np.empty((len(volume_index), n_nodes), np.float32)
+        volume_frames = np.empty((len(volume_index), n_primary), np.float32)
         hot_points = np.empty((len(frame_steps), 3))
         hot_values = np.empty(len(frame_steps))
         stats = np.empty((n_steps + 1, 3, len(bodies)))
@@ -6199,7 +6374,7 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
             if frame is not None:
                 frames[frame] = T[used]
                 if frame in volume_slot:
-                    volume_frames[volume_slot[frame]] = T
+                    volume_frames[volume_slot[frame]] = T[:n_primary]
                 hottest = int(np.argmax(T))
                 hot_points[frame] = node_points[hottest]
                 hot_values[frame] = T[hottest]
@@ -6329,18 +6504,42 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
         condition_results.append({"name": condition["name"], "kind": condition["kind"],
                                   "cell_faces": int(mask.sum()), "heat": heat,
                                   "area_mm2": float(face_area[mask].sum() * 1e6)})
-    # heat through each contact (from body a to body b) from the mean temperatures of the two
-    # touching cells and the conductance between their centres
+    # heat through each contact (from body a to body b): with a resistance from the jump between
+    # the nodes of the two sides; bonded, from what the cells of each body pass on to the nodes
+    # of the contact (K·T of the cell there, less its share of the cell's own power): what one
+    # body gives, the other takes, but for the little that leaves at the rim; their mean counts
+    # (next to a package with a junction, whose power enters at these nodes, the other body's)
     contact_results = []
+    if contacts:
+        power_now = element_power.copy()
+        for _unit, _profile, _nominal, kind, index, _slot in profiled:
+            if kind == "source" and index not in junction_unit:
+                power_now[element_body == index] += body_power_now[index] / bodies[index]["cells"]
+
+        def passed_on(body, at):
+            """W the cells of a body pass on to the marked nodes."""
+            elements = np.nonzero(element_body == body)[0]
+            here = at[conn[elements]]
+            elements, here = elements[here.any(1)], here[here.any(1)]
+            t = T[conn[elements]]
+            flow = sum(k_element[elements, axis:axis + 1] * h * (t @ matrix)
+                       for axis, matrix in enumerate((_KX, _KY, _KZ)))
+            return float(((power_now[elements, None] / 8.0 - flow) * here).sum())
     for index, contact in enumerate(contacts):
-        a, _b = contact["pair"]
+        a, b = contact["pair"]
         heat, faces = 0.0, 0
-        for rows, other, axis in contact_faces[index]:
-            t_row, t_other = T[conn[rows]].mean(1), T[conn[other]].mean(1)
-            conductance = h * h / (h / (2.0 * k_element[rows, axis]) +
-                                   h / (2.0 * k_element[other, axis]))
-            sign = np.where(element_body[rows] == a, 1.0, -1.0)
-            heat += float((sign * conductance * (t_row - t_other)).sum())
+        if index not in contact_links and contact_faces[index]:
+            at = np.zeros(n_nodes, bool)
+            for rows, _other, axis in contact_faces[index]:
+                at[conn[rows][:, face_high[axis]]] = True
+            given, taken = passed_on(a, at), -passed_on(b, at)
+            heat = taken if a in junction_unit else given if b in junction_unit else \
+                0.5 * (given + taken)
+        for part, (rows, other, axis) in enumerate(contact_faces[index]):
+            if index in contact_links:
+                near, far, each = contact_links[index][part]
+                sign = np.repeat(np.where(element_body[rows] == a, 1.0, -1.0), 4)
+                heat += float((sign * each * (T[near] - T[far])).sum())
             faces += len(rows)
         area = faces * h * h
         contact_results.append({"name": contact["name"], "kind": contact["kind"],
@@ -6774,16 +6973,20 @@ SST_RELAX = 0.7               # under-relaxation of k and ω
 
 
 FLOW_SNAP_SHARE = 0.3        # part faces closer together than this share of the cell size merge
+FLOW_POOR_K = 5.0            # W/m·K: below it a plate under a heat source gets FLOW_PLATE_CELLS
+FLOW_PLATE_CELLS = 3         # cells through its thickness …
+FLOW_PLATE_SHARE = 0.2       # … as long as they stay thicker than this share of the cell size
 
 
-def _stretched_axis(lo_dom, lo_fine, hi_fine, hi_dom, h, planes=()):
+def _stretched_axis(lo_dom, lo_fine, hi_fine, hi_dom, h, planes=(), layers=()):
     """Cell faces along one axis: cells of about h between lo_fine and hi_fine, growing
     geometrically (FLOW_STRETCH, at most FLOW_MAX_RATIO · h) towards the domain ends.
     `planes`: positions of part faces (the sides of the bodies' bounding boxes) between
     lo_fine and hi_fine that get a cell face, so that plates and blocks keep their real
     thickness (a cell-centre test alone makes a 1.6 mm board 1.2 mm thick on 1.2 mm cells,
     and its heat spreading a quarter too small). Faces closer together than FLOW_SNAP_SHARE · h
-    merge."""
+    merge. `layers`: (low, high, cells) of stretches that get at least so many cells, none of
+    them thinner than FLOW_PLATE_SHARE · h."""
     keep = [float(lo_fine)]
     gap = FLOW_SNAP_SHARE * h
     for value in sorted(float(v) for v in planes):
@@ -6793,6 +6996,10 @@ def _stretched_axis(lo_dom, lo_fine, hi_fine, hi_dom, h, planes=()):
     pieces = [np.array([keep[0]])]
     for start, stop in zip(keep[:-1], keep[1:]):
         n = max(1, int(math.ceil((stop - start) / h - 1e-6)))
+        for low, high, cells in layers:
+            if start > low - gap and stop < high + gap:
+                wanted = int(math.ceil(cells * (stop - start) / (high - low) - 1e-6))
+                n = max(n, min(wanted, int((stop - start) / (FLOW_PLATE_SHARE * h) + 1e-6)))
         pieces.append(np.linspace(start, stop, n + 1)[1:])
     fine = np.concatenate(pieces)
     step = min(h, (hi_fine - lo_fine) / max(1, int(math.ceil((hi_fine - lo_fine) / h - 1e-6))))
@@ -6818,8 +7025,23 @@ def plan_flow_grid(jobs, settings, flow_items=()):
     """Grid of an airflow run: {"faces": (x, y, z) cell faces in mm, "h_mm", "shape", "cells",
     "low", "high", "size", "notes"}, or None without bodies."""
     settings = study_settings(settings)
-    boxes = [(np.asarray(job["V"], float).min(0), np.asarray(job["V"], float).max(0))
-             for job in jobs if len(job["V"])]
+    parts = [job for job in jobs if len(job["V"])]
+    boxes = [(np.asarray(job["V"], float).min(0), np.asarray(job["V"], float).max(0)) for job in parts]
+    # a poorly conducting plate with a heat source on it (a board under a package): the heat
+    # that comes in through the face spreads sideways in the upper part of the plate; with the
+    # plate one cell thick it has to cross half the thickness first (a SOIC-8 with 0.5 W on
+    # FR-4 read 175 °C, in Conduction 149 °C). Such a plate gets cells through its thickness.
+    sources = [box for job, box in zip(parts, boxes) if job.get("power", 0.0) > 0 or job.get("junction")]
+    plates = []                                     # (low, high, axis) of the poor conductors
+    for job, (box_low, box_high) in zip(parts, boxes):
+        props = job.get("props") or material_properties(job.get("material")) or {}
+        if not props.get("k"):
+            continue
+        thinnest = int(np.argmin(box_high - box_low))
+        for axis in range(3):
+            k = props["k"] if axis == thinnest or not props.get("k_plane") else props["k_plane"]
+            if k < FLOW_POOR_K:
+                plates.append((box_low, box_high, axis))
     boxes += [(np.asarray(item["low"], float), np.asarray(item["high"], float)) for item in flow_items]
     if not boxes:
         return None
@@ -6863,8 +7085,16 @@ def plan_flow_grid(jobs, settings, flow_items=()):
         hi_fine = np.where(sliver, (low + high) / 2.0 + h / 2.0, high)
         dom_low = np.minimum(lo_fine - pad_low, lo_fine)
         dom_high = np.maximum(hi_fine + pad_high, hi_fine)
+        reach = FLOW_SNAP_SHARE * h                 # closer than this is touching on the grid
+        layers = [[], [], []]
+        for box_low, box_high, axis in plates:
+            others = [a for a in range(3) if a != axis]
+            if any((abs(low_s[axis] - box_high[axis]) < reach or abs(high_s[axis] - box_low[axis]) < reach)
+                   and all(low_s[a] < box_high[a] and high_s[a] > box_low[a] for a in others)
+                   for low_s, high_s in sources if low_s is not box_low):
+                layers[axis].append((float(box_low[axis]), float(box_high[axis]), FLOW_PLATE_CELLS))
         faces = [_stretched_axis(dom_low[a], lo_fine[a], hi_fine[a], dom_high[a], h,
-                                 [box[side][a] for box in boxes for side in (0, 1)])
+                                 [box[side][a] for box in boxes for side in (0, 1)], layers[a])
                  for a in range(3)]
         shape = tuple(len(f) - 1 for f in faces)
         cells = int(np.prod(shape))
@@ -7896,14 +8126,39 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
         for layer_k, theta in ((top_k, junction["theta_top"]), (board_k, junction["theta_board"])):
             chosen = cells[cells[:, 2] == layer_k]
             area = faces_D[0][chosen[:, 0]] * faces_D[1][chosen[:, 1]]
+            through = 0.0
+            if top_k == board_k and not parts_of:
+                # a package of one cell layer: its cells stand for the face on the board (see
+                # junction_faces), so the way from the top face down to it follows θ top
+                through = float(faces_D[2][layer_k]) * 1e3 / max(float(body["k"][2]), 1e-9)   # mm²K/W
             parts_of.append((np.ravel_multi_index(tuple(chosen.T), shape),
-                             area / area.sum() / max(float(theta), 1e-6)))
+                             area / (area.sum() * max(float(theta), 1e-6) + through)))
         flat = np.concatenate([p[0] for p in parts_of])
         conductance = np.concatenate([p[1] for p in parts_of])
         junctions.append({"index": index, "name": body["name"], "junction": junction,
                           "cells": flat, "G": conductance, "top": parts_of[0], "board": parts_of[1],
                           "power": 0.0, "t_j": float(ambient)})
     junction_of = {j["index"]: j for j in junctions}
+    # θ board runs from the junction to the board and θ top to the top face of the package, so
+    # these cell layers stand for the faces: the half cell of mould compound between their
+    # centres and the face is left out there (with 2.5 mm cells it added 8 K/W under a TO-220,
+    # 37 K at 4.5 W). A package of one cell layer keeps the half cell towards its top.
+    junction_faces = None
+    if junctions:
+        junction_faces = [np.zeros((shape[0], shape[1], shape[2] - 1), bool) for _side in range(2)]
+        for j in junctions:
+            upright = j["junction"].get("side", "top") != "bottom"
+            layers = [(j["board"][0], not upright)]
+            if len(np.intersect1d(j["top"][0], j["board"][0])) == 0:
+                layers.append((j["top"][0], upright))
+            for flat, upwards in layers:
+                ci, cj, ck = np.unravel_index(flat, shape)
+                if upwards:                              # the face above the cells
+                    keep = ck < shape[2] - 1
+                    junction_faces[0][ci[keep], cj[keep], ck[keep]] = True
+                else:                                    # the face below them
+                    keep = ck > 0
+                    junction_faces[1][ci[keep], cj[keep], ck[keep] - 1] = True
     # heat sources in W per cell; a source with a time profile or a thermostat is kept as its
     # distribution of 1 W and scaled in every time step (or by its thermostat); a package's
     # power goes in at its junction
@@ -9145,6 +9400,9 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
                 hi_half = np.where(kind == 1, np.minimum(hi_half, film), hi_half)
                 if sst is not None:
                     lo_half, hi_half = sst_wall_heat(c, kind, lo_half, hi_half, replace=True)
+            if c == 2 and junction_faces is not None:        # the faces of packages, see above
+                lo_half = np.where(junction_faces[0], 0.0, lo_half)
+                hi_half = np.where(junction_faces[1], 0.0, hi_half)
             extra = contact_resistance_grid[c][sl(c, 1, -1)]
             if film_grid is not None:
                 extra = extra + film_grid[c][sl(c, 1, -1)]
@@ -9172,7 +9430,8 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
             area = np.broadcast_to(face_area[c], active[c].shape)
             insulated = np.zeros(active[c].shape, bool)
             for index, condition in enumerate(conditions):
-                if condition["kind"] in ("insulated", "fixed"):
+                if condition["kind"] == "insulated" or \
+                        (condition["kind"] == "fixed" and not condition.get("in_air")):
                     insulated |= face_condition[c] == index
             insulated |= closed_faces[c]
             lo = solid[sl(c, 0, -1)] & gas[sl(c, 1, None)] & ~insulated[sl(c, 1, -1)]
@@ -9257,8 +9516,10 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
                 elif kind == "wall_fixed":
                     aP[cell] += g_side
                     b[cell] += g_side * settings["wall_c"]
-            # fixed-temperature faces: the face is held at its temperature; the solid cell and
-            # the air cell on either side conduct to it over half a cell
+            # fixed-temperature faces: the face is held at its temperature; the solid cell
+            # conducts to it over half a cell, and so does the air cell on the other side where
+            # the air touches the face (else the face is covered by what holds it, as in
+            # Conduction, and the air beside it meets no heat there)
             for index, condition in enumerate(conditions):
                 if condition["kind"] != "fixed":
                     continue
@@ -9270,6 +9531,8 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
                     cell = list(idx)
                     cell[c] = idx[c] + offset
                     ok = (cell[c] >= 0) & (cell[c] < shape[c])
+                    if not condition.get("in_air"):
+                        ok[ok] = solid[tuple(arr[ok] for arr in cell)]
                     cell = tuple(arr[ok] for arr in cell)
                     if not len(cell[0]):
                         continue
@@ -10092,7 +10355,9 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
         evaporation, energy_parts.get("G"), p, velocity, face_area, volume, shape, transient,
         unsteady, capacity, messages)
     for entry in condition_results:
-        if entry["kind"] in LIQUID_KINDS:
+        if entry["kind"] in LIQUID_KINDS:              # reported in their own lines; W they take
+            entry["heat"] = float(sum(liquid["heat"] for liquid in liquid_results
+                                      if liquid["name"] == entry["name"]))
             continue
         title = CONDITION_KINDS[entry["kind"]][0]
         effect = {"fixed": f"{entry['heat']:.4g} W leave" if entry["heat"] >= 0 else
@@ -14647,6 +14912,12 @@ class ThermalDialog(QDialog):
         self.chk_condition_enabled = QCheckBox("Active (untick to leave it out of the simulation)")
         put_row(self.chk_condition_enabled, span=True)
         self.sp_condition_temperature = _spin(-273.0, 5000.0, " °C", 1.0, decimals=2)
+        self.chk_condition_in_air = QCheckBox("The air touches the faces")
+        self.chk_condition_in_air.setToolTip(
+            "Unticked: the faces are covered by what holds them at the temperature (a cold plate, "
+            "a clamp); they exchange heat with their part only.\nTicked: the faces stand in the "
+            "air at this temperature (a heated surface): they also warm or cool the air and "
+            "radiate, and the heat shown for them includes that.")
         self.cb_flux_mode = QComboBox()
         self.cb_flux_mode.addItem("Total power", "total")
         self.cb_flux_mode.addItem("Flux density", "density")
@@ -14662,7 +14933,8 @@ class ThermalDialog(QDialog):
         self.thermostat_condition.changed.connect(self._on_condition_edited)
         self._condition_rows = {
             "fixed": [self.sp_condition_temperature,
-                      put_row(self.sp_condition_temperature, "Temperature:")],
+                      put_row(self.sp_condition_temperature, "Temperature:"),
+                      self.chk_condition_in_air, put_row(self.chk_condition_in_air, span=True)],
             "flux": [self.cb_flux_mode, put_row(self.cb_flux_mode, "Given as:"),
                      self.sp_condition_power, put_row(self.sp_condition_power, "Power:"),
                      self.sp_condition_flux, put_row(self.sp_condition_flux, "Flux:"),
@@ -14858,6 +15130,7 @@ class ThermalDialog(QDialog):
         self.chk_condition_enabled.toggled.connect(self._on_condition_edited)
         self.cb_flux_mode.currentIndexChanged.connect(self._on_condition_edited)
         self.chk_condition_fluid.toggled.connect(self._on_condition_edited)
+        self.chk_condition_in_air.toggled.connect(self._on_condition_edited)
         for spin in (self.sp_condition_temperature, self.sp_condition_power, self.sp_condition_flux,
                      self.sp_condition_h, self.sp_condition_fluid, self.sp_flow_lpm,
                      self.sp_pump_max_lpm, self.sp_pump_max_kpa, self.sp_inlet_c, self.sp_fill_z,
@@ -16140,7 +16413,7 @@ class ThermalDialog(QDialog):
     @staticmethod
     def _condition_text(condition):
         kind = condition["kind"]
-        value = {"fixed": lambda c: f"{c['temperature_c']:g} °C",
+        value = {"fixed": lambda c: f"{c['temperature_c']:g} °C" + (", in the air" if c.get("in_air") else ""),
                  "flux": lambda c: (f"{c['power_w']:g} W" if c["flux_mode"] == "total"
                                     else f"{c['flux_w_m2']:g} W/m²") +
                  ("" if not c.get("profile") else
@@ -17538,6 +17811,7 @@ class ThermalDialog(QDialog):
             self.lbl_condition_name.setText(condition["name"])
             self.chk_condition_enabled.setChecked(condition.get("enabled", True))
             self.sp_condition_temperature.setValue(condition["temperature_c"])
+            self.chk_condition_in_air.setChecked(bool(condition.get("in_air")))
             self.cb_flux_mode.setCurrentIndex(0 if condition["flux_mode"] == "total" else 1)
             self.sp_condition_power.setValue(condition["power_w"])
             self.sp_condition_flux.setValue(condition["flux_w_m2"])
@@ -17642,6 +17916,7 @@ class ThermalDialog(QDialog):
             return
         condition["enabled"] = self.chk_condition_enabled.isChecked()
         condition["temperature_c"] = float(self.sp_condition_temperature.value())
+        condition["in_air"] = self.chk_condition_in_air.isChecked()
         condition["flux_mode"] = self.cb_flux_mode.currentData()
         condition["power_w"] = float(self.sp_condition_power.value())
         condition["flux_w_m2"] = float(self.sp_condition_flux.value())

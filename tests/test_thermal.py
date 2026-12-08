@@ -43,6 +43,13 @@ SOURCE_ON_PLASTIC = [((60, 40, 20), (0, 0, 0), 0.0, "PLA"), ((20, 20, 5), (0, 0,
 CHIP_ON_BOARD = [((100, 100, 1.6), (0, 0, 0), 0.0, "FR-4"), ((10, 10, 2), (0, 0, 1.8), 1.0, "Mould compound")]
 CHIP_ON_PLATE = [((80, 80, 5), (0, 0, 0), 0.0, "Aluminium"), ((20, 20, 5), (0, 0, 5), 5.0, "Aluminium")]
 CROSSED_BARS = [((80, 20, 5), (0, 0, 0), 5.0, "Aluminium"), ((20, 80, 5), (0, 0, 5), 0.0, "Aluminium")]
+STACKED_BLOCKS = [((40, 40, 10), (0, 0, 0), 5.0, "Aluminium"), ((40, 40, 10), (0, 0, 10), 0.0, "Aluminium")]
+SLAB = [((40, 40, 10), (0, 0, 0), 0.0, "ABS")]
+SIDES, BOTTOM, TOP = (0, 1, 2, 3), 4, 5                   # faces of a block
+# a slab between a face held at 80 °C and one held at 30 °C, its sides insulated:
+# 0.17 W/m·K · 16 cm² · 50 K / 10 mm = 1.36 W
+HOT_AND_COLD = [("fixed", (TOP,), {"temperature_c": 80.0}), ("fixed", (BOTTOM,), {"temperature_c": 30.0}),
+                ("insulated", SIDES, {})]
 JOINT = {"kind": "resistance", "resistance": 10.0}       # K·cm²/W between the first two blocks
 
 
@@ -77,13 +84,19 @@ def heat_sink(fins, pitch, material="Aluminium"):
         [((1.5, 20, 50), (start + index * pitch, 12, 0), 0.0, material) for index in range(fins)]
 
 
-def solve(blocks, mode, fan=None, contact=None, **settings):
+def solve(blocks, mode, fan=None, contact=None, conditions=(), **settings):
     """Result of a study of blocks; `fan`: flow settings of a 40 mm fan 50 mm upstream (−X);
-    `contact`: settings of a contact between the first two blocks."""
+    `contact`: settings of a contact between the first two blocks; `conditions`: (kind, faces
+    of the first block, settings) of face conditions."""
     study = sim.study_new()
     for index, (size, position, power, material) in enumerate(blocks):
         sim.study_add_primitive(study, "block", {"size": list(size)}, f"B{index}", position,
                                 power, material)
+    for index, (kind, faces, values) in enumerate(conditions):
+        condition = sim.condition_new(kind, f"C{index}")
+        condition.update(values)
+        condition["faces"] = [{"component": "B0", "body": 0, "face": face} for face in faces]
+        study["conditions"].append(condition)
     if contact is not None:
         joint = sim.contact_new("Joint", ("B1", 0), ("B0", 0))
         joint.update(contact)
@@ -127,6 +140,14 @@ def package_on_plate(mode, **settings):
     study["settings"]["mode"] = mode
     study["settings"].update(settings)
     return sim.solve_study(study)
+
+
+def package_on_board(material="FR-4"):
+    """A study of a SOIC-8 (junction model) with 0.5 W on a board of 60 × 60 × 1.6 mm."""
+    study = sim.study_new()
+    sim.study_add_primitive(study, "block", {"size": [60, 60, 1.6]}, "Board", (0, 0, 0), 0.0, material)
+    sim.study_add_package(study, sim.package_new("SOIC-8"), "U1", 0.0, 0.0, 0.8, -0.8, 0.5)
+    return study
 
 
 def hottest(result):
@@ -232,6 +253,34 @@ class Conduction(unittest.TestCase):
         self.assertAlmostEqual(bonded["contacts"][0]["heat"], 4.6, delta=0.15)
         self.assertAlmostEqual(chip["mean"] - bonded["bodies"][1]["mean"], joint["jump"], delta=1.5)
 
+    def test_stacked_blocks(self):
+        # two equal blocks, the lower one heated: what the upper one gives off crosses the
+        # contact, 2.2 W of 5 W in Airflow. Air that has passed the bottom and the sides
+        # reaches the top warm; with the plate formulas alone (the top twice as well cooled as
+        # the bottom) the upper block gave off 2.8 W
+        result = solve(STACKED_BLOCKS, "conduction", contact={"kind": "bonded"})
+        self.assertAlmostEqual(abs(result["contacts"][0]["heat"]), EXPECTED["fem_stack_heat"], delta=0.1)
+
+    def test_plate_facing_down(self):
+        # a plate that can lose its 5 W downwards only: 87 K above the air in Airflow (139 K
+        # with the older, lower coefficient for faces that look down) …
+        down = solve(PLATE, "conduction", radiation=False, conditions=[("insulated", SIDES + (TOP,), {})])
+        self.assertAlmostEqual(hottest(down) - AMBIENT, EXPECTED["fem_plate_down"], delta=1.0)
+        # … and upwards only: 72 K in Airflow. No warm air from below reaches this top
+        up = solve(PLATE, "conduction", radiation=False, conditions=[("insulated", SIDES + (BOTTOM,), {})])
+        self.assertAlmostEqual(hottest(up) - AMBIENT, EXPECTED["fem_plate_up"], delta=1.0)
+
+    def test_fixed_temperature_faces(self):
+        # held faces are covered by what holds them: they exchange heat with their part only
+        hot, cold, _sides = solve(SLAB, "conduction", conditions=HOT_AND_COLD)["conditions"]
+        self.assertAlmostEqual(hot["heat"], -1.36, delta=0.03)
+        self.assertAlmostEqual(cold["heat"], 1.36, delta=0.03)
+        # standing in the air, the hot face also warms the air and radiates
+        in_air = [(kind, faces, dict(values, in_air=True)) for kind, faces, values in HOT_AND_COLD]
+        hot, cold, _sides = solve(SLAB, "conduction", conditions=in_air)["conditions"]
+        self.assertAlmostEqual(hot["heat"], EXPECTED["fem_hot_face_in_air"], delta=0.1)
+        self.assertLess(cold["heat"], 1.36)
+
     def test_package_on_plate(self):
         # the junction is 1.5 K/W above the plate under the package
         result = package_on_plate("conduction", cell_mm=1.0)
@@ -324,7 +373,7 @@ class Airflow(unittest.TestCase):
 
     def test_source_on_plastic_block_natural(self):
         result = self.check(SOURCE_ON_PLASTIC, EXPECTED["cfd_source_on_plastic"], tolerance=2.0, cells=60000)
-        self.assertAlmostEqual(hottest(result), EXPECTED["fem_source_on_plastic"], delta=8.0)
+        self.assertAlmostEqual(hottest(result), EXPECTED["fem_source_on_plastic"], delta=3.0)
 
     def test_heat_sink_black(self):
         result = self.check(heat_sink(11, 4.5, "Aluminium Black Anodized"),
@@ -352,6 +401,46 @@ class Airflow(unittest.TestCase):
         self.assertAlmostEqual(junction["t_j"], EXPECTED["cfd_package"], delta=2.0)
         self.assertAlmostEqual(junction["t_j"], EXPECTED["fem_package"], delta=3.0)
         self.assertAlmostEqual(junction["t_j"] - junction["t_board"], 1.5 * 4.7, delta=0.7)
+
+    def test_package_on_board(self):
+        # a board that conducts poorly gets three cells through its thickness under a heat
+        # source: the heat spreads sideways in its upper part. With the board one cell thick
+        # it had to cross half the thickness first, and the junction read 175 °C (Conduction
+        # with fine cells: 149 °C; Airflow with 250 000 cells: 151 °C)
+        study = package_on_board()
+        plan = sim.plan_flow_grid(sim.study_jobs(study), dict(study["settings"], flow_max_cells=60000))
+        z = plan["faces"][2]
+        self.assertEqual(int(((z > -0.8 - 1e-6) & (z < 0.8 + 1e-6)).sum()), 4)
+        study["settings"].update(mode="airflow", flow_max_cells=60000)
+        junction = sim.solve_study(study)["junctions"][0]
+        self.assertAlmostEqual(junction["t_j"], EXPECTED["cfd_package_board"], delta=3.0)
+        # an aluminium board spreads the heat anyway and keeps its one cell
+        metal = package_on_board("Aluminium")
+        plan = sim.plan_flow_grid(sim.study_jobs(metal), dict(metal["settings"], flow_max_cells=60000))
+        z = plan["faces"][2]
+        self.assertEqual(int(((z > -0.8 - 1e-6) & (z < 0.8 + 1e-6)).sum()), 2)
+
+    def test_stacked_blocks(self):
+        result = self.check(STACKED_BLOCKS, EXPECTED["cfd_stack"], tolerance=2.0, cells=60000,
+                            contact={"kind": "bonded"})
+        self.assertAlmostEqual(abs(result["contacts"][0]["heat"]), EXPECTED["fem_stack_heat"], delta=0.2)
+
+    def test_plate_facing_down(self):
+        result = solve(PLATE, "airflow", flow_max_cells=60000, radiation=False,
+                       conditions=[("insulated", SIDES + (TOP,), {})])
+        self.assertTrue(result["converged"], result["messages"])
+        self.assertAlmostEqual(hottest(result) - AMBIENT, EXPECTED["fem_plate_down"], delta=3.0)
+
+    def test_fixed_temperature_faces(self):
+        # as in Conduction: the held faces exchange heat with their part only …
+        hot, cold, _sides = solve(SLAB, "airflow", flow_max_cells=60000,
+                                  conditions=HOT_AND_COLD)["conditions"]
+        self.assertAlmostEqual(hot["heat"], -1.36, delta=0.03)
+        self.assertAlmostEqual(cold["heat"], 1.36, delta=0.03)
+        # … unless the air touches them
+        in_air = [(kind, faces, dict(values, in_air=True)) for kind, faces, values in HOT_AND_COLD]
+        hot, cold, _sides = solve(SLAB, "airflow", flow_max_cells=60000, conditions=in_air)["conditions"]
+        self.assertAlmostEqual(hot["heat"], EXPECTED["fem_hot_face_in_air"], delta=0.4)
 
     def test_coolant_passage(self):
         result = coolant_passage("airflow", flow_max_cells=60000)
@@ -606,25 +695,31 @@ class Radiation(unittest.TestCase):
 
 
 EXPECTED = {            # °C of the hottest body (packages: of the junction)
-    "fem_cube": 56.5,
-    "fem_block": 74.5,
-    "fem_plate": 67.7,
-    "fem_plate_vertical": 59.5,
-    "fem_source_on_plastic": 137.1,
-    "fem_chip_on_board": 124.7,
+    "fem_cube": 56.7,
+    "fem_block": 73.9,
+    "fem_plate": 67.1,
+    "fem_plate_vertical": 59.4,
+    "fem_source_on_plastic": 141.3,
+    "fem_chip_on_board": 125.8,
     "fem_heat_sink_6mm": 86.8,
     "fem_heat_sink_3mm": 97.0,
     "fem_heat_sink_black": 79.8,
-    "fem_housing": 123.0,
-    "fem_housing_open": 115.8,
-    "fem_board": 110.7,
+    "fem_housing": 122.5,
+    "fem_housing_open": 114.8,
+    "fem_board": 111.1,
     "fem_cavity_side": 2.73,
-    "fem_crossed_bars": 98.9,
-    "fem_contact": 88.2,
+    "fem_crossed_bars": 97.4,
+    "fem_contact": 88.0,
     "fem_coolant_passage": 32.7,
-    "fem_package": 90.0,
+    "fem_package": 89.1,
+    "fem_stack_heat": 2.26,             # W through the contact
+    "fem_plate_down": 88.2,             # K above the air
+    "fem_plate_up": 72.8,
+    "fem_hot_face_in_air": -2.61,       # W
     "cfd_contact": 88.2,
     "cfd_package": 88.2,
+    "cfd_package_board": 161.9,
+    "cfd_stack": 105.6,
     "cfd_housing": 126.3,
     "cfd_heat_sink_black": 76.9,
     "cfd_cube": 56.1,

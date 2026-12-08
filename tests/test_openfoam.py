@@ -34,8 +34,9 @@ import simplecad_simulation as sim  # noqa: E402
 import simplecad_openfoam as foam  # noqa: E402
 
 
-def air_study():
-    """A heat sink block with a coil on it, a fan, a vent and a fixed-temperature face."""
+def air_study(in_air=False):
+    """A heat sink block with a coil on it, a fan, a vent and a fixed-temperature face;
+    `in_air`: the air touches that face."""
     study = sim.study_new()
     sim.study_add_primitive(study, "block", {"size": [60, 40, 10]}, "Heat sink", (0, 0, 0), 5.0, "Aluminium")
     sim.study_add_primitive(study, "cylinder", {"diameter": 20.0, "height": 15.0}, "Coil", (0, 0, 12.5), 2.0,
@@ -45,6 +46,7 @@ def air_study():
     face = sim.condition_new("fixed", "Cold face")
     face["faces"] = [{"component": study["components"][0]["name"], "body": 0, "face": 0}]
     face["temperature_c"] = 20.0
+    face["in_air"] = in_air
     study["conditions"].append(face)
     study["settings"].update(mode="airflow", flow_cell_mm=2.0)
     return study
@@ -245,7 +247,10 @@ class Export(unittest.TestCase):
             solid_t = read("0.orig/Heat_sink/T")
             self.assertRegex(solid_t, r"Cold_face\s*\{\s*type fixedValue;\s*value uniform 293.15;")
             self.assertLess(solid_t.index('".*"'), solid_t.index('".*_to_.*"'))
-            self.assertIn("Cold_face_air", read("0.orig/air/T"))
+            # … which is covered by what holds the face: it hands no heat to the air beside it
+            self.assertRegex(read("0.orig/air/T"), r"Cold_face_air\s*\{\s*type zeroGradient;")
+            self.assertTrue(any("Cold_face" in line and "covered" in line
+                                for line in read("README.txt").splitlines()))
             self.assertIn("patch Heat_sink_to_air;", read("system/Heat_sink/topoSetDict"))
             allrun = read("Allrun")
             for word in ("blockMesh", "snappyHexMesh -overwrite", "splitMeshRegions -cellZones",
@@ -253,6 +258,13 @@ class Export(unittest.TestCase):
                          "foamToVTK"):
                 self.assertIn(word, allrun)
             self.assertTrue(any("Radiation" in note for note in report["notes"]))
+        # with "The air touches the faces" the air side is a wall at that temperature
+        with tempfile.TemporaryDirectory() as folder:
+            foam.export_case(sim, air_study(in_air=True), folder)
+            self.assertRegex(text_of(folder, "0.orig/air/T"),
+                             r"Cold_face_air\s*\{\s*type fixedValue;\s*value uniform 293.15;")
+            self.assertRegex(text_of(folder, "0.orig/Heat_sink/T"),
+                             r"Cold_face\s*\{\s*type fixedValue;\s*value uniform 293.15;")
 
     def test_sides(self):
         study = air_study()

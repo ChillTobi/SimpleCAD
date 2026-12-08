@@ -5235,8 +5235,11 @@ def airfoil_coefficients(name, alpha, reynolds, plate_t=4.0, plate_camber=6.0):
     lift_min = -max((0.9 + 2.0 * min(t, 0.15) - 6.0 * m) * scale, 0.4)
     linear = FAN_LIFT_SLOPE * (alpha - zero)
     friction = 2.0 * 0.074 / reynolds ** 0.2 * (1.0 + 2.0 * t) + (0.006 if not name.startswith("naca") else 0.0)
+    # drag that grows with the lift: laminar separation makes it large at small Reynolds numbers;
+    # above 2·10⁵ (large blades) it falls off
+    growth = 0.012 * min(1.0, math.sqrt(2.0e5 / reynolds))
     if lift_min <= linear <= lift_max:
-        return linear, friction + 0.012 * linear ** 2, linear
+        return linear, friction + growth * linear ** 2, linear
     # past the stall (Viterna and Corrigan): the curves of a flat plate, joined to the stall point
     lift_stall = lift_max if linear > 0 else lift_min
     sign = 1.0 if linear > 0 else -1.0
@@ -5244,7 +5247,7 @@ def airfoil_coefficients(name, alpha, reynolds, plate_t=4.0, plate_camber=6.0):
     stall = min(max(stall, math.radians(3.0)), math.radians(40.0))
     angle = min(max(abs(alpha), stall), math.pi - stall)
     drag_max = 1.9
-    drag_stall = friction + 0.012 * lift_stall ** 2
+    drag_stall = friction + growth * lift_stall ** 2
     a2 = (abs(lift_stall) - drag_max * math.sin(stall) * math.cos(stall)) * math.sin(stall) / math.cos(stall) ** 2
     b2 = (drag_stall - drag_max * math.sin(stall) ** 2) / math.cos(stall)
     lift = sign * (drag_max / 2.0 * math.sin(2.0 * angle) + a2 * math.cos(angle) ** 2 / math.sin(angle))
@@ -5671,25 +5674,29 @@ def fan_data(parameters):
     return data
 
 
-def _fan_blade_solid(p, sections, hub_r, tip_r):
+def _fan_blade_solid(p, sections, hub_r, tip_r, side=1.0, outlines=None):
     """One blade as a solid along +X (the axis of rotation is Z, the air leaves towards +Z, the
     rotor turns counter-clockwise seen from +Z): airfoil sections joined from inside the hub to
-    beyond the tip; the caller trims it to the tip circle."""
+    beyond the tip; the caller trims it to the tip circle. `side` −1 turns the curved side of
+    the sections downstream (a turbine); `outlines` gives each section its own (upper, lower)
+    airfoil outline with the same number of points."""
     import manifold3d as m3
-    upper, lower = airfoil_outline(p["airfoil"], 16, p["plate_t"], p["plate_camber"])
-    count = len(upper)
+    if outlines is None:
+        outlines = [airfoil_outline(p["airfoil"], 16, p["plate_t"], p["plate_camber"])] * len(sections)
+    count = len(outlines[0][0])
     # inside the hub the root section must lie within the hub's circle
     root_chord, root_angle = sections[0][1], sections[0][2]
-    reach = 0.65 * root_chord * math.cos(root_angle)
+    reach = 0.65 * root_chord * abs(math.cos(root_angle))
     start = math.sqrt(max(hub_r ** 2 - reach ** 2, (0.35 * hub_r) ** 2))
-    stations = [(start, root_chord, root_angle)] + [s for s in sections if s[0] > start + 1e-6]
+    stations = [(start, root_chord, root_angle, outlines[0])] + \
+        [(s[0], s[1], s[2], outline) for s, outline in zip(sections, outlines) if s[0] > start + 1e-6]
     last = stations[-1]
-    stations.append((last[0] + 0.04 * tip_r + 0.5, last[1], last[2]))
+    stations.append((last[0] + 0.04 * tip_r + 0.5, last[1], last[2], last[3]))
     vertices, triangles = [], []
-    for r, chord, angle in stations:
+    for r, chord, angle, (upper, lower) in stations:
         cos_a, sin_a = math.cos(angle), math.sin(angle)
         for x, y in upper + lower[-2:0:-1]:           # round the section: upper side, back along the lower
-            along, up = (x - 0.4) * chord, y * chord
+            along, up = (x - 0.4) * chord, side * y * chord
             # chord from the leading edge (+Y, −Z) to the trailing edge; the curved side looks upstream (−Z)
             vertices.append((r, -along * cos_a - up * sin_a, along * sin_a - up * cos_a))
     ring = 2 * count - 2
@@ -5796,6 +5803,542 @@ def fan_meshes(parameters, segments=96):
     if p["clockwise"]:
         rotor = rotor.mirror([0.0, 1.0, 0.0])
     solids["rotor"] = rotor
+
+    def mesh(solid):
+        data = solid.to_mesh()
+        vertices = np.asarray(data.vert_properties)[:, :3].astype(float)
+        return vertices.tolist(), [tuple(int(i) for i in tri) for tri in np.asarray(data.tri_verts)]
+    return {role: mesh(solid) for role, solid in solids.items()}
+
+
+# ── turbine: a wind (or tidal) turbine rotor in the free stream, or a Kaplan-type runner in a
+# pipe; blades from airfoil sections like the fan's, performance by blade element momentum ──
+TURBINE_KINDS = {"wind": "Wind turbine rotor", "kaplan": "Kaplan-type runner (in a pipe)"}
+TURBINE_AIRFOILS = {"naca4412": "NACA 4412", "naca4415": "NACA 4415", "naca4418": "NACA 4418",
+                    "naca4421": "NACA 4421", "naca2412": "NACA 2412", "naca0012": "NACA 0012",
+                    "naca6409": "NACA 6409 (thin, cambered)", "arc": "Curved plate", "flat": "Flat plate"}
+TURBINE_LAWS = {"optimum": "Best shape for a tip-speed ratio", "angles": "Chord and angle at root and tip",
+                "table": "Table"}
+TURBINE_DEFAULTS = {
+    "kind": "wind",
+    "diameter": 1200.0, "hub_d": 150.0, "blades": 3,
+    "law": "optimum",
+    "design_tsr": 6.0,          # tip-speed ratio the "optimum" blade is shaped for
+    "design_alpha": 5.0,        # ° angle of attack of the "optimum" blade
+    "chord_max": 12.0,          # % of the diameter: largest chord of the "optimum" blade
+    "chord_root": 90.0, "chord_tip": 40.0,
+    "angle_root": 20.0, "angle_tip": 2.0,     # ° of the chord from the plane of rotation
+    "table": "",                # "r/R c/R angle° [thickness %]" per line ("table")
+    "blade_pitch": 0.0,         # ° added to the blade angle all along (turning the blades about their axis)
+    "airfoil": "naca4415", "plate_t": 4.0, "plate_camber": 6.0,
+    "hub_length": 80.0, "bore": 10.0, "nose": True,
+    # Kaplan-type runner
+    "guide_angle": 0.0,         # ° swirl of the water ahead of the runner (guide vanes; 0 = none)
+    "casing": True, "tip_gap": 1.0, "casing_wall": 3.0,
+    "fluid": "air",
+    "flow_speed": 8.0,          # m/s wind or current (wind)
+    "speed": 660.0,             # rpm
+    "head": 3.0,                # m of head across a Kaplan-type runner
+}
+# what changes with the kind (the dialog sets these when the kind is changed)
+TURBINE_KIND_DEFAULTS = {
+    "wind": {key: TURBINE_DEFAULTS[key] for key in
+             ("diameter", "hub_d", "blades", "law", "airfoil", "hub_length", "bore", "fluid", "speed")},
+    "kaplan": {"diameter": 200.0, "hub_d": 90.0, "blades": 4, "law": "angles", "airfoil": "naca4415",
+               "chord_root": 60.0, "chord_tip": 70.0, "angle_root": 40.0, "angle_tip": 20.0,
+               "guide_angle": 20.0, "hub_length": 60.0, "bore": 10.0, "fluid": "water", "speed": 1000.0},
+}
+TURBINE_ROLES = ("rotor", "casing")
+TURBINE_BETZ = 16.0 / 27.0      # the most power a free-stream rotor can take from the flow
+TURBINE_CYLINDER = 0.5          # sections at least this thick (share of the chord) are round: drag only
+TURBINE_CYLINDER_DRAG = 0.5
+TURBINE_OUTLET_LOSS = 0.3       # of the axial dynamic pressure behind a Kaplan runner (a draft tube regains the rest)
+
+
+def turbine_parameters(data=None):
+    """The full set of parameters: the defaults of the kind, overwritten by `data`."""
+    p = dict(TURBINE_DEFAULTS)
+    p.update(TURBINE_KIND_DEFAULTS.get((data or {}).get("kind"), {}))
+    for key, value in (data or {}).items():
+        if key in p:
+            p[key] = bool(value) if isinstance(p[key], bool) else str(value) if isinstance(p[key], str) \
+                else type(p[key])(value)
+    for key, choices in (("kind", TURBINE_KINDS), ("airfoil", TURBINE_AIRFOILS), ("fluid", FAN_FLUIDS),
+                         ("law", TURBINE_LAWS)):
+        if p[key] not in choices:
+            p[key] = TURBINE_DEFAULTS[key]
+    return p
+
+
+def turbine_airfoil(p, thickness=None):
+    """The airfoil name of a section: the chosen one, or a NACA 44xx-type of the given thickness
+    (share of the chord) where a table names one; None for a round section."""
+    if thickness is None:
+        return p["airfoil"]
+    if thickness >= TURBINE_CYLINDER:
+        return None
+    m, pos, _t = airfoil_shape(p["airfoil"], p["plate_t"], p["plate_camber"])
+    if not p["airfoil"].startswith("naca"):
+        m, pos = 0.04, 0.4
+    return f"naca{int(round(m * 100))}{int(round(pos * 10))}{int(round(min(max(thickness, 0.06), 0.49) * 100)):02d}"
+
+
+def turbine_coefficients(p, thickness, alpha, reynolds):
+    """(lift, drag, linear lift) of a turbine blade section, as `airfoil_coefficients`; a round
+    section (the root of a large blade) has drag only."""
+    name = turbine_airfoil(p, thickness)
+    if name is None:
+        return 0.0, TURBINE_CYLINDER_DRAG, 0.0
+    return airfoil_coefficients(name, alpha, reynolds, p["plate_t"], p["plate_camber"])
+
+
+def _turbine_design_lift(p):
+    m, pos, _t = airfoil_shape(p["airfoil"], p["plate_t"], p["plate_camber"])
+    return max(FAN_LIFT_SLOPE * (math.radians(p["design_alpha"]) - airfoil_zero_lift(m, pos)), 0.2)
+
+
+def turbine_sections(parameters):
+    """Blade sections from the hub to the tip: [(radius mm, chord mm, angle rad, thickness or
+    None), …]. The angle is that of the chord from the plane of rotation, the blade pitch
+    included. "optimum": the shape of the ideal rotor with wake swirl for the design tip-speed
+    ratio (inflow angle 2/3 · atan(1 / local speed ratio)), its chord limited near the hub."""
+    p = turbine_parameters(parameters)
+    tip, hub = p["diameter"] / 2.0, p["hub_d"] / 2.0
+    rows = []
+    if p["law"] == "table":
+        for line in p["table"].replace(";", "\n").splitlines():
+            parts = line.replace(",", " ").split()
+            try:
+                values = tuple(float(v) for v in parts[:4])
+            except ValueError:
+                continue                                      # a heading line
+            if len(values) >= 3 and values[0] > 0 and values[1] > 0:
+                rows.append(values)
+        rows.sort()
+        if len(rows) < 2:
+            raise ValueError("The table needs at least two lines of r/R, c/R and angle in degrees "
+                             "(and the thickness in % if you like).")
+    pitch = math.radians(p["blade_pitch"])
+    lift = _turbine_design_lift(p)
+    sections = []
+    for index in range(FAN_STATIONS + 1):
+        share = index / FAN_STATIONS
+        r = hub + (tip - hub) * share
+        thickness = None
+        if rows:
+            x = min(max(r / tip, rows[0][0]), rows[-1][0])
+            at = max(1, min(len(rows) - 1, next((i for i, row in enumerate(rows) if row[0] >= x), len(rows) - 1)))
+            w = (x - rows[at - 1][0]) / max(rows[at][0] - rows[at - 1][0], 1e-12)
+            chord = (rows[at - 1][1] + w * (rows[at][1] - rows[at - 1][1])) * tip
+            angle = math.radians(rows[at - 1][2] + w * (rows[at][2] - rows[at - 1][2]))
+            if len(rows[at]) > 3 and len(rows[at - 1]) > 3:
+                thickness = (rows[at - 1][3] + w * (rows[at][3] - rows[at - 1][3])) / 100.0
+        elif p["law"] == "optimum":
+            ratio = max(p["design_tsr"] * r / tip, 1e-3)
+            inflow = 2.0 / 3.0 * math.atan(1.0 / ratio)
+            chord = 16.0 * math.pi * r / (int(p["blades"]) * lift) * math.sin(inflow / 2.0) ** 2
+            chord = min(chord, p["chord_max"] / 100.0 * p["diameter"])
+            angle = inflow - math.radians(p["design_alpha"])
+        else:
+            chord = p["chord_root"] + share * (p["chord_tip"] - p["chord_root"])
+            angle = math.radians(p["angle_root"] + share * (p["angle_tip"] - p["angle_root"]))
+        sections.append((r, chord, angle + pitch, thickness))
+    return sections
+
+
+def _turbine_outline(p, thickness, points=16):
+    name = turbine_airfoil(p, thickness)
+    if name is None:                                  # a round section: a thick symmetric shape
+        name = "naca0099"
+    return airfoil_outline(name, points, p["plate_t"], p["plate_camber"])
+
+
+def turbine_geometry(parameters):
+    """Checked dimensions of a turbine rotor; ValueError when they do not fit."""
+    p = turbine_parameters(parameters)
+    tip, hub = p["diameter"] / 2.0, p["hub_d"] / 2.0
+    blades = int(p["blades"])
+    if p["diameter"] <= 0 or p["speed"] <= 0:
+        raise ValueError("Diameter and speed must be positive.")
+    if blades < 1:
+        raise ValueError("At least one blade is needed.")
+    if hub <= 0 or hub >= 0.9 * tip:
+        raise ValueError(f"The hub must be smaller than {1.8 * tip:.3g} mm (90 % of the diameter).")
+    if p["bore"] < 0 or p["bore"] >= p["hub_d"] - 2.0:
+        raise ValueError(f"The bore must be smaller than {p['hub_d'] - 2.0:.3g} mm (the hub less a wall).")
+    if p["hub_length"] <= 0:
+        raise ValueError("The hub length must be positive.")
+    if p["law"] == "optimum" and not 0.5 <= p["design_tsr"] <= 20.0:
+        raise ValueError("The design tip-speed ratio must lie between 0.5 and 20.")
+    sections = turbine_sections(p)
+    for _r, chord, angle, _t in sections:
+        if chord <= 0:
+            raise ValueError("The chord must be positive along the whole blade.")
+        if not math.radians(-30.0) <= angle <= math.radians(89.0):
+            raise ValueError("The blade angle must stay between −30° and 89°.")
+    g = {"kind": p["kind"], "tip_r": tip, "hub_r": hub, "blades": blades, "sections": sections,
+         "solidity": blades * sum(s[1] for s in sections) / len(sections) / (math.pi * tip)}
+    reach = []
+    for _r, chord, angle, thickness in sections:
+        upper, lower = _turbine_outline(p, thickness)
+        # the turbine's sections face the other way than a fan's (see turbine_meshes)
+        reach += [(x - 0.4) * chord * math.sin(angle) + y * chord * math.cos(angle) for x, y in upper + lower]
+    g.update(ahead=max(-min(reach), p["hub_length"] / 2.0), behind=max(max(reach), p["hub_length"] / 2.0))
+    if p["kind"] == "kaplan" and p["casing"]:
+        if p["tip_gap"] <= 0 or p["casing_wall"] < 0.8:
+            raise ValueError("The tip gap must be positive, the casing wall at least 0.8 mm.")
+        g.update(bore_r=tip + p["tip_gap"], casing_length=g["ahead"] + g["behind"] + 2.0 * tip * 0.5)
+    return g
+
+
+def _prandtl(blades, tip, hub, r, inflow):
+    sine = max(abs(math.sin(inflow)), 1e-4)
+    loss = 2.0 / math.pi * math.acos(min(math.exp(-blades * (tip - r) / (2.0 * r * sine)), 1.0))
+    loss *= 2.0 / math.pi * math.acos(min(math.exp(-blades * (r - hub) / (2.0 * max(hub, 1e-6) * sine)), 1.0))
+    return max(loss, 1e-4)
+
+
+def wind_solve(parameters, flow_speed=None, speed=None):
+    """A rotor in the free stream by blade element momentum theory (axial and swirl induction,
+    Prandtl's tip and hub loss, Buhl's correction where the rotor is heavily loaded): {"power_w",
+    "torque_nm", "thrust_n", "cp", "ct", "tsr", "stalled", "reynolds", "tip_speed"} at the
+    flow speed `flow_speed` m/s and `speed` rpm."""
+    p = turbine_parameters(parameters)
+    g = turbine_geometry(p)
+    rpm = p["speed"] if speed is None else float(speed)
+    wind = max(p["flow_speed"] if flow_speed is None else float(flow_speed), 1e-3)
+    _label, rho, mu = FAN_FLUIDS[p["fluid"]]
+    omega = 2.0 * math.pi * rpm / 60.0
+    tip, hub, blades = g["tip_r"] / 1000.0, g["hub_r"] / 1000.0, g["blades"]
+    sections = g["sections"]
+    thrust = torque = stalled = 0.0
+    reynolds = []
+    for index in range(len(sections) - 1):
+        low, high = sections[index], sections[index + 1]
+        r = 0.5 * (low[0] + high[0]) / 1000.0
+        dr = (high[0] - low[0]) / 1000.0
+        chord = 0.5 * (low[1] + high[1]) / 1000.0
+        angle = 0.5 * (low[2] + high[2])
+        thickness = None if low[3] is None or high[3] is None else 0.5 * (low[3] + high[3])
+        solidity = blades * chord / (2.0 * math.pi * r)
+        snel = math.tanh(3.0 * (chord / r) ** 2)
+        a, a2 = 0.3, 0.0
+        for step in range(300):
+            axial, tangential = wind * (1.0 - a), omega * r * (1.0 + a2)
+            inflow = math.atan2(axial, tangential)
+            speed2 = axial ** 2 + tangential ** 2
+            re = rho * math.sqrt(speed2) * chord / mu
+            lift, drag, linear = turbine_coefficients(p, thickness, inflow - angle, re)
+            plain = lift
+            lift += snel * (linear - lift)                 # a turning blade stalls later (Snel)
+            normal = lift * math.cos(inflow) + drag * math.sin(inflow)
+            along = lift * math.sin(inflow) - drag * math.cos(inflow)
+            loss = _prandtl(blades, tip, hub, r, inflow)
+            sine2 = max(math.sin(inflow) ** 2, 1e-8)
+            local_ct = solidity * (1.0 - a) ** 2 * normal / sine2
+            if local_ct > 0.96 * loss:                     # heavily loaded: Buhl's empirical line
+                root = max(local_ct * (50.0 - 36.0 * loss) + 12.0 * loss * (3.0 * loss - 4.0), 0.0)
+                new_a = (18.0 * loss - 20.0 - 3.0 * math.sqrt(root)) / (36.0 * loss - 50.0)
+            else:
+                new_a = 1.0 / (4.0 * loss * sine2 / max(solidity * normal, 1e-9) + 1.0) if normal > 0 else \
+                    1.0 / (4.0 * loss * sine2 / min(solidity * normal, -1e-9) + 1.0)
+            denominator = 4.0 * loss * math.sin(inflow) * math.cos(inflow) / max(solidity * along, 1e-9) - 1.0 \
+                if along > 0 else -1.0e9
+            new_a2 = 1.0 / denominator if abs(denominator) > 1e-6 else 0.0
+            new_a = min(max(new_a, -0.5), 1.5)
+            new_a2 = min(max(new_a2, -0.5), 1.0)
+            relax = 0.4 if step < 150 else 0.1
+            change = abs(new_a - a) + abs(new_a2 - a2)
+            a += relax * (new_a - a)
+            a2 += relax * (new_a2 - a2)
+            if change < 1e-7:
+                break
+        load = 0.5 * rho * speed2 * blades * chord
+        thrust += load * normal * dr
+        torque += load * along * r * dr
+        if linear > 0.0 and plain < 0.95 * linear:          # past the stall of the plain airfoil
+            stalled += dr
+        reynolds.append(re)
+    power = torque * omega
+    area = math.pi * tip ** 2
+    dynamic = 0.5 * rho * wind ** 2
+    return {"speed": rpm, "flow_speed": wind, "power_w": power, "torque_nm": torque, "thrust_n": thrust,
+            "cp": power / (dynamic * wind * area), "ct": thrust / (dynamic * area),
+            "tsr": omega * tip / wind, "stalled": stalled / (tip - hub),
+            "reynolds": sorted(reynolds)[len(reynolds) // 2], "tip_speed": omega * tip, "density": rho}
+
+
+def wind_cp_curve(parameters, samples=30):
+    """[[tip-speed ratio, power coefficient], …] at the flow speed of the parameters (the rotor
+    speed varies), from slow running to where the rotor no longer gives power."""
+    p = turbine_parameters(parameters)
+    tip = p["diameter"] / 2000.0
+    top = max(2.0 * (p["design_tsr"] if p["law"] == "optimum" else 7.0), 12.0)
+    rows = []
+    for index in range(1, samples + 1):
+        tsr = top * index / samples
+        rpm = tsr * p["flow_speed"] / tip * 60.0 / (2.0 * math.pi)
+        row = wind_solve(p, speed=rpm)
+        rows.append([round(tsr, 6), round(row["cp"], 6)])
+        if row["cp"] < 0.0 and index > 3:
+            break
+    return rows
+
+
+def wind_power_curve(parameters, top=None, samples=25):
+    """[[flow speed m/s, power W], …] at the fixed rotor speed of the parameters."""
+    p = turbine_parameters(parameters)
+    top = top or max(3.0 * p["flow_speed"], 1.0)
+    return [[round(top * index / samples, 6), round(max(wind_solve(p, flow_speed=top * index / samples)["power_w"], 0.0), 6)]
+            for index in range(1, samples + 1)]
+
+
+def kaplan_solve(parameters, flow, speed=None):
+    """A runner in its pipe at the volume flow `flow` (m³/s): {"power_w", "torque_nm", "head_m"
+    (needed across the runner), "efficiency" (shaft power over the water's power ρ·g·Q·H),
+    "axial", "stalled", "reynolds", "tip_speed"}. The water crosses the blade ring evenly with
+    the swirl of the guide vanes; each blade element takes swirl out; the swirl left behind and
+    part of the axial speed are lost."""
+    p = turbine_parameters(parameters)
+    g = turbine_geometry(p)
+    rpm = p["speed"] if speed is None else float(speed)
+    _label, rho, mu = FAN_FLUIDS[p["fluid"]]
+    omega = 2.0 * math.pi * rpm / 60.0
+    tip, hub, blades = g["tip_r"] / 1000.0, g["hub_r"] / 1000.0, g["blades"]
+    gap = p["tip_gap"] / 1000.0 if p["casing"] else 0.0
+    annulus = math.pi * ((tip + gap) ** 2 - hub ** 2)
+    axial = max(float(flow), 1e-9) / annulus
+    inlet = axial * math.tan(math.radians(p["guide_angle"]))
+    sections = g["sections"]
+    thrust = torque = stalled = lost = friction = 0.0
+    reynolds = []
+    for index in range(len(sections) - 1):
+        low, high = sections[index], sections[index + 1]
+        r = 0.5 * (low[0] + high[0]) / 1000.0
+        dr = (high[0] - low[0]) / 1000.0
+        chord = 0.5 * (low[1] + high[1]) / 1000.0
+        angle = 0.5 * (low[2] + high[2])
+        thickness = None if low[3] is None or high[3] is None else 0.5 * (low[3] + high[3])
+        snel = math.tanh(3.0 * (chord / r) ** 2)
+        outlet = inlet
+        for _ in range(60):                            # the swirl behind the runner
+            swirl = 0.5 * (inlet + outlet)              # mean swirl the blades see
+            tangential = omega * r - swirl
+            inflow = math.atan2(axial, tangential)
+            speed2 = axial ** 2 + tangential ** 2
+            re = rho * math.sqrt(speed2) * chord / mu
+            lift, drag, linear = turbine_coefficients(p, thickness, inflow - angle, re)
+            plain = lift
+            lift += snel * (linear - lift)
+            load = 0.5 * rho * speed2 * blades * chord
+            d_thrust = load * (lift * math.cos(inflow) + drag * math.sin(inflow))
+            d_along = load * (lift * math.sin(inflow) - drag * math.cos(inflow))
+            # the torque on the blades is the angular momentum the water gives up
+            new = inlet - d_along / (rho * 2.0 * math.pi * r * axial)
+            if abs(new - outlet) < 1e-9:
+                break
+            outlet += 0.5 * (new - outlet)
+        thrust += d_thrust * dr
+        torque += d_along * r * dr
+        lost += 0.5 * rho * outlet ** 2 * axial * 2.0 * math.pi * r * dr     # W of swirl left behind
+        friction += load * drag * math.sqrt(speed2) * dr                     # W the blade drag turns to heat
+        if linear > 0.0 and plain < 0.95 * linear:
+            stalled += dr
+        reynolds.append(re)
+    flow = axial * annulus
+    power = torque * omega
+    # the head pays for the shaft power, the blade drag, the swirl left behind and the part of the
+    # axial speed the draft tube does not regain
+    head = (power + friction + lost + TURBINE_OUTLET_LOSS * 0.5 * rho * axial ** 2 * flow) / (rho * 9.81 * flow)
+    water = rho * 9.81 * flow * head
+    return {"speed": rpm, "flow": flow, "power_w": power, "torque_nm": torque, "head_m": head,
+            "thrust_n": thrust, "efficiency": power / water if water > 0 else 0.0, "axial": axial,
+            "stalled": stalled / (tip - hub), "reynolds": sorted(reynolds)[len(reynolds) // 2],
+            "tip_speed": omega * tip, "density": rho}
+
+
+def kaplan_curve(parameters, samples=25, speed=None):
+    """[[flow m³/h, head m, power W], …] at the rotor speed, from where the runner just turns
+    freely (no power) to three times that flow."""
+    p = turbine_parameters(parameters)
+    idle = kaplan_idle_flow(p, speed)
+    rows = []
+    for index in range(samples + 1):
+        flow = idle * (1.0 + 2.0 * index / samples)
+        row = kaplan_solve(p, flow, speed)
+        rows.append([round(flow * 3600.0, 6), round(row["head_m"], 6), round(row["power_w"], 6)])
+    return rows
+
+
+def kaplan_idle_flow(parameters, speed=None):
+    """m³/s at which the runner gives no power (it spins freely at this speed)."""
+    p = turbine_parameters(parameters)
+    g = turbine_geometry(p)
+    tip, hub = g["tip_r"] / 1000.0, g["hub_r"] / 1000.0
+    rpm = p["speed"] if speed is None else float(speed)
+    area = math.pi * (tip ** 2 - hub ** 2)
+    low, high = 1e-9, 2.0 * math.pi * rpm / 60.0 * tip * area
+    while kaplan_solve(p, high, speed)["power_w"] <= 0.0:
+        high *= 2.0
+        if high > 1e6:
+            raise ValueError("The runner gives no power at any flow: check the blade angles.")
+    for _ in range(50):
+        middle = 0.5 * (low + high)
+        if kaplan_solve(p, middle, speed)["power_w"] > 0.0:
+            high = middle
+        else:
+            low = middle
+    return high
+
+
+def kaplan_working_flow(parameters, head=None, speed=None):
+    """m³/s through the runner when the head across it is `head` m (the runner at its speed)."""
+    p = turbine_parameters(parameters)
+    head = p["head"] if head is None else float(head)
+    low = kaplan_idle_flow(p, speed)
+    if kaplan_solve(p, low, speed)["head_m"] >= head:
+        return low
+    high = 2.0 * low
+    while kaplan_solve(p, high, speed)["head_m"] < head:
+        high *= 1.5
+        if high > 1e6:
+            raise ValueError("The head is out of reach for this runner.")
+    for _ in range(50):
+        middle = 0.5 * (low + high)
+        if kaplan_solve(p, middle, speed)["head_m"] < head:
+            low = middle
+        else:
+            high = middle
+    return 0.5 * (low + high)
+
+
+def turbine_design(parameters):
+    """Geometry, working point, curves and warnings of a turbine rotor."""
+    p = turbine_parameters(parameters)
+    g = turbine_geometry(p)
+    warnings = []
+    if p["kind"] == "wind":
+        point = wind_solve(p)
+        cp_curve = wind_cp_curve(p)
+        best = max(cp_curve, key=lambda row: row[1])
+        design = {"parameters": p, "geometry": g, "point": point, "curve": cp_curve,
+                  "best_tsr": best[0], "best_cp": best[1], "power_curve": wind_power_curve(p)}
+        if point["power_w"] <= 0.0:
+            warnings.append("At this flow and rotor speed the rotor gives no power: it would need driving. "
+                            "Turn it slower or let the flow be faster.")
+        elif point["tsr"] < 0.6 * best[0]:
+            warnings.append(f"Tip-speed ratio {point['tsr']:.2g}, the best is near {best[0]:.2g}: the rotor "
+                            "runs too slowly for this flow and much of the blade is stalled.")
+        elif point["tsr"] > 1.4 * best[0]:
+            warnings.append(f"Tip-speed ratio {point['tsr']:.2g}, the best is near {best[0]:.2g}: the rotor "
+                            "runs too fast for this flow.")
+    else:
+        flow = kaplan_working_flow(p)
+        point = kaplan_solve(p, flow)
+        design = {"parameters": p, "geometry": g, "point": point, "curve": kaplan_curve(p)}
+        best = max(design["curve"], key=lambda row: row[2] / max(row[0] * row[1], 1e-12))
+        design["best_m3h"] = best[0]
+        if point["efficiency"] < 0.5:
+            warnings.append(f"Only {point['efficiency'] * 100.0:.0f} % of the water's power reaches the shaft: "
+                            "the blade angles do not suit this head and speed.")
+        if p["guide_angle"] == 0.0:
+            warnings.append("Without guide vanes the water enters without swirl and leaves with it: a "
+                            "propeller turbine. Guide vanes (Guide angle) let the runner take more power.")
+        # a rough cavitation check: the lowest pressure at the blades against the vapour pressure
+        sigma = (101325.0 - 2340.0) / (point["density"] * 9.81 * max(point["head_m"], 1e-6))
+        if p["fluid"] == "water" and sigma < 0.5 * (point["tip_speed"] / max(point["axial"], 1e-6)) ** 2 * 0.02:
+            warnings.append("The blade tips run fast against the head: risk of cavitation unless the runner "
+                            "sits below the tail water.")
+    if point["reynolds"] < FAN_LOW_REYNOLDS:
+        warnings.append(f"Chord Reynolds number {point['reynolds']:.2g}: so small or slow that the airfoil "
+                        "model is hardly meaningful; expect less power.")
+    if point["stalled"] > 0.3 and point["power_w"] > 0.0:
+        warnings.append(f"{point['stalled'] * 100.0:.0f} % of the blade length is stalled at the working point.")
+    if p["fluid"] == "air" and point["tip_speed"] > 0.6 * 343.0:
+        warnings.append(f"Tip speed {point['tip_speed']:.0f} m/s is above Mach 0.6: noise and "
+                        "compressibility are not in the estimate.")
+    stress = 1250.0 * point["tip_speed"] ** 2 / 3.0 / 1e6
+    if stress > 15.0:
+        warnings.append(f"Centrifugal stress at the blade root about {stress:.0f} MPa for a plastic blade "
+                        "(printed plastic holds roughly 15 MPa in the long run): slower or a stronger material.")
+    design["warnings"] = warnings
+    return design
+
+
+def turbine_text(design):
+    p, g, point = design["parameters"], design["geometry"], design["point"]
+    fluid = FAN_FLUIDS[p["fluid"]][0]
+    airfoil = TURBINE_AIRFOILS[p["airfoil"]] if p["law"] != "table" or g["sections"][0][3] is None \
+        else "NACA 44xx sections from the table"
+    head = (f"{TURBINE_KINDS[p['kind']].split(' (')[0]}: Ø {p['diameter']:g} mm, {g['blades']} blades, "
+            f"hub Ø {p['hub_d']:g} mm, {airfoil}")
+    if p["kind"] == "wind":
+        return [
+            head,
+            f"At {point['flow_speed']:g} m/s and {point['speed']:g} rpm: {point['power_w']:.3g} W, "
+            f"{point['torque_nm']:.3g} N·m, thrust {point['thrust_n']:.3g} N",
+            f"Power coefficient {point['cp']:.3f} at tip-speed ratio {point['tsr']:.2f} "
+            f"(best {design['best_cp']:.3f} near {design['best_tsr']:.2g}; Betz limit {TURBINE_BETZ:.3f})",
+            f"Tip speed {point['tip_speed']:.3g} m/s, chord Reynolds number {point['reynolds']:.2g}; {fluid}",
+        ]
+    return [
+        head,
+        f"At {p['head']:g} m head and {point['speed']:g} rpm: {point['flow'] * 3600.0:.4g} m³/h "
+        f"({point['flow'] * 1000.0:.3g} L/s), {point['power_w']:.4g} W at the shaft, "
+        f"{point['torque_nm']:.3g} N·m",
+        f"Efficiency {point['efficiency'] * 100.0:.0f} % of the water's power ρ·g·Q·H; "
+        f"below {design['curve'][0][0]:.3g} m³/h it gives no power at this speed",
+        f"Tip speed {point['tip_speed']:.3g} m/s, {point['axial']:.3g} m/s through the runner, "
+        f"chord Reynolds number {point['reynolds']:.2g}; {fluid}",
+    ]
+
+
+def turbine_data(parameters):
+    """What the project keeps with each part of a turbine."""
+    design = turbine_design(parameters)
+    point = design["point"]
+    data = dict(design["parameters"], curve=design["curve"], power_w=point["power_w"],
+                torque_nm=point["torque_nm"], density=point["density"])
+    if design["parameters"]["kind"] == "wind":
+        data.update(cp=point["cp"], best_cp=design["best_cp"], best_tsr=design["best_tsr"],
+                    power_curve=design["power_curve"])
+    else:
+        data.update(flow_m3h=point["flow"] * 3600.0, efficiency=point["efficiency"])
+    return data
+
+
+def turbine_meshes(parameters, segments=96):
+    """The solids of a turbine in its own frame: the axis of rotation is Z, the flow comes from −Z
+    and leaves towards +Z, and the rotor turns counter-clockwise seen from +Z (downstream).
+    {"rotor": (vertices, triangles)} and "casing" for a Kaplan-type runner in its pipe."""
+    import manifold3d as m3
+    p = turbine_parameters(parameters)
+    g = turbine_geometry(p)
+    tip_r, hub_r = g["tip_r"], g["hub_r"]
+
+    def cylinder(r, z0, z1, r_top=None):
+        return m3.Manifold.cylinder(z1 - z0, r, r if r_top is None else r_top, segments).translate([0.0, 0.0, z0])
+    half = p["hub_length"] / 2.0
+    rotor = cylinder(hub_r, -half, half)
+    if p["nose"]:                                    # a rounded nose facing the flow
+        steps = 8
+        for index in range(steps):
+            a0, a1 = math.pi / 2.0 * index / steps, math.pi / 2.0 * (index + 1) / steps
+            z0, z1 = -half - hub_r * math.sin(a1), -half - hub_r * math.sin(a0)
+            rotor = rotor + cylinder(hub_r * math.cos(a1), z0, z1 + 1e-3, hub_r * math.cos(a0))
+    sections = g["sections"]
+    blade = _fan_blade_solid(p, [s[:3] for s in sections], hub_r, tip_r, side=-1.0,
+                             outlines=[_turbine_outline(p, s[3]) for s in sections]) ^ cylinder(tip_r, -tip_r, tip_r)
+    for index in range(g["blades"]):
+        rotor = rotor + blade.rotate([0.0, 0.0, 360.0 * index / g["blades"]])
+    if p["bore"] > 0:
+        rotor = rotor - cylinder(p["bore"] / 2.0, -half - hub_r - 1.0, half + 1.0)
+    solids = {"rotor": rotor}
+    if p["kind"] == "kaplan" and p["casing"]:
+        length = g["casing_length"]
+        z0 = -g["ahead"] - tip_r * 0.5
+        solids["casing"] = cylinder(g["bore_r"] + p["casing_wall"], z0, z0 + length) - \
+            cylinder(g["bore_r"], z0 - 1.0, z0 + length + 1.0)
 
     def mesh(solid):
         data = solid.to_mesh()
@@ -33592,10 +34135,11 @@ class FanCurvePlot(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setMinimumSize(360, 190)
-        self._rows, self._point, self._labels = None, None, ("", "")
+        self._rows, self._point, self._labels, self._limit = None, None, ("", ""), None
 
-    def set_curve(self, rows, point=None, labels=("flow m³/h", "pressure Pa")):
-        self._rows, self._point, self._labels = rows, point, labels
+    def set_curve(self, rows, point=None, labels=("flow m³/h", "pressure Pa"), limit=None):
+        """`limit`: (value, text) drawn as a dashed line across the plot."""
+        self._rows, self._point, self._labels, self._limit = rows, point, labels, limit
         self.update()
 
     def paintEvent(self, _event):
@@ -33607,6 +34151,8 @@ class FanCurvePlot(QWidget):
         left, top, right, bottom = 52, 10, self.width() - 12, self.height() - 26
         xs, ys = [row[0] for row in self._rows], [row[1] for row in self._rows]
         high_x, high_y = max(max(xs), 1e-9), max(max(ys), 1e-9) * 1.1
+        if self._limit is not None:
+            high_y = max(high_y, self._limit[0] * 1.08)
 
         def point(x, y):
             return QPointF(left + x / high_x * (right - left), bottom - max(y, 0.0) / high_y * (bottom - top))
@@ -33622,6 +34168,11 @@ class FanCurvePlot(QWidget):
                              Qt.AlignCenter, f"{share * high_x:.3g}")
         painter.drawText(QRectF(left, bottom - 16, right - left - 4, 14), Qt.AlignRight, self._labels[0])
         painter.drawText(QRectF(left + 4, top + 2, 160, 14), Qt.AlignLeft, self._labels[1])
+        if self._limit is not None:
+            painter.setPen(QPen(QColor(200, 90, 90), 1, Qt.DashLine))
+            painter.drawLine(point(0.0, self._limit[0]), point(high_x, self._limit[0]))
+            painter.drawText(QRectF(right - 204, point(0.0, self._limit[0]).y() + 2, 200, 14), Qt.AlignRight,
+                             self._limit[1])
         painter.setPen(QPen(QColor(51, 140, 237), 2))
         painter.drawPolyline(QPolygonF([point(x, y) for x, y in zip(xs, ys)]))
         if self._point is not None:
@@ -33813,6 +34364,214 @@ class FanDialog(QDialog):
         else:
             self.curve.set_curve(design["curve"], (point["flow"] * 3600.0, max(point["pressure_pa"], 0.0)))
         self.info.setText("\n".join(fan_text(design) + [""] +
+                                    [f"⚠ {text}" for text in design["warnings"]]).rstrip())
+
+
+class TurbineDialog(QDialog):
+    """Turbine tool: a wind (or tidal) turbine rotor or a Kaplan-type runner from blade count,
+    chord and blade angles, with its power from blade element momentum theory."""
+    ROWS = {   # which inputs each kind shows
+        "wind": ("hub_d", "airfoil", "plate_t", "plate_camber", "law", "design_tsr", "design_alpha",
+                 "chord_max", "chord_root", "chord_tip", "angle_root", "angle_tip", "table", "blade_pitch",
+                 "hub_length", "bore", "nose", "flow_speed"),
+        "kaplan": ("hub_d", "airfoil", "plate_t", "plate_camber", "law", "design_tsr", "design_alpha",
+                   "chord_max", "chord_root", "chord_tip", "angle_root", "angle_tip", "table", "blade_pitch",
+                   "hub_length", "bore", "nose", "guide_angle", "casing", "tip_gap", "casing_wall", "head"),
+    }
+
+    def __init__(self, parent, parameters=None):
+        super().__init__(parent)
+        self.setWindowTitle("Turbine")
+        p = turbine_parameters(parameters)
+        layout = QHBoxLayout(self)
+        left = QVBoxLayout()
+        layout.addLayout(left)
+        self.form = form = QFormLayout()
+        left.addLayout(form)
+        left.addStretch(1)
+        self._inputs = {}
+
+        def spin(key, low, high, suffix, step, decimals=2, tip=None):
+            box = QDoubleSpinBox()
+            box.setRange(low, high); box.setDecimals(decimals); box.setSingleStep(step)
+            box.setSuffix(suffix); box.setValue(p[key]); box.setKeyboardTracking(False)
+            if tip:
+                box.setToolTip(tip)
+            box.valueChanged.connect(self._update)
+            self._inputs[key] = box
+            return box
+
+        def combo(key, items):
+            box = QComboBox()
+            for name, text in items:
+                box.addItem(text, name)
+            box.setCurrentIndex(max(0, box.findData(p[key])))
+            box.currentIndexChanged.connect(self._update)
+            self._inputs[key] = box
+            return box
+
+        def check(key, text, tip=None):
+            box = QCheckBox(text)
+            box.setChecked(bool(p[key]))
+            if tip:
+                box.setToolTip(tip)
+            box.toggled.connect(self._update)
+            self._inputs[key] = box
+            return box
+        self.blades = QSpinBox()
+        self.blades.setRange(1, 60); self.blades.setValue(int(p["blades"])); self.blades.setKeyboardTracking(False)
+        self.blades.valueChanged.connect(self._update)
+        self.table = QPlainTextEdit(p["table"])
+        self.table.setFixedHeight(90)
+        self.table.setPlaceholderText("r/R  c/R  angle°  [thickness %]   (one section per line)")
+        self.table.setToolTip("Blade sections from the hub to the tip: radius and chord as shares of the tip "
+                              "radius, blade angle in degrees from the plane of rotation and, if you like, the "
+                              "thickness in % of the chord (then the sections are NACA 44xx-type of that "
+                              "thickness; 50 % and more is a round root)")
+        self.table.textChanged.connect(self._update)
+        self._inputs["table"] = self.table
+        self.kind = combo("kind", TURBINE_KINDS.items())
+        self.kind.currentIndexChanged.disconnect(self._update)
+        self.kind.currentIndexChanged.connect(self._kind_changed)
+        form.addRow("Kind:", self.kind)
+        form.addRow("Diameter:", spin("diameter", 20.0, 300000.0, " mm", 10.0, tip="Of the blade tips"))
+        form.addRow("Hub Ø:", spin("hub_d", 4.0, 100000.0, " mm", 1.0))
+        form.addRow("Blades:", self.blades)
+        form.addRow("Airfoil:", combo("airfoil", TURBINE_AIRFOILS.items()))
+        form.addRow("Plate thickness:", spin("plate_t", 1.0, 20.0, " % of chord", 0.5, 1))
+        form.addRow("Plate camber:", spin("plate_camber", 0.0, 15.0, " % of chord", 0.5, 1,
+                                          tip="Height of the curved plate's arc over its chord"))
+        form.addRow("Blade shape:", combo("law", TURBINE_LAWS.items()))
+        form.addRow("Design tip-speed ratio:", spin("design_tsr", 0.5, 20.0, "", 0.5, 2,
+                                                     tip="Blade tip speed over flow speed the blade is shaped for: "
+                                                         "about 6–8 for two or three blades, 1–2 for a many-bladed "
+                                                         "water-pumping windmill"))
+        form.addRow("Design angle of attack:", spin("design_alpha", 0.0, 12.0, " °", 0.5, 1,
+                                                     tip="Of the airfoil at the design point: near the best "
+                                                         "lift-to-drag, 4–6° for a cambered airfoil"))
+        form.addRow("Largest chord:", spin("chord_max", 2.0, 40.0, " % of Ø", 1.0, 1,
+                                           tip="The ideal blade grows very wide near the hub: its chord is "
+                                               "cut to this"))
+        form.addRow("Chord at the hub:", spin("chord_root", 1.0, 20000.0, " mm", 1.0))
+        form.addRow("Chord at the tip:", spin("chord_tip", 1.0, 20000.0, " mm", 1.0))
+        form.addRow("Angle at the hub:", spin("angle_root", -30.0, 89.0, " °", 1.0, 1,
+                                              tip="Of the chord from the plane of rotation"))
+        form.addRow("Angle at the tip:", spin("angle_tip", -30.0, 89.0, " °", 1.0, 1))
+        form.addRow("Sections:", self.table)
+        form.addRow("Blade pitch:", spin("blade_pitch", -30.0, 60.0, " °", 0.5, 1,
+                                         tip="Turns all blades about their length: more pitch, less power "
+                                             "(how large turbines limit their power)"))
+        form.addRow("Hub length:", spin("hub_length", 1.0, 20000.0, " mm", 1.0))
+        form.addRow("Bore:", spin("bore", 0.0, 5000.0, " mm", 0.5, tip="For the shaft; 0 = none"))
+        form.addRow("", check("nose", "Rounded nose", "On the upstream end of the hub"))
+        form.addRow("Guide angle:", spin("guide_angle", 0.0, 70.0, " °", 1.0, 1,
+                                         tip="Swirl the guide vanes give the water ahead of the runner, "
+                                             "from the axis (0 = no guide vanes). The vanes are not built."))
+        form.addRow("", check("casing", "Pipe around the runner"))
+        form.addRow("Tip gap:", spin("tip_gap", 0.1, 50.0, " mm", 0.1, tip="Between the blade tips and the pipe"))
+        form.addRow("Pipe wall:", spin("casing_wall", 0.8, 50.0, " mm", 0.5))
+        form.addRow(QLabel("<b>Working point</b>"))
+        form.addRow("Speed:", spin("speed", 1.0, 100000.0, " rpm", 10.0, 0))
+        form.addRow("Fluid:", combo("fluid", [(key, item[0]) for key, item in FAN_FLUIDS.items()]))
+        form.addRow("Flow speed:", spin("flow_speed", 0.5, 60.0, " m/s", 0.5, 1,
+                                        tip="Of the wind (or the water current) ahead of the rotor"))
+        form.addRow("Head:", spin("head", 0.1, 100.0, " m", 0.1, 2,
+                                  tip="Height of water (pressure) across the runner"))
+        right = QVBoxLayout()
+        layout.addLayout(right, 1)
+        self.curve = FanCurvePlot()
+        right.addWidget(self.curve)
+        self.info = QLabel()
+        self.info.setTextFormat(Qt.PlainText)
+        self.info.setWordWrap(True)
+        self.info.setMinimumWidth(480)
+        self.info.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        right.addWidget(self.info, 1)
+        note = QLabel("Blade element momentum theory with a simple model of the airfoils' lift and drag: "
+                      "an estimate, typically within 10 % for the best power coefficient of a large wind "
+                      "turbine rotor and 10–20 % elsewhere. Tower, yaw, gusts, the generator and the draft "
+                      "tube are not included; a Kaplan-type runner's guide vanes only as the swirl they give.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color:#aab2bd;")
+        right.addWidget(note)
+        self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.buttons.button(QDialogButtonBox.Ok).setText("Insert")
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        right.addWidget(self.buttons)
+        _style_dialog_widgets(self)
+        self._update()
+
+    def parameters(self):
+        data = {}
+        for key, box in self._inputs.items():
+            data[key] = box.currentData() if isinstance(box, QComboBox) else box.isChecked() \
+                if isinstance(box, QCheckBox) else box.toPlainText() if isinstance(box, QPlainTextEdit) else box.value()
+        data["blades"] = self.blades.value()
+        return turbine_parameters(data)
+
+    def _kind_changed(self, *_):
+        """A new kind starts from its own defaults (a water runner is not a large air rotor)."""
+        values = TURBINE_KIND_DEFAULTS.get(self.kind.currentData(), {})
+        for key, value in values.items():
+            box = self.blades if key == "blades" else self._inputs.get(key)
+            if box is None:
+                continue
+            box.blockSignals(True)
+            if isinstance(box, QComboBox):
+                box.setCurrentIndex(max(0, box.findData(value)))
+            elif isinstance(box, QCheckBox):
+                box.setChecked(bool(value))
+            else:
+                box.setValue(value)
+            box.blockSignals(False)
+        self._update()
+
+    def _show_rows(self, p):
+        shown = set(self.ROWS[p["kind"]])
+        law = p["law"]
+        hidden = set()
+        if p["airfoil"] not in ("arc", "flat"):
+            hidden |= {"plate_t", "plate_camber"}
+        if p["airfoil"] == "flat":
+            hidden.add("plate_camber")
+        if law != "optimum":
+            hidden |= {"design_tsr", "design_alpha", "chord_max"}
+        if law != "angles":
+            hidden |= {"chord_root", "chord_tip", "angle_root", "angle_tip"}
+        if law != "table":
+            hidden.add("table")
+        if not p["casing"]:
+            hidden |= {"tip_gap", "casing_wall"}
+        every = set().union(*self.ROWS.values())
+        for key, box in self._inputs.items():
+            if key not in every:
+                continue
+            visible = key in shown and key not in hidden
+            box.setVisible(visible)
+            label = self.form.labelForField(box)
+            if label is not None:
+                label.setVisible(visible)
+
+    def _update(self, *_):
+        p = self.parameters()
+        self._show_rows(p)
+        try:
+            design = turbine_design(p)
+        except ValueError as ex:
+            self.info.setText(f"⚠ {ex}")
+            self.curve.set_curve(None)
+            self.buttons.button(QDialogButtonBox.Ok).setEnabled(False)
+            return
+        self.buttons.button(QDialogButtonBox.Ok).setEnabled(True)
+        point = design["point"]
+        if p["kind"] == "wind":
+            self.curve.set_curve(design["curve"], (point["tsr"], max(point["cp"], 0.0)),
+                                 ("tip-speed ratio", "power coefficient"), (TURBINE_BETZ, "Betz limit"))
+        else:
+            self.curve.set_curve([[row[0], row[2]] for row in design["curve"]],
+                                 (point["flow"] * 3600.0, max(point["power_w"], 0.0)), ("flow m³/h", "power W"))
+        self.info.setText("\n".join(turbine_text(design) + [""] +
                                     [f"⚠ {text}" for text in design["warnings"]]).rstrip())
 
 
@@ -42621,6 +43380,11 @@ class MainWindow(QMainWindow):
                                            "shafts: flow from the displacement and the speed, leak "
                                            "through the clearances, torque and power; its curve can "
                                            "drive a Coolant channel in a Thermal study")
+        self.act_turbine=QAction(QIcon(os.path.join(icon_dir, "turbine.png")),
+                             "Turbine", self, triggered=self._create_turbine,
+                             toolTip="Turbine - Wind turbine rotor or Kaplan-type water runner from blade "
+                                     "count, chord and blade angles (or the ideal shape for a tip-speed "
+                                     "ratio): power coefficient, power and torque by blade element momentum")
         self.act_fan=QAction(QIcon(os.path.join(icon_dir, "fan.png")),
                              "Fan / propeller", self, triggered=self._create_fan,
                              toolTip="Fan / propeller - Axial fan, propeller or centrifugal fan wheel "
@@ -42667,7 +43431,7 @@ class MainWindow(QMainWindow):
         self.act_measure=QAction(QIcon(os.path.join(icon_dir, "measurement.png")), "Measurement", self,
                                  checkable=True,toggled=self._set_measure_mode,
                                  toolTip="Measurement — Click edges and corners to measure")
-        tb2.addAction(self.act_gear); tb2.addAction(self.act_thread); tb2.addAction(self.act_pump); tb2.addAction(self.act_gear_pump); tb2.addAction(self.act_fan)
+        tb2.addAction(self.act_gear); tb2.addAction(self.act_thread); tb2.addAction(self.act_pump); tb2.addAction(self.act_gear_pump); tb2.addAction(self.act_fan); tb2.addAction(self.act_turbine)
         tb2.addAction(self.act_bearing); tb2.addAction(self.act_spring); tb2.addAction(self.act_fastener); tb2.addAction(self.act_magnet)
         tb2.addAction(self.act_measure)
         tb2.addSeparator()
@@ -46016,6 +46780,59 @@ class MainWindow(QMainWindow):
         else:
             self._st(f"{title} {number}: {data['free_m3h']:.3g} m³/h free, up to {data['max_pa']:.3g} Pa at "
                      f"{data['speed']:g} rpm · Simulation: curve of a Fan in an Airflow study")
+
+    def _create_turbine(self, _checked=False):
+        """Turbine tool: the rotor (and the pipe of a Kaplan-type runner) as parts at the origin, the
+        axis of rotation along +Z, the flow arriving from −Z. Each carries the turbine's data
+        ("turbine")."""
+        if self._busy():
+            return
+        dialog = TurbineDialog(self, getattr(self, "_last_turbine", None))
+        if dialog.exec_() != QDialog.Accepted:
+            return
+        parameters = dialog.parameters()
+        try:
+            data = turbine_data(parameters)
+            meshes = turbine_meshes(parameters)
+        except Exception as ex:                       # (manifold3d missing or failing)
+            QMessageBox.critical(self, "Turbine", f"The turbine could not be built:\n{ex}")
+            return
+        self._last_turbine = parameters
+        title = {"wind": "Turbine", "kaplan": "Runner"}[parameters["kind"]]
+        names = {o["name"] for o in self.state["objects"]}
+        number = 1
+        while any(f"{title} {number} {role}" in names for role in TURBINE_ROLES):
+            number += 1
+        colors = {"rotor": (0.85, 0.87, 0.90), "casing": (0.25, 0.27, 0.30)}
+        first = None
+        for role in TURBINE_ROLES:
+            if role not in meshes:
+                continue
+            vertices, triangles = meshes[role]
+            entry = {
+                "type": "imported", "name": f"{title} {number} {role}", "tree_item": None, "parent": None,
+                "visible": True, "opacity": 1.0 if role == "rotor" else 0.35, "color": colors[role],
+                "position": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0],
+                "mesh_vertices": vertices, "triangles": triangles,
+                "faces": _mesh_face_records([], triangles),
+                "mesh_faces": [], "source_format": "turbine", "fixed_position": False,
+                "solid": (list(vertices), triangles),
+                "material": "ABS",
+                "turbine": dict(data, role=role, set=f"{title} {number}"),
+            }
+            self._cache_normals(entry)
+            self.state["objects"].append(entry)
+            first = first or entry
+        self.state["selected"] = first
+        self._rebuild_tree()
+        self._mark_dirty()
+        self.view3d.update()
+        if parameters["kind"] == "wind":
+            self._st(f"{title} {number}: {data['power_w']:.3g} W at {data['flow_speed']:g} m/s and "
+                     f"{data['speed']:g} rpm, power coefficient {data['cp']:.3f} (best {data['best_cp']:.3f})")
+        else:
+            self._st(f"{title} {number}: {data['power_w']:.3g} W at {data['head']:g} m head, "
+                     f"{data['flow_m3h']:.3g} m³/h, efficiency {data['efficiency'] * 100.0:.0f} %")
 
     def _fastener_target(self):
         """The hole the Fastener tool places into: from the selected face of a solid (a hole
@@ -54584,6 +55401,12 @@ class MainWindow(QMainWindow):
                                         set=od["fan"].get("set", ""))
                     except ValueError:
                         pass
+                if isinstance(od.get("turbine"), dict):
+                    try:
+                        e["turbine"] = dict(turbine_data(od["turbine"]), role=od["turbine"].get("role", "rotor"),
+                                            set=od["turbine"].get("set", ""))
+                    except ValueError:
+                        pass
                 if isinstance(od.get("gear_pump"), dict):
                     try:
                         e["gear_pump"] = dict(gear_pump_data(od["gear_pump"]),
@@ -54757,6 +55580,8 @@ class MainWindow(QMainWindow):
                     d["gear_pump"]=_json_safe_value(o["gear_pump"])
                 if o.get("fan"):
                     d["fan"]=_json_safe_value(o["fan"])
+                if o.get("turbine"):
+                    d["turbine"]=_json_safe_value(o["turbine"])
                 if o.get("material"):
                     d["material"]=o["material"]
             else:

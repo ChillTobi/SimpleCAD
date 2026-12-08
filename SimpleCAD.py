@@ -4849,6 +4849,266 @@ def make_gear_sketch(name, parameters, frame=None):
         sketch.circles.append(Circle(Vertex(0.0, 0.0), bore / 2.0))
     return sketch
 
+# ── gear pump: two equal spur gears in a figure-eight housing (Turbomachinery, 9a) ──────────────
+# A positive-displacement pump: every turn carries the tooth spaces of both gears round the
+# housing, so the flow is the displacement × the speed, less what leaks back through the tip
+# and side clearances. Flow, torque and power are estimates from the dimensions.
+GEAR_PUMP_LIQUIDS = {       # name: (label, density kg/m³, kinematic viscosity mm²/s at 40 °C / 20 °C water)
+    "water": ("Water (20 °C)", 998.0, 1.0),
+    "glycol": ("Water-glycol 50 % (20 °C)", 1070.0, 4.0),
+    "oil10": ("Oil ISO VG 10", 850.0, 10.0),
+    "oil32": ("Oil ISO VG 32", 870.0, 32.0),
+    "oil46": ("Oil ISO VG 46", 875.0, 46.0),
+    "oil100": ("Oil ISO VG 100", 885.0, 100.0),
+}
+GEAR_PUMP_DEFAULTS = {
+    "module": 2.0, "teeth": 12, "width": 15.0, "pressure_angle": 20.0,
+    "tip_clearance": 0.05,      # mm between the tooth tips and the housing bore
+    "side_clearance": 0.03,     # mm between a gear face and the floor / lid, each side
+    "backlash": 0.04,           # of the gears, in modules
+    "wall": 6.0, "port_d": 10.0, "shaft_d": 6.0, "screw_d": 4.0,
+    "speed": 1500.0,            # rpm
+    "pressure": 5.0,            # bar across the pump
+    "liquid": "oil32",
+}
+GEAR_PUMP_ROLES = ("housing", "lid", "drive gear", "idler gear", "drive shaft", "idler shaft")
+GEAR_PUMP_INLET_SPEED = 1.5     # m/s in the suction port above which the pump may not fill
+GEAR_PUMP_SUCTION = 50000.0     # Pa the liquid can lose on the way into the tooth spaces
+
+
+def gear_pump_parameters(data=None):
+    p = dict(GEAR_PUMP_DEFAULTS)
+    for key, value in (data or {}).items():
+        if key in p:
+            p[key] = type(p[key])(value) if not isinstance(p[key], str) else str(value)
+    if p["liquid"] not in GEAR_PUMP_LIQUIDS:
+        p["liquid"] = GEAR_PUMP_DEFAULTS["liquid"]
+    return p
+
+
+def gear_pump_geometry(parameters):
+    """Dimensions (mm) of the pump from its parameters; ValueError when they do not fit."""
+    p = gear_pump_parameters(parameters)
+    m, z, b = p["module"], int(p["teeth"]), p["width"]
+    if m <= 0 or b <= 0:
+        raise ValueError("Module and gear width must be positive.")
+    if z < 8:
+        raise ValueError("A gear pump needs at least 8 teeth per gear.")
+    alpha = math.radians(p["pressure_angle"])
+    centre = m * z                                   # two equal gears without profile shift
+    tip_r, root_r = m * (z + 2.0) / 2.0, m * (z - 2.5) / 2.0
+    base_pitch = math.pi * m * math.cos(alpha)
+    if p["shaft_d"] <= 0 or p["shaft_d"] >= 2.0 * root_r - 2.0 * m:
+        raise ValueError(f"The shaft must be thinner than {2.0 * root_r - 2.0 * m:.3g} mm "
+                         "(the gear's root circle less a rim).")
+    if p["tip_clearance"] <= 0 or p["side_clearance"] <= 0:
+        raise ValueError("The clearances must be larger than zero.")
+    if p["wall"] < 1.0:
+        raise ValueError("The wall must be at least 1 mm.")
+    if p["port_d"] <= 0 or p["port_d"] > b + p["wall"]:
+        raise ValueError(f"The ports must be smaller than {b + p['wall']:.3g} mm "
+                         "(the gear width plus the wall).")
+    bore_r = tip_r + p["tip_clearance"]
+    # the bore seals each gear from the suction port round its far side to the pressure port
+    port_angle = math.acos(max(min((centre / 2.0 - p["port_d"] / 2.0) / bore_r, 1.0), -1.0))
+    seal_angle = 2.0 * math.pi - 2.0 * port_angle
+    sealing_teeth = seal_angle / (2.0 * math.pi / z)
+    tip_land = max(m * (math.pi / 2.0 - 2.0 * math.tan(alpha)) * 0.9, 0.2 * m)   # tooth thickness at the tip
+    chamber = b + 2.0 * p["side_clearance"]
+    return {"module": m, "teeth": z, "width": b, "alpha": alpha, "centre": centre, "tip_r": tip_r,
+            "root_r": root_r, "base_pitch": base_pitch, "bore_r": bore_r,
+            "sealing_teeth": sealing_teeth, "tip_land": tip_land, "chamber": chamber,
+            "outer_r": bore_r + p["wall"], "floor": p["wall"], "lid": p["wall"],
+            "height": p["wall"] + chamber, "shaft_r": p["shaft_d"] / 2.0}
+
+
+def gear_pump_displacement(parameters, geometry=None):
+    """Displacement (mm³ per turn of the drive shaft) of two equal involute gears:
+    2π·b·(r_a² − a²/4 − p_b²/12) with the tip radius r_a, the centre distance a and the base
+    pitch p_b (the liquid trapped between the meshing teeth returns to the suction side)."""
+    g = geometry or gear_pump_geometry(parameters)
+    return 2.0 * math.pi * g["width"] * (g["tip_r"] ** 2 - g["centre"] ** 2 / 4.0 - g["base_pitch"] ** 2 / 12.0)
+
+
+def gear_pump_solve(parameters, speed=None, pressure=None):
+    """Working point of the pump at `speed` (rpm) against `pressure` (bar): {"flow_lpm",
+    "ideal_lpm", "leak_lpm", "volumetric", "torque_nm", "power_w", "hydraulic_w", "efficiency",
+    "ripple", "tip_speed", "port_speed", "bearing_n"}. The leakage is laminar gap flow over the
+    tooth tips and across the gear faces; the losses are the shear of the liquid in those gaps."""
+    p = gear_pump_parameters(parameters)
+    g = gear_pump_geometry(p)
+    rpm = p["speed"] if speed is None else float(speed)
+    dp = (p["pressure"] if pressure is None else float(pressure)) * 1e5
+    _label, rho, nu = GEAR_PUMP_LIQUIDS[p["liquid"]]
+    mu = rho * nu * 1e-6
+    omega = 2.0 * math.pi * rpm / 60.0
+    b, tip_r, shaft_r = g["width"] / 1000.0, g["tip_r"] / 1000.0, g["shaft_r"] / 1000.0
+    tip_gap, side_gap = p["tip_clearance"] / 1000.0, p["side_clearance"] / 1000.0
+    ideal = gear_pump_displacement(p, g) * 1e-9 * rpm / 60.0                     # m³/s
+    # over the tooth tips: the sealing teeth of a gear are gaps in series; the tips drag liquid
+    # with them towards the outlet, which works against the leak
+    lands = max(g["sealing_teeth"], 0.5) * g["tip_land"] / 1000.0
+    tip_leak = 2.0 * max(b * tip_gap ** 3 * dp / (12.0 * mu * lands) - b * tip_gap * omega * tip_r / 2.0, 0.0)
+    # across the faces: from the pressure half of each gear inwards to the shaft, both sides
+    side_leak = 4.0 * 0.5 * math.pi * side_gap ** 3 * dp / (6.0 * mu * math.log(max(g["root_r"] / 1000.0 / shaft_r, 1.05)))
+    leak = tip_leak + side_leak
+    flow = max(ideal - leak, 0.0)
+    # shear of the liquid in the gaps
+    tip_drag = 2.0 * mu * (omega * tip_r) ** 2 * b * (g["teeth"] * g["tip_land"] / 1000.0) / tip_gap * \
+        min(g["sealing_teeth"] / g["teeth"] + 0.25, 1.0)
+    side_drag = 4.0 * mu * omega ** 2 * math.pi * (tip_r ** 4 - shaft_r ** 4) / (2.0 * side_gap) * 0.7
+    hydraulic_ideal = dp * ideal
+    power = hydraulic_ideal + tip_drag + side_drag
+    hydraulic = dp * flow
+    port_area = math.pi * (p["port_d"] / 2000.0) ** 2
+    return {"speed": rpm, "pressure": dp / 1e5, "flow_lpm": flow * 60000.0, "ideal_lpm": ideal * 60000.0,
+            "leak_lpm": leak * 60000.0, "volumetric": flow / ideal if ideal > 0 else 0.0,
+            "torque_nm": power / omega if omega > 0 else 0.0, "power_w": power,
+            "hydraulic_w": hydraulic, "efficiency": hydraulic / power if power > 0 else 0.0,
+            "ripple": g["base_pitch"] ** 2 / 4.0 /
+            (g["tip_r"] ** 2 - g["centre"] ** 2 / 4.0 - g["base_pitch"] ** 2 / 12.0),
+            "tip_speed": omega * tip_r, "port_speed": flow / port_area,
+            "bearing_n": 0.85 * dp * b * 2.0 * tip_r, "density": rho, "viscosity": nu}
+
+
+def gear_pump_curve(parameters, samples=25):
+    """Pump curve at the set speed: [[L/min, kPa], …] from no pressure to twice the working
+    pressure (or to where the leak takes the whole flow), in the form of a Coolant pump table."""
+    p = gear_pump_parameters(parameters)
+    top = max(2.0 * p["pressure"], 1.0)
+    rows = []
+    for index in range(samples):
+        pressure = top * index / (samples - 1)
+        flow = gear_pump_solve(p, pressure=pressure)["flow_lpm"]
+        rows.append([round(flow, 6), round(pressure * 100.0, 6)])
+        if flow <= 0.0:
+            break
+    return rows
+
+
+def gear_pump_design(parameters):
+    """Geometry, working point, curve and warnings of a gear pump."""
+    p = gear_pump_parameters(parameters)
+    g = gear_pump_geometry(p)
+    point = gear_pump_solve(p)
+    warnings = []
+    if g["sealing_teeth"] < 2.0:
+        warnings.append(f"Only {g['sealing_teeth']:.1f} teeth of each gear seal against the housing: "
+                        "use more teeth or smaller ports (at least 2 should seal).")
+    if point["volumetric"] < 0.7:
+        warnings.append(f"{(1.0 - point['volumetric']) * 100.0:.0f} % of the flow leaks back: smaller "
+                        "clearances, a thicker liquid, a higher speed or a lower pressure help.")
+    if point["port_speed"] > GEAR_PUMP_INLET_SPEED:
+        warnings.append(f"{point['port_speed']:.1f} m/s in the suction port (above "
+                        f"{GEAR_PUMP_INLET_SPEED:g} m/s the pump may not fill): use larger ports.")
+    filling = 0.5 * point["density"] * point["tip_speed"] ** 2 + 0.75 * point["density"] * point["port_speed"] ** 2
+    if filling > GEAR_PUMP_SUCTION:
+        warnings.append(f"Tip speed {point['tip_speed']:.1f} m/s: the tooth spaces may not fill "
+                        "(cavitation, noise) unless the inlet is under pressure; run slower or use "
+                        "smaller gears with more width.")
+    if int(p["teeth"]) < 10:
+        warnings.append("Fewer than 10 teeth are undercut strongly: weaker teeth and more ripple.")
+    return {"parameters": p, "geometry": g, "point": point, "displacement": gear_pump_displacement(p, g),
+            "curve": gear_pump_curve(p), "warnings": warnings}
+
+
+def gear_pump_text(design):
+    g, point = design["geometry"], design["point"]
+    p = design["parameters"]
+    return [
+        f"Gears: 2 × {g['teeth']} teeth, module {g['module']:g}, {g['width']:g} mm wide; "
+        f"centre distance {g['centre']:g} mm, tip Ø {2.0 * g['tip_r']:g} mm",
+        f"Displacement: {design['displacement'] / 1000.0:.3g} cm³ per turn",
+        f"Flow at {point['speed']:g} rpm and {point['pressure']:g} bar: {point['flow_lpm']:.3g} L/min "
+        f"(displacement × speed {point['ideal_lpm']:.3g} L/min, leak {point['leak_lpm']:.2g} L/min, "
+        f"volumetric efficiency {point['volumetric'] * 100.0:.0f} %)",
+        f"Shaft: {point['torque_nm']:.3g} N·m, {point['power_w']:.3g} W "
+        f"(hydraulic {point['hydraulic_w']:.3g} W, overall efficiency {point['efficiency'] * 100.0:.0f} %)",
+        f"Flow ripple: ± {point['ripple'] * 50.0:.0f} % at {g['teeth'] * point['speed'] / 60.0:.0f} Hz",
+        f"Tip speed {point['tip_speed']:.2g} m/s, {point['port_speed']:.2g} m/s in the ports; "
+        f"about {point['bearing_n']:.3g} N on each shaft",
+        f"Liquid: {GEAR_PUMP_LIQUIDS[p['liquid']][0]}; {g['sealing_teeth']:.1f} teeth of each gear "
+        "seal against the housing",
+    ]
+
+
+def gear_pump_data(parameters):
+    """What the project keeps with each part of a gear pump (the Thermal add-on reads the curve
+    for a Coolant channel)."""
+    design = gear_pump_design(parameters)
+    point = design["point"]
+    return dict(design["parameters"], displacement=design["displacement"], curve=design["curve"],
+                flow_lpm=point["flow_lpm"], power_w=point["power_w"], torque_nm=point["torque_nm"],
+                density=point["density"])
+
+
+def gear_pump_meshes(parameters, segments=96):
+    """The solids of the pump in its own frame (gear axes along +Z, the drive gear at −a/2 on
+    X, the suction port towards −Y): {role: (vertices, triangles)} for GEAR_PUMP_ROLES."""
+    import manifold3d as m3
+    p = gear_pump_parameters(parameters)
+    g = gear_pump_geometry(p)
+    z, a = g["teeth"], g["centre"]
+    outline, _info = external_gear_outline(g["module"], z, p["pressure_angle"], 0.0, p["backlash"])
+    outline = np.asarray(outline, float)
+    radius = np.hypot(outline[:, 0], outline[:, 1])
+    # the middle of one tooth tip (the tip is flat: take the points on it round the first found)
+    angle = np.arctan2(outline[:, 1], outline[:, 0])
+    first = angle[int(np.argmax(radius))]
+    near = (radius > radius.max() - 1e-6 * g["module"]) & \
+        (np.abs((angle - first + math.pi) % (2.0 * math.pi) - math.pi) < math.pi / z)
+    tooth = math.degrees(first + float(np.mean((angle[near] - first + math.pi) % (2.0 * math.pi) - math.pi)))
+    section = m3.CrossSection([outline.tolist()])
+
+    def cylinder(r, z0, z1, x=0.0, y=0.0):
+        return m3.Manifold.cylinder(z1 - z0, r, r, segments).translate([x, y, z0])
+
+    def outline_body(r, z0, z1):                     # two discs and the block between them
+        return cylinder(r, z0, z1, -a / 2.0) + cylinder(r, z0, z1, a / 2.0) + \
+            m3.Manifold.cube([a, 2.0 * r, z1 - z0]).translate([-a / 2.0, -r, z0])
+
+    floor, top = g["floor"], g["height"]
+    z_gear = floor + p["side_clearance"]
+    gears = []
+    for x, turn in ((-a / 2.0, -tooth), (a / 2.0, 180.0 + 180.0 / z - tooth)):
+        body = m3.Manifold.extrude(section, g["width"]).rotate([0.0, 0.0, turn])
+        body = body - cylinder(g["shaft_r"], -1.0, g["width"] + 1.0)
+        gears.append(body.translate([x, 0.0, z_gear]))
+    seat = floor - min(1.5, floor / 3.0)             # blind shaft seats in floor and lid
+    screw_r = p["screw_d"] / 2.0
+    ring_r = g["outer_r"] - p["wall"] / 2.0
+    screws = []
+    for x, angles in ((-a / 2.0, (90.0, 150.0, 210.0, 270.0)), (a / 2.0, (-90.0, -30.0, 30.0, 90.0))):
+        for angle in angles:
+            screws.append((x + ring_r * math.cos(math.radians(angle)), ring_r * math.sin(math.radians(angle))))
+    screws = sorted(set((round(x, 6), round(y, 6)) for x, y in screws))
+    housing = outline_body(g["outer_r"], 0.0, top) - \
+        (cylinder(g["bore_r"], floor, top + 1.0, -a / 2.0) + cylinder(g["bore_r"], floor, top + 1.0, a / 2.0))
+    port_z = floor + g["chamber"] / 2.0
+    port = m3.Manifold.cylinder(2.0 * g["outer_r"] + 2.0, p["port_d"] / 2.0, p["port_d"] / 2.0, segments) \
+        .rotate([90.0, 0.0, 0.0]).translate([0.0, g["outer_r"] + 1.0, port_z])
+    housing = housing - port
+    for x in (-a / 2.0, a / 2.0):
+        housing = housing - cylinder(g["shaft_r"], floor - seat, floor + 1.0, x)
+    lid = outline_body(g["outer_r"], top, top + g["lid"])
+    lid = lid - cylinder(g["shaft_r"], top - 1.0, top + g["lid"] + 1.0, -a / 2.0)      # drive shaft: through
+    lid = lid - cylinder(g["shaft_r"], top - 1.0, top + seat, a / 2.0)
+    for x, y in screws:
+        if screw_r > 0 and screw_r < p["wall"] / 2.0:
+            lid = lid - cylinder(screw_r + 0.2, top - 1.0, top + g["lid"] + 1.0, x, y)
+            housing = housing - cylinder(screw_r * 0.85, max(top - 3.0 * p["screw_d"], 1.0), top + 1.0, x, y)
+    fit = 0.02                                        # the shafts stay clear of the seats' ends
+    drive = cylinder(g["shaft_r"], floor - seat + fit, top + g["lid"] + 3.0 * p["shaft_d"], -a / 2.0)
+    idler = cylinder(g["shaft_r"], floor - seat + fit, top + seat - fit, a / 2.0)
+
+    def mesh(solid):
+        data = solid.to_mesh()
+        vertices = np.asarray(data.vert_properties)[:, :3].astype(float)
+        return vertices.tolist(), [tuple(int(i) for i in tri) for tri in np.asarray(data.tri_verts)]
+    return {"housing": mesh(housing), "lid": mesh(lid), "drive gear": mesh(gears[0]),
+            "idler gear": mesh(gears[1]), "drive shaft": mesh(drive), "idler shaft": mesh(idler)}
+
+
 # ── pump: hollow housing, lid with smooth round intake, bladed impeller and an optional motor
 # mount (separate bodies) ──
 PUMP_ROLES = ("housing", "lid", "impeller", "mount", "rotor")
@@ -32485,6 +32745,151 @@ class SpringDialog(QDialog):
                                     [f"⚠ {text}" for text in design["warnings"]]).rstrip())
 
 
+class GearPumpCurve(QWidget):
+    """Flow of a gear pump against the pressure, with the working point."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMinimumSize(360, 170)
+        self._rows, self._point = None, None
+
+    def set_curve(self, rows, point=None):
+        self._rows, self._point = rows, point
+        self.update()
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.fillRect(self.rect(), QColor(28, 31, 36))
+        if not self._rows or len(self._rows) < 2:
+            return
+        left, top, right, bottom = 52, 10, self.width() - 12, self.height() - 26
+        flows = [row[0] for row in self._rows]
+        bars = [row[1] / 100.0 for row in self._rows]
+        high_x, high_y = max(max(bars), 1e-9), max(max(flows), 1e-9) * 1.1
+
+        def point(bar, flow):
+            return QPointF(left + bar / high_x * (right - left), bottom - flow / high_y * (bottom - top))
+        painter.setPen(QPen(QColor(90, 96, 106), 1))
+        painter.drawRect(left, top, right - left, bottom - top)
+        painter.setPen(QColor(170, 178, 189))
+        font = painter.font(); font.setPointSize(8); painter.setFont(font)
+        for share in (0.0, 0.5, 1.0):
+            y = bottom - share * (bottom - top)
+            painter.drawText(QRectF(0, y - 8, left - 5, 16), Qt.AlignRight | Qt.AlignVCenter,
+                             f"{share * high_y:.3g}")
+            painter.drawText(QRectF(left + share * (right - left) - 30, bottom + 3, 60, 16),
+                             Qt.AlignCenter, f"{share * high_x:.3g}")
+        painter.drawText(QRectF(left, bottom - 16, right - left - 4, 14), Qt.AlignRight, "pressure bar")
+        painter.drawText(QRectF(left + 4, bottom - 16, 120, 14), Qt.AlignLeft, "flow L/min")
+        painter.setPen(QPen(QColor(51, 140, 237), 2))
+        painter.drawPolyline(QPolygonF([point(bar, flow) for flow, bar in zip(flows, bars)]))
+        if self._point is not None:
+            painter.setPen(QPen(QColor(240, 150, 60), 2))
+            painter.drawEllipse(point(*self._point), 4.0, 4.0)
+
+
+class GearPumpDialog(QDialog):
+    """Gear pump tool: two equal spur gears in a housing, with flow, torque and power from the
+    displacement and the leak through the clearances."""
+
+    def __init__(self, parent, parameters=None):
+        super().__init__(parent)
+        self.setWindowTitle("Gear pump")
+        p = gear_pump_parameters(parameters)
+        layout = QHBoxLayout(self)
+        left = QVBoxLayout()
+        layout.addLayout(left)
+        form = QFormLayout()
+        left.addLayout(form)
+        left.addStretch(1)
+        self._spins = {}
+
+        def spin(key, low, high, suffix, step, decimals=2, tip=None):
+            box = QDoubleSpinBox()
+            box.setRange(low, high); box.setDecimals(decimals); box.setSingleStep(step)
+            box.setSuffix(suffix); box.setValue(p[key]); box.setKeyboardTracking(False)
+            if tip:
+                box.setToolTip(tip)
+            self._spins[key] = box
+            return box
+        self.teeth = QSpinBox()
+        self.teeth.setRange(8, 60); self.teeth.setValue(int(p["teeth"])); self.teeth.setKeyboardTracking(False)
+        self.liquid = QComboBox()
+        for key, item in GEAR_PUMP_LIQUIDS.items():
+            self.liquid.addItem(item[0], key)
+        self.liquid.setCurrentIndex(max(0, self.liquid.findData(p["liquid"])))
+        form.addRow(QLabel("<b>Gears</b>"))
+        form.addRow("Module:", spin("module", 0.3, 20.0, " mm", 0.25))
+        form.addRow("Teeth (each gear):", self.teeth)
+        form.addRow("Gear width:", spin("width", 1.0, 500.0, " mm", 1.0))
+        form.addRow("Pressure angle:", spin("pressure_angle", 14.5, 30.0, " °", 0.5, 1))
+        form.addRow("Backlash:", spin("backlash", 0.0, 0.3, " module", 0.01, 3,
+                                      tip="Play between the teeth of the two gears, in modules"))
+        form.addRow(QLabel("<b>Housing</b>"))
+        form.addRow("Tip clearance:", spin("tip_clearance", 0.005, 2.0, " mm", 0.01, 3,
+                                           tip="Between the tooth tips and the housing bore. "
+                                               "The leak grows with its cube."))
+        form.addRow("Side clearance:", spin("side_clearance", 0.005, 2.0, " mm", 0.01, 3,
+                                            tip="Between a gear face and the floor or lid, on each side. "
+                                                "The leak grows with its cube."))
+        form.addRow("Wall:", spin("wall", 1.0, 100.0, " mm", 0.5, tip="Housing wall, floor and lid"))
+        form.addRow("Ports Ø:", spin("port_d", 1.0, 200.0, " mm", 1.0, tip="Suction (−Y) and pressure (+Y) port"))
+        form.addRow("Shafts Ø:", spin("shaft_d", 1.0, 100.0, " mm", 0.5))
+        form.addRow("Lid screws:", spin("screw_d", 0.0, 12.0, " mm", 0.5, 1,
+                                        tip="Nominal thread of the eight lid screws; 0 = no holes"))
+        form.addRow(QLabel("<b>Working point</b>"))
+        form.addRow("Speed:", spin("speed", 1.0, 20000.0, " rpm", 100.0, 0))
+        form.addRow("Pressure:", spin("pressure", 0.0, 400.0, " bar", 0.5, 2,
+                                      tip="Pressure rise from the suction to the pressure port"))
+        form.addRow("Liquid:", self.liquid)
+        right = QVBoxLayout()
+        layout.addLayout(right, 1)
+        self.curve = GearPumpCurve()
+        right.addWidget(self.curve)
+        self.info = QLabel()
+        self.info.setTextFormat(Qt.PlainText)
+        self.info.setWordWrap(True)
+        self.info.setMinimumWidth(480)
+        self.info.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        right.addWidget(self.info, 1)
+        note = QLabel("The flow is the displacement × the speed, less a laminar leak through the "
+                      "clearances: an estimate, typically within 10–20 %. Real clearances, wear, "
+                      "the housing bending under pressure and trapped liquid are not included.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color:#aab2bd;")
+        right.addWidget(note)
+        self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.buttons.button(QDialogButtonBox.Ok).setText("Insert")
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        right.addWidget(self.buttons)
+        self.liquid.currentIndexChanged.connect(self._update)
+        for box in list(self._spins.values()) + [self.teeth]:
+            box.valueChanged.connect(self._update)
+        _style_dialog_widgets(self)
+        self._update()
+
+    def parameters(self):
+        data = {key: box.value() for key, box in self._spins.items()}
+        data.update(teeth=self.teeth.value(), liquid=self.liquid.currentData())
+        return gear_pump_parameters(data)
+
+    def _update(self, *_):
+        try:
+            design = gear_pump_design(self.parameters())
+        except ValueError as ex:
+            self.info.setText(f"⚠ {ex}")
+            self.curve.set_curve(None)
+            self.buttons.button(QDialogButtonBox.Ok).setEnabled(False)
+            return
+        self.buttons.button(QDialogButtonBox.Ok).setEnabled(True)
+        point = design["point"]
+        self.curve.set_curve(design["curve"], (point["pressure"], point["flow_lpm"]))
+        self.info.setText("\n".join(gear_pump_text(design) + [""] +
+                                    [f"⚠ {text}" for text in design["warnings"]]).rstrip())
+
+
 class MagnetCurve(QWidget):
     """Force against the air gap of an electromagnet, with its return spring."""
 
@@ -41284,6 +41689,12 @@ class MainWindow(QMainWindow):
                                 toolTip="Electromagnet - Solenoid, relay or holding magnet from coil, "
                                         "core and air gap: force against the gap, current, power and "
                                         "inductance; inserts core, coil and armature as parts")
+        self.act_gear_pump=QAction(QIcon(os.path.join(icon_dir, "gear_pump.png")),
+                                   "Gear pump", self, triggered=self._create_gear_pump,
+                                   toolTip="Gear pump - Two equal spur gears in a housing with lid and "
+                                           "shafts: flow from the displacement and the speed, leak "
+                                           "through the clearances, torque and power; its curve can "
+                                           "drive a Coolant channel in a Thermal study")
         self.act_fastener=QAction(QIcon(os.path.join(icon_dir, "fastener.png")),
                                   "Fastener", self, triggered=self._create_fastener,
                                   toolTip="Fastener - Screw, nut, washer or heat-set insert in a "
@@ -41324,7 +41735,7 @@ class MainWindow(QMainWindow):
         self.act_measure=QAction(QIcon(os.path.join(icon_dir, "measurement.png")), "Measurement", self,
                                  checkable=True,toggled=self._set_measure_mode,
                                  toolTip="Measurement — Click edges and corners to measure")
-        tb2.addAction(self.act_gear); tb2.addAction(self.act_thread); tb2.addAction(self.act_pump)
+        tb2.addAction(self.act_gear); tb2.addAction(self.act_thread); tb2.addAction(self.act_pump); tb2.addAction(self.act_gear_pump)
         tb2.addAction(self.act_bearing); tb2.addAction(self.act_spring); tb2.addAction(self.act_fastener); tb2.addAction(self.act_magnet)
         tb2.addAction(self.act_measure)
         tb2.addSeparator()
@@ -43228,7 +43639,7 @@ class MainWindow(QMainWindow):
         self.act_new_sketch.setVisible(not in_sk); self.act_extrude.setVisible(not in_sk)
         self.act_surface.setVisible(not in_sk); self.act_gear.setVisible(not in_sk)
         self.act_cut_surface.setVisible(not in_sk)
-        self.act_thread.setVisible(not in_sk); self.act_pump.setVisible(not in_sk); self.act_bearing.setVisible(not in_sk); self.act_spring.setVisible(not in_sk); self.act_fastener.setVisible(not in_sk); self.act_magnet.setVisible(not in_sk)
+        self.act_thread.setVisible(not in_sk); self.act_pump.setVisible(not in_sk); self.act_bearing.setVisible(not in_sk); self.act_spring.setVisible(not in_sk); self.act_fastener.setVisible(not in_sk); self.act_magnet.setVisible(not in_sk); self.act_gear_pump.setVisible(not in_sk)
         self.act_ring.setVisible(not in_sk)
         self.act_bridge.setVisible(not in_sk)
         self.act_chamfer.setVisible(not in_sk); self.act_fillet.setVisible(not in_sk)
@@ -43247,7 +43658,7 @@ class MainWindow(QMainWindow):
         self.act_new_sketch.setEnabled(mode==MODE_NORMAL)
         self.act_surface.setEnabled(mode==MODE_NORMAL); self.act_gear.setEnabled(mode==MODE_NORMAL)
         self.act_cut_surface.setEnabled(mode==MODE_NORMAL)
-        self.act_thread.setEnabled(mode==MODE_NORMAL); self.act_pump.setEnabled(mode==MODE_NORMAL); self.act_bearing.setEnabled(mode==MODE_NORMAL); self.act_spring.setEnabled(mode==MODE_NORMAL); self.act_fastener.setEnabled(mode==MODE_NORMAL); self.act_magnet.setEnabled(mode==MODE_NORMAL)
+        self.act_thread.setEnabled(mode==MODE_NORMAL); self.act_pump.setEnabled(mode==MODE_NORMAL); self.act_bearing.setEnabled(mode==MODE_NORMAL); self.act_spring.setEnabled(mode==MODE_NORMAL); self.act_fastener.setEnabled(mode==MODE_NORMAL); self.act_magnet.setEnabled(mode==MODE_NORMAL); self.act_gear_pump.setEnabled(mode==MODE_NORMAL)
         self.act_extrude.setEnabled(mode==MODE_NORMAL)
         self.act_ring.setEnabled(mode==MODE_NORMAL)
         self.act_bridge.setEnabled(mode==MODE_NORMAL)
@@ -44572,6 +44983,54 @@ class MainWindow(QMainWindow):
         self.view3d.update()
         self._st(f"{stem} {number}: {data['force_open']:.3g} N open, {data['force_closed']:.3g} N closed · "
                  "Motion: Spring ▾ → Electromagnet; Thermal: Heat from the coils")
+
+    def _create_gear_pump(self, _checked=False):
+        """Gear pump tool: housing, lid, two gears and two shafts as parts at the origin (gear
+        axes along +Z). Each carries the pump's data ("gear_pump"); Thermal offers its curve as
+        the pump of a Coolant channel."""
+        if self._busy():
+            return
+        dialog = GearPumpDialog(self, getattr(self, "_last_gear_pump", None))
+        if dialog.exec_() != QDialog.Accepted:
+            return
+        parameters = dialog.parameters()
+        try:
+            data = gear_pump_data(parameters)
+            meshes = gear_pump_meshes(parameters)
+        except Exception as ex:                       # (manifold3d missing or failing)
+            QMessageBox.critical(self, "Gear pump", f"The gear pump could not be built:\n{ex}")
+            return
+        self._last_gear_pump = parameters
+        names = {o["name"] for o in self.state["objects"]}
+        number = 1
+        while any(f"Gear pump {number} {role}" in names for role in GEAR_PUMP_ROLES):
+            number += 1
+        colors = {"housing": (0.55, 0.60, 0.68), "lid": (0.62, 0.67, 0.75),
+                  "drive gear": (0.85, 0.65, 0.25), "idler gear": (0.80, 0.72, 0.35),
+                  "drive shaft": (0.75, 0.77, 0.80), "idler shaft": (0.75, 0.77, 0.80)}
+        first = None
+        for role in GEAR_PUMP_ROLES:
+            vertices, triangles = meshes[role]
+            entry = {
+                "type": "imported", "name": f"Gear pump {number} {role}", "tree_item": None, "parent": None,
+                "visible": True, "opacity": 0.45 if role == "lid" else 1.0, "color": colors[role],
+                "position": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0],
+                "mesh_vertices": vertices, "triangles": triangles,
+                "faces": _mesh_face_records([], triangles),
+                "mesh_faces": [], "source_format": "gear_pump", "fixed_position": False,
+                "solid": (list(vertices), triangles),
+                "material": "Steel" if "shaft" in role or "gear" in role else "Aluminium",
+                "gear_pump": dict(data, role=role, set=f"Gear pump {number}"),
+            }
+            self._cache_normals(entry)
+            self.state["objects"].append(entry)
+            first = first or entry
+        self.state["selected"] = first
+        self._rebuild_tree()
+        self._mark_dirty()
+        self.view3d.update()
+        self._st(f"Gear pump {number}: {data['flow_lpm']:.3g} L/min at {data['speed']:g} rpm and "
+                 f"{data['pressure']:g} bar, {data['power_w']:.3g} W · Thermal: pump of a Coolant channel")
 
     def _fastener_target(self):
         """The hole the Fastener tool places into: from the selected face of a solid (a hole
@@ -53134,6 +53593,13 @@ class MainWindow(QMainWindow):
                                            set=od["magnet"].get("set", ""))
                     except ValueError:
                         pass
+                if isinstance(od.get("gear_pump"), dict):
+                    try:
+                        e["gear_pump"] = dict(gear_pump_data(od["gear_pump"]),
+                                              role=od["gear_pump"].get("role", "housing"),
+                                              set=od["gear_pump"].get("set", ""))
+                    except ValueError:
+                        pass
                 if isinstance(od.get("fastener"), dict):
                     try:
                         e["fastener"] = fastener_data(od["fastener"])
@@ -53296,6 +53762,8 @@ class MainWindow(QMainWindow):
                     d["fastener"]=_json_safe_value(o["fastener"])
                 if o.get("magnet"):
                     d["magnet"]=_json_safe_value(o["magnet"])
+                if o.get("gear_pump"):
+                    d["gear_pump"]=_json_safe_value(o["gear_pump"])
                 if o.get("material"):
                     d["material"]=o["material"]
             else:

@@ -383,6 +383,152 @@ class Airflow(unittest.TestCase):
         self.assertAlmostEqual(pressure, 30.0 * (1.0 - flow / 15.0), delta=1.0)
 
 
+def colebrook(reynolds):
+    """Darcy friction factor of a smooth pipe."""
+    f = 0.02
+    for _ in range(50):
+        f = (-2.0 * math.log10(2.51 / (reynolds * math.sqrt(f)))) ** -2
+    return f
+
+
+def gnielinski(reynolds, prandtl=0.71):
+    f = (0.79 * math.log(reynolds) - 1.64) ** -2
+    return (f / 8.0) * (reynolds - 1000.0) * prandtl / (1.0 + 12.7 * math.sqrt(f / 8.0) * (prandtl ** (2.0 / 3.0) - 1.0))
+
+
+def duct(speed, model, gap=20.0, length=1000.0, cell=2.0, power=2.0):
+    """Air between two heated plates `gap` mm apart (one cell wide, symmetry on the sides): the
+    result, the Reynolds number on the hydraulic diameter 2 · gap, the Darcy friction factor
+    over the last 100 mm before the outlet region and the Nusselt number 100 mm before the end."""
+    wall = 2.0
+    blocks = [((length, cell, wall), (0, 0, sign * (gap + wall) / 2.0), power, "Aluminium") for sign in (-1, 1)]
+    sides = {"-X": "inlet", "+X": "open", "-Y": "symmetry", "+Y": "symmetry", "-Z": "symmetry", "+Z": "symmetry"}
+    result = solve(blocks, "airflow", flow_sides=sides, inlet_speed=speed, flow_cell_mm=cell,
+                   radiation=False, turbulence=model, flow_iterations=1500)
+    grid = result["grid"]
+    shape, x, z = grid["shape"], grid["xc"], grid["zc"]
+    pressure = result["pressure"].reshape(shape)[:, 0, :]
+    temperature = result["cell_temperature"].reshape(shape)[:, 0, :]
+    u = result["velocity"].reshape(shape + (3,))[:, 0, :, 0]
+    solid = grid["solid"].reshape(shape)[:, 0, :]
+    inside = np.abs(z) < gap / 2.0
+    rho, nu, cp, k = 1.184, 1.562e-5, 1006.0, 0.0259
+    dh = 2.0 * gap / 1000.0
+
+    def at(position):
+        return int(np.argmin(np.abs(x - position)))
+
+    def bulk(i):
+        return float((u[i, inside] * temperature[i, inside]).sum() / u[i, inside].sum())
+    mean = float(u[at(0.0), inside].mean())
+    first, last = at(length / 2.0 - 120.0), at(length / 2.0 - 20.0)
+    drop = float(pressure[first, inside].mean() - pressure[last, inside].mean())
+    friction = drop / ((x[last] - x[first]) / 1000.0 / dh * 0.5 * rho * mean ** 2)
+    station, before, after = at(length / 2.0 - 100.0), at(length / 2.0 - 150.0), at(length / 2.0 - 50.0)
+    flux = rho * cp * mean * gap / 1000.0 * (bulk(after) - bulk(before)) / ((x[after] - x[before]) / 1000.0) / 2.0
+    wall_t = float(temperature[station, solid[station]].mean())
+    nusselt = flux / (wall_t - bulk(station)) * dh / k
+    return result, mean * dh / nu, friction, nusselt
+
+
+def water_channel(lpm, model="auto", length=160.0, side=20.8, hole=8.0, power=200.0, cell=1.6):
+    """An aluminium block with a square water channel through it (flow solved): the result and
+    the liquid's entry of it."""
+    import manifold3d as m3
+    solid = m3.Manifold.cube([length, side, side], True) - m3.Manifold.cube([length + 2.0, hole, hole], True)
+    mesh = solid.to_mesh()
+    vertices = np.asarray(mesh.vert_properties)[:, :3].astype(float)
+    triangles = np.asarray(mesh.tri_verts).astype(int)
+    faces = sim.segment_faces(vertices.tolist(), [tuple(t) for t in triangles])
+    study = sim.study_new()
+    body = sim.thermal_body("Block", vertices.tolist(), [tuple(int(i) for i in t) for t in triangles],
+                            faces, material="Aluminium", power_w=power)
+    component = sim.cad.assembly_add_component(study, "Block", "block", [body],
+                                               shape={"size": [length, side, side]}, source="test")
+    body["name"] = component["name"]
+    component["pivot"], component["position"] = [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]
+    walls = []
+    for index, face in enumerate(faces):
+        corner = vertices[triangles[face["tris"][0]]]
+        normal = np.cross(corner[1] - corner[0], corner[2] - corner[0])
+        centre = corner.mean(0)
+        if abs(normal[0]) < 1e-9 and max(abs(centre[1]), abs(centre[2])) < hole / 2.0 + 1e-6:
+            walls.append(index)
+    channel = sim.condition_new("coolant", "Channel")
+    channel.update(faces=[{"component": component["name"], "body": 0, "face": i} for i in walls],
+                   liquid_model="flow", flow_lpm=lpm, fluid="Water", inlet_c=20.0)
+    study.setdefault("conditions", []).append(channel)
+    study["settings"].update(mode="airflow", flow_cell_mm=cell, radiation=False, turbulence=model,
+                             flow_sides={name: "symmetry" for name in sim.FLOW_SIDES})
+    result = sim.solve_study(study)
+    return result, result["liquids"][0]
+
+
+class Turbulence(unittest.TestCase):
+    """k-ω SST with wall functions (Phase 8a): a plane duct on ten cells across. The friction is
+    measured against Colebrook's smooth-pipe law with the hydraulic diameter (published values
+    for plane channels, Dean 1978, lie about 9 % above it), the heat transfer against Gnielinski."""
+
+    def check(self, speed, model="sst"):
+        result, reynolds, friction, nusselt = duct(speed, model)
+        self.assertTrue(result["converged"], result["messages"])
+        self.assertIn("k-ω SST", " ".join(result["summary"]))
+        low, _middle, high = result["turbulence"]["y_plus_range"]
+        self.assertGreater(low, 30.0)                     # the wall functions' range
+        self.assertLess(high, 300.0)
+        self.assertAlmostEqual(friction, colebrook(reynolds), delta=0.05 * colebrook(reynolds))
+        self.assertAlmostEqual(nusselt, gnielinski(reynolds), delta=0.10 * gnielinski(reynolds))
+        return result
+
+    def test_duct_re_46000(self):
+        result = self.check(15.0)
+        self.assertFalse(any("buffer layer" in text for text in result["messages"]))
+
+    def test_duct_re_123000(self):
+        self.check(40.0)
+
+    def test_automatic_turns_turbulent(self):
+        # nothing forces the turbulence: it starts by itself in the fast duct …
+        self.check(15.0, "auto")
+
+    def test_automatic_stays_laminar(self):
+        # … and not in a slow one (Re 1200): the walls stay laminar, the heat transfer is that
+        # of laminar flow between plates with uniform heat flux (Nu = 8.24)
+        result, reynolds, friction, nusselt = duct(0.4, "auto")
+        self.assertLess(reynolds, 2000.0)
+        self.assertLess(float(result["turbulence"]["y_plus"].max()), 5.0)
+        self.assertAlmostEqual(nusselt, 8.235, delta=0.8)
+        self.assertAlmostEqual(friction, 96.0 / reynolds, delta=0.3 * 96.0 / reynolds)   # (still developing)
+
+    def test_buffer_layer_is_flagged(self):
+        result, reynolds, friction, nusselt = duct(5.0, "sst")
+        self.assertTrue(any("buffer layer" in text for text in result["messages"]))
+        # less accurate there, as the note says, but not wild
+        self.assertAlmostEqual(friction, colebrook(reynolds), delta=0.15 * colebrook(reynolds))
+        self.assertAlmostEqual(nusselt, gnielinski(reynolds), delta=0.25 * gnielinski(reynolds))
+
+    def test_water_channel(self):
+        # 4.8 L/min of water through an 8 mm square channel (Re 10 000) takes 200 W out of an
+        # aluminium block: the wall sits q / h above the water, h from Gnielinski (the liquid's
+        # entry carries that correlation value). The mixing-length model had the block 1 K
+        # above the water instead of 5 K.
+        result, liquid = water_channel(4.8)
+        self.assertTrue(result["converged"], result["messages"])
+        self.assertIn("turbulent liquid (k-ω SST)", " ".join(result["summary"]))
+        self.assertAlmostEqual(liquid["heat"], 200.0, delta=2.0)
+        self.assertAlmostEqual(liquid["t_out"], 20.0 + 200.0 / (4.8 / 60000.0 * 998.2 * 4182.0), delta=0.05)
+        area = 4.0 * 0.008 * 0.160
+        expected = 0.5 * (20.0 + liquid["t_out"]) + 200.0 / (liquid["h"] * area)
+        rise = expected - 20.0
+        self.assertAlmostEqual(hottest(result) - 20.0, rise, delta=0.2 * rise)
+
+    def test_laminar_and_mixing_length_still_run(self):
+        for model, text in (("laminar", "laminar flow"), ("mixing", "mixing length")):
+            result, _reynolds, _friction, _nusselt = duct(2.0, model, length=300.0)
+            self.assertIn(text, " ".join(result["summary"]))
+            self.assertIsNone(result["turbulence"])
+
+
 def open_faces(solid):
     """(cells, direction) of the faces of the solid cells of a grid that look at an empty cell."""
     padded = np.pad(solid, 1)
@@ -483,7 +629,7 @@ EXPECTED = {            # °C of the hottest body (packages: of the junction)
     "cfd_heat_sink_black": 76.9,
     "cfd_cube": 56.1,
     "cfd_source_on_plastic": 141.3,
-    "cfd_plate_5ms": 34.2,
+    "cfd_plate_5ms": 35.3,
     "cfd_block_fan": 42.8,
     "cfd_block_fan_curve": 41.0,
 }

@@ -35,8 +35,10 @@ Solver "Airflow + heat (CHT)":
     sides of every part's bounding box get a cell face, so stacked plates and blocks (a heat
     source on a board) keep their real thickness.
   * steady incompressible Navier–Stokes with Boussinesq buoyancy, finite volumes on a staggered
-    grid, SIMPLEC with a pseudo time step; one energy equation for air and solids; laminar or a
-    mixing-length eddy viscosity (damped at walls and in laminar boundary layers); a thermal wall function for coarse cells. Fans (fixed flow or
+    grid, SIMPLEC with a pseudo time step; one energy equation for air and solids; laminar,
+    k-ω SST with wall functions for friction and heat transfer (plane duct: friction and Nusselt
+    number against Colebrook and Gnielinski), or the earlier mixing-length eddy viscosity; a
+    thermal wall function for coarse cells. Fans (fixed flow or
     fan curve) and vents (pressure loss from the free area) open the walls they overlap.
   * checked against the de Vahl Davis heated cavity (Ra 1e3 … 1e6, Nu within 2 %).
 
@@ -92,7 +94,7 @@ import ctypes
 import SimpleCAD as cad        # the running application (SimpleCAD.load_addon registers it)
 
 ADDON_TITLE = "Simulation"
-ADDON_VERSION = "2.12"          # add-on release, shown in SimpleCAD's Help → About
+ADDON_VERSION = "2.13"          # add-on release, shown in SimpleCAD's Help → About
 THERMAL_FORMAT = "simplecad-thermal-study"
 THERMAL_EXTENSION = ".thml"
 THERMAL_DEFAULT_NAME = "Untitled"
@@ -627,7 +629,8 @@ DEFAULT_SETTINGS = {
     "flow_sides": {side: "open" for side in FLOW_SIDES},
     "inlet_speed": 1.0,        # m/s through "inlet" sides
     "wall_c": 25.0,            # °C of "wall_fixed" sides
-    "turbulence": "auto",      # "auto" (mixing length with fans / inlets), "laminar" or "mixing"
+    "turbulence": "auto",      # "auto" (k-ω SST with fans, inlets and fast channels), "laminar",
+    #                            "sst" (k-ω SST with wall functions) or "mixing" (mixing length)
     "flow_cell_mm": 0.0,       # cell size at the parts; 0 = automatic
     "flow_max_cells": 250000,
     "flow_iterations": 800,
@@ -1905,7 +1908,7 @@ def study_settings(data):
     settings["struct_scale"] = max(0.0, settings["struct_scale"])
     settings["flow_sides"] = {side: kind if kind in SIDE_KINDS else "open"
                               for side, kind in settings["flow_sides"].items()}
-    if settings["turbulence"] not in ("auto", "laminar", "mixing"):
+    if settings["turbulence"] not in ("auto", "laminar", "sst", "mixing"):
         settings["turbulence"] = "auto"
     settings["inlet_speed"] = max(0.0, settings["inlet_speed"])
     settings["flow_max_cells"] = min(5_000_000, max(5000, settings["flow_max_cells"]))
@@ -2429,6 +2432,10 @@ def pump_curve(condition):
 def project_pumps(objects):
     """Pumps made with the pump tool in the project: {group name: the housing's parameters}."""
     pumps = {}
+    for entry in objects:                  # gear pumps: positive displacement, {"kind": "gear", …}
+        data = entry.get("gear_pump") if isinstance(entry, dict) else None
+        if data and data.get("role") == "housing" and not entry.get("preview"):
+            pumps[str(data.get("set") or entry.get("name"))] = dict(data, kind="gear")
     for entry in objects:
         parameters = entry.get("pump_parameters") if isinstance(entry, dict) else None
         if not parameters or entry.get("preview") or parameters.get("role") != "housing":
@@ -2440,6 +2447,8 @@ def project_pumps(objects):
 def project_pump_curve(parameters, samples=24):
     """(table [[L/min, kPa], …] for water, motor speed rpm) of a project pump: the pump tool's
     estimate at the motor speed saved with it."""
+    if parameters.get("kind") == "gear":      # flow = displacement × speed, less the leak
+        return cad.gear_pump_curve(parameters), float(parameters["speed"])
     rpm = float(parameters.get("motor_speed") or 1500.0)
     d = cad.pump_dimensions(parameters)
     curve = cad.pump_curve(d, rpm, (1.0, d["d_out"], 0.0), samples=samples)
@@ -6899,7 +6908,7 @@ def _surface_weights(points, origin, h_mm, shape, nodes_global):
 # buoyancy (gravity along -Z), discretised by finite volumes on a staggered grid (velocities on
 # the cell faces, pressure and temperature in the cells) and solved with SIMPLEC; the energy
 # equation covers air and solids together, so no surface coefficient is needed. Laminar by
-# default, optionally a mixing-length eddy viscosity. Fans push the air (fixed volume flow or a
+# default; turbulent with the k-ω SST model (wall functions) or a mixing-length eddy viscosity. Fans push the air (fixed volume flow or a
 # fan curve), vents add a pressure loss; the domain sides are open, walls, inlets or symmetry
 # planes.
 FLOW_STRETCH = 1.18           # growth of the cells from the parts towards the domain sides
@@ -6913,6 +6922,12 @@ FLOW_VELOCITY_TOLERANCE = 2e-4    # velocity change per iteration, share of the 
 FLOW_BALANCE_TOLERANCE = 0.005
 FLOW_STEADY_PARTS = 0.003     # settled as well: change of the parts over 50 iterations, share of the span
 MIXING_KAPPA = 0.41
+# k-ω SST (Menter 2003): inner (1) and outer (2) constants, wall-function constants
+SST_BETA_STAR, SST_A1, SST_CMU = 0.09, 0.31, 0.09
+SST_SIGMA_K1, SST_SIGMA_W1, SST_BETA1, SST_GAMMA1 = 0.85, 0.5, 0.075, 5.0 / 9.0
+SST_SIGMA_K2, SST_SIGMA_W2, SST_BETA2, SST_GAMMA2 = 1.0, 0.856, 0.0828, 0.44
+SST_E = 9.8                   # log law: u⁺ = ln(E·y⁺) / κ
+SST_RELAX = 0.7               # under-relaxation of k and ω
 
 
 FLOW_SNAP_SHARE = 0.3        # part faces closer together than this share of the cell size merge
@@ -8215,8 +8230,11 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
     # blows; buoyant flows of small parts are laminar)
     forced = any(device["kind"] == "fan" for device in devices) or \
         any(kind == "inlet" for pair in side_kind for kind in pair)
-    turbulent = settings["turbulence"] == "mixing" or (settings["turbulence"] == "auto" and forced)
-    flow_model = "turbulent (mixing length)" if turbulent else "laminar"
+    turbulent = settings["turbulence"] in ("mixing", "sst") or \
+        (settings["turbulence"] == "auto" and forced)
+    use_sst = settings["turbulence"] in ("auto", "sst")
+    flow_model = ("turbulent (k-ω SST)" if use_sst else "turbulent (mixing length)") \
+        if turbulent else "laminar"
     # liquid regions: a channel is turbulent above Re 2300 (unless the flow is set laminar), a
     # bath stays laminar
     turbulent_cells = air_cells.copy() if turbulent else np.zeros(shape, bool)
@@ -8226,10 +8244,12 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
             q = c["flow_lpm"] / 60000.0 if c["flow_mode"] == "fixed" else 0.5 * pump_curve(c)[0][-1]
             region["re_estimate"] = pipe_flow(region["fluid"], q, region["geometry"],
                                               region["t_ref"])["re"]
-            if settings["turbulence"] == "mixing" or (settings["turbulence"] == "auto" and
-                                                      region["re_estimate"] > 2300.0):
+            if settings["turbulence"] in ("mixing", "sst") or \
+                    (settings["turbulence"] == "auto" and region["re_estimate"] > 2300.0):
                 turbulent_cells |= region_cells[r]
     any_turbulent = bool(turbulent_cells.any())
+    if any_turbulent and not turbulent:
+        flow_model = "laminar air, turbulent liquid (" + ("k-ω SST" if use_sst else "mixing length") + ")"
     mu_t = np.zeros(shape)
     if any_turbulent:
         spacing = [float(np.median(d)) for d in D]
@@ -8290,6 +8310,289 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
         new[~turbulent_cells] = 0.0
         mu_t[:] = 0.5 * mu_t + 0.5 * np.minimum(new, 1000.0 * mu_cell)
 
+    # k-ω SST (Menter 2003) with automatic wall functions ----------------------------------------
+    # k and ω live in the cells. A cell at a wall takes its ω from the wall (viscous and log-law
+    # values blended) and its production from the wall shear; the wall shear stress and the heat
+    # transfer of the wall follow one law of the wall from the viscous sublayer to the log layer
+    # (most accurate with the cell centre at y⁺ 30 … 300). Chosen automatically for air, the
+    # production starts where the vorticity Reynolds number y²·|S|/ν passes the onset of
+    # turbulence, so a slow duct or the thin laminar boundary layer on a small part stays laminar.
+    sst = None
+    if any_turbulent and use_sst:
+        sst_cells = turbulent_cells & fluid
+        # turbulent throughout: the model chosen by hand, and a liquid channel above Re 2300.
+        # Chosen automatically for air, the turbulence has to start by itself (see update_sst)
+        sst_always = sst_cells & (liquid | (settings["turbulence"] == "sst"))
+        full = lambda values: np.broadcast_to(np.asarray(values, float), shape)
+        wall_side = []                 # per axis: (wall below, wall above) of every cell
+        y_wall = np.full(shape, np.inf)
+        for c in range(3):
+            below = np.zeros(shape, bool); above = np.zeros(shape, bool)
+            below[sl(c, 1, None)] = sst_cells[sl(c, 1, None)] & solid[sl(c, 0, -1)]
+            above[sl(c, 0, -1)] = sst_cells[sl(c, 0, -1)] & solid[sl(c, 1, None)]
+            if side_kind[c][0] in ("wall", "wall_fixed"):
+                below[sl(c, 0, 1)] |= sst_cells[sl(c, 0, 1)]
+            if side_kind[c][1] in ("wall", "wall_fixed"):
+                above[sl(c, -1, None)] |= sst_cells[sl(c, -1, None)]
+            wall_side.append((below, above))
+            half_c = np.broadcast_to(along(D[c], c) / 2.0, shape)
+            y_wall = np.where(below | above, np.minimum(y_wall, half_c), y_wall)
+        at_wall = np.isfinite(y_wall)
+
+        def distance_to_walls(cells):
+            padded = np.pad(cells, 1, mode="edge")
+            for c in range(3):
+                for side in (0, 1):
+                    if side_kind[c][side] in ("wall", "wall_fixed"):
+                        padded[sl(c, 0, 1) if side == 0 else sl(c, -1, None)] = False
+            if padded.all():
+                return np.full(shape, 1e3)
+            found = ndi.distance_transform_edt(padded, sampling=spacing)[1:-1, 1:-1, 1:-1]
+            return np.maximum(found - 0.5 * min(spacing), 0.5 * min(spacing))
+
+        sst_distance = np.maximum(distance_to_walls(air_cells), distance_to_walls(liquid)) \
+            if regions else distance_to_walls(fluid)
+        sst_distance = np.where(at_wall, y_wall, sst_distance)
+        y_cell = np.where(at_wall, y_wall, 1.0)
+        # Near a wall the velocity follows ln y, and a central difference over two cells
+        # overstates its slope there (by a fifth in the cell next to the wall cell, which
+        # doubled the production of ω and cost a duct a tenth of its friction). The factor
+        # below turns the difference into one over ln y; far from walls it is 1
+        log_slope = []
+        for j in range(3):
+            if shape[j] > 1:
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    step_y = np.gradient(sst_distance, C[j], axis=j)
+                    step_ln = sst_distance * np.gradient(np.log(sst_distance), C[j], axis=j)
+                    factor = np.where(np.abs(step_ln) > 1e-12, step_y / step_ln, 1.0)
+                log_slope.append(np.where(sst_cells & ~at_wall, np.clip(factor, 0.6, 1.0), 1.0))
+            else:
+                log_slope.append(1.0)
+        # faces that carry k and ω between two cells of the same fluid
+        link = []
+        for c in range(3):
+            lo_c, hi_c = sst_cells[sl(c, 0, -1)], sst_cells[sl(c, 1, None)]
+            link.append(lo_c & hi_c & (cell_region[sl(c, 0, -1)] == cell_region[sl(c, 1, None)]))
+        # what flows in: 2 % turbulence intensity and an eddy viscosity equal to the fluid's
+        blown = [settings["inlet_speed"]] if any(kind == "inlet" for pair in side_kind
+                                                 for kind in pair) else []
+        u_in = np.full(shape, max(blown + [device.get("speed", 0.0) for device in devices] + [0.0]))
+        for r, region in enumerate(regions):
+            if region["kind"] == "coolant":
+                u_in[region_cells[r]] = region["flow_m3s"] / \
+                    max(region["geometry"]["area_mm2"] * 1e-6, 1e-12)
+        u_in = np.maximum(u_in, 1e-3)
+        k_in = 1.5 * (0.02 * u_in) ** 2
+        w_in = k_in / full(mu_cell / rho_cell)
+        sst = {"k": np.where(sst_cells, k_in, 0.0), "w": np.where(sst_cells, w_in, 1.0),
+               "u_tau": np.zeros(shape), "y_plus": np.zeros(shape), "mu_wall": None,
+               "ratio": 0.0}
+
+    def wall_viscosity(c, d):
+        """Viscosity that gives the wall shear stress τ = μ_w·u / y of a wall across axis d, at
+        the c-faces (the fluid's own below the log layer and without the SST model)."""
+        if sst is None or sst["mu_wall"] is None:
+            return mu_face[c]
+        return sst["mu_wall"][d][c]
+
+    def kader(y_plus, prandtl):
+        """T⁺ at y⁺ (Kader 1981): the conduction layer and the log layer blended."""
+        y_plus = np.maximum(y_plus, 1e-9)
+        gamma = 0.01 * (prandtl * y_plus) ** 4 / (1.0 + 5.0 * prandtl ** 3 * y_plus)
+        beta_t = (3.85 * prandtl ** (1.0 / 3.0) - 1.3) ** 2 + 2.12 * np.log(prandtl)
+        return prandtl * y_plus * np.exp(-gamma) + \
+            (2.12 * np.log(1.0 + y_plus) + beta_t) * np.exp(-1.0 / np.maximum(gamma, 1e-30))
+
+    def sst_wall_heat(c, kind, lo_half, hi_half, replace=False):
+        """Resistance of the fluid half cell at a wall face from the thermal wall function,
+        where the cell lies above the viscous sublayer. Air: the smaller of it and the
+        resistance without the model (on a small part in a turbulent wake the flat-plate
+        estimate of the thin boundary layer is the better one). `replace` (liquids): the wall
+        function alone — the half cell with the eddy conductivity of the cell centre conducts
+        many times too well (a water channel at Re 10 000 warmed its block by 1 K, not 5 K)."""
+        half = np.broadcast_to(along(D[c], c) / 2.0, shape)
+        nu_c = full(mu_cell / rho_cell)
+        prandtl = full(mu_cell * cp_cell) / np.maximum(k_cell[c], 1e-12)
+        y_plus = sst["u_tau"] * half / nu_c
+        h_wall = full(rho_cell * cp_cell) * sst["u_tau"] / np.maximum(kader(y_plus, prandtl), 1e-12)
+        use = sst_cells & (y_plus > 5.0)        # (below: the conduction layer, as without the model)
+        resistance = np.where(use, 1.0 / np.maximum(h_wall, 1e-12), np.inf)
+        lo_r, hi_r = resistance[sl(c, 0, -1)], resistance[sl(c, 1, None)]
+        if replace:
+            lo_half = np.where((kind == 2) & np.isfinite(lo_r), lo_r, lo_half)
+            hi_half = np.where((kind == 1) & np.isfinite(hi_r), hi_r, hi_half)
+        else:
+            lo_half = np.where((kind == 2) & np.isfinite(lo_r), np.minimum(lo_r, lo_half), lo_half)
+            hi_half = np.where((kind == 1) & np.isfinite(hi_r), np.minimum(hi_r, hi_half), hi_half)
+        return lo_half, hi_half
+
+    def sst_scalar(value, inflow, diffusivity, source, sink, fix=None, near_wall_law=False):
+        """One relaxed solve of a transported turbulence quantity: convection (upwind) and
+        diffusion between linked cells, `source` (per m³) explicit and `sink` (per m³ and unit of
+        the value) implicit; `fix`: (cells, values) held."""
+        aP = np.zeros(shape)
+        b = np.zeros(shape)
+        nb = {}
+        for c in range(3):
+            area = np.broadcast_to(face_area[c], active[c].shape)
+            flow = np.broadcast_to(rho_face[c], active[c].shape) * velocity[c] * area
+            inner = flow[sl(c, 1, -1)]
+            gamma = 0.5 * (diffusivity[sl(c, 0, -1)] + diffusivity[sl(c, 1, None)])
+            conduct = np.where(link[c], gamma * area[sl(c, 1, -1)] / along(np.diff(C[c]), c), 0.0)
+            if near_wall_law:
+                # ω falls as 1 / y from a wall: a straight line between two cell centres gives
+                # too steep a slope at the face between them, by y_face² / (y_a·y_b) (a third
+                # too much next to the wall cell, which left ω there a third too high)
+                y_a, y_b = sst_distance[sl(c, 0, -1)], sst_distance[sl(c, 1, None)]
+                conduct = conduct * y_a * y_b / (0.5 * (y_a + y_b)) ** 2
+            carry = np.where(link[c], inner, 0.0)
+            east = np.zeros(shape); west = np.zeros(shape)
+            east[sl(c, 0, -1)] = conduct + np.maximum(-carry, 0.0)
+            west[sl(c, 1, None)] = conduct + np.maximum(carry, 0.0)
+            nb[(c, 1)], nb[(c, -1)] = east, west
+            aP += east + west
+            for side, face in ((0, 0), (1, shape[c])):       # domain sides: what flows in
+                cell = sl(c, 0, 1) if side == 0 else sl(c, -1, None)
+                f = flow[sl(c, face, face + 1)] * (1.0 if side == 0 else -1.0)
+                entering = np.maximum(f, 0.0)
+                aP[cell] += entering
+                b[cell] += entering * inflow[cell]
+        pumped = np.maximum(mass_source, 0.0)                # pump inlets of the liquids
+        aP += pumped
+        b += pumped * inflow
+        vol = np.broadcast_to(volume, shape)
+        aP += sink * vol
+        b += source * vol
+        aP = np.maximum(aP, 1e-30)
+        relaxed = aP / SST_RELAX
+        b += (relaxed - aP) * value
+        hold = ~sst_cells
+        relaxed = np.where(hold, 1.0, relaxed)
+        b = np.where(hold, value, b)
+        if fix is not None:
+            relaxed[fix[0]] = 1.0
+            b[fix[0]] = fix[1]
+            hold = hold | fix[0]
+        for key in nb:
+            nb[key] = np.where(hold, 0.0, nb[key])
+        matrix = _seven_point(sp, shape, relaxed, nb)
+        inverse = 1.0 / relaxed.ravel()
+        rhs = b.ravel()
+        start = value.ravel()
+        tolerance = 0.05 * float(np.linalg.norm(rhs - matrix @ start))
+        if tolerance <= 0.0:
+            return value.copy()
+        solution, _info = spla.bicgstab(
+            matrix, rhs, x0=start, rtol=0.0, atol=tolerance, maxiter=40,
+            M=spla.LinearOperator(matrix.shape, dtype=float, matvec=lambda v: inverse * v))
+        if not np.all(np.isfinite(solution)):
+            return value.copy()
+        return solution.reshape(shape)
+
+    def update_sst():
+        k_t, w_t = sst["k"], sst["w"]
+        rho_c, mu_c = full(rho_cell), full(mu_cell)
+        nu_c = mu_c / rho_c
+        centre = cell_velocity()
+        grads = [[np.gradient(centre[i], C[j], axis=j) * log_slope[j] if shape[j] > 1
+                  else np.zeros(shape) for j in range(3)] for i in range(3)]
+        strain = 0.0
+        for i in range(3):
+            for j in range(3):
+                s = 0.5 * (grads[i][j] + grads[j][i])
+                strain = strain + 2.0 * s * s
+        rate = np.sqrt(strain)
+        speed = np.sqrt(sum(component ** 2 for component in centre))
+        y = sst_distance
+        # blending functions
+        grad_kw = 0.0
+        for j in range(3):
+            if shape[j] > 1:
+                grad_kw = grad_kw + np.gradient(k_t, C[j], axis=j) * np.gradient(w_t, C[j], axis=j)
+        cross = 2.0 * rho_c * SST_SIGMA_W2 * grad_kw / np.maximum(w_t, 1e-12)
+        viscous = 500.0 * nu_c / (y ** 2 * np.maximum(w_t, 1e-12))
+        eddy = np.sqrt(k_t) / (SST_BETA_STAR * np.maximum(w_t, 1e-12) * y)
+        arg1 = np.minimum(np.maximum(eddy, viscous),
+                          4.0 * rho_c * SST_SIGMA_W2 * k_t / (np.maximum(cross, 1e-10) * y ** 2))
+        f1 = np.tanh(np.minimum(arg1, 10.0) ** 4)
+        f2 = np.tanh(np.minimum(np.maximum(2.0 * eddy, viscous), 10.0) ** 2)
+        blend = lambda inner, outer: f1 * inner + (1.0 - f1) * outer
+        # the wall cells: shear velocity, y⁺, wall viscosity, ω and production.
+        # One wall law for every y⁺ (Kader's blend of the sublayer u⁺ = y⁺ and the log law):
+        # a switch at y⁺ = 11 made cells near it flip between the two from iteration to iteration
+        def wall_law(y_plus_):
+            y_plus_ = np.maximum(y_plus_, 1e-9)
+            blend_ = 0.01 * y_plus_ ** 4 / (1.0 + 5.0 * y_plus_)
+            log_share = np.exp(-1.0 / np.maximum(blend_, 1e-30))
+            u_plus = y_plus_ * np.exp(-blend_) + np.log(SST_E * np.maximum(y_plus_, 1.0)) / MIXING_KAPPA * log_share
+            return u_plus, log_share
+        # The shear velocity of a wall cell: where the flow beside it is turbulent, the one whose
+        # wall law gives the speed in the cell (y⁺·u⁺ = u·y/ν, by bisection); else from k, which
+        # is next to nothing in a laminar boundary layer. From k alone a wall cell can stay in
+        # the sublayer for good (a duct at Re 40 000 settled at a fifth of its friction), and in
+        # the buffer layer k overstates the shear by a sixth
+        u_k = SST_CMU ** 0.25 * np.sqrt(np.maximum(k_t, 0.0))
+        reynolds_y = (speed * y_cell / nu_c)[at_wall]
+        low, high = np.zeros(len(reynolds_y)), reynolds_y + 1.0        # (u⁺ ≥ 1 above y⁺ = 1)
+        for _ in range(50):
+            middle = 0.5 * (low + high)
+            above = middle * wall_law(middle)[0] > reynolds_y
+            high = np.where(above, middle, high)
+            low = np.where(above, low, middle)
+        u_speed = np.zeros(shape)
+        u_speed[at_wall] = 0.5 * (low + high) * (nu_c / y_cell)[at_wall]
+        around = ndi.maximum_filter(np.where(sst_cells, mu_t / mu_c, 0.0), size=3, mode="nearest")
+        eddies = np.where(sst_always, 1.0, np.clip((around - 2.0) / 3.0, 0.0, 1.0))
+        u_tau = eddies * u_speed + (1.0 - eddies) * np.minimum(u_k, u_speed)
+        y_plus = np.where(at_wall, u_tau * y_cell / nu_c, 0.0)
+        sst["u_tau"] = np.where(at_wall, u_tau, 0.0)
+        sst["y_plus"] = y_plus
+        mu_wall = []
+        for d in range(3):
+            y_plus_d = u_tau * np.broadcast_to(along(D[d], d) / 2.0, shape) / nu_c
+            cell_value = np.where(sst_cells, mu_c * np.maximum(y_plus_d / wall_law(y_plus_d)[0], 1.0), mu_c)
+            mu_wall.append(to_faces(cell_value))
+        sst["mu_wall"] = mu_wall
+        u_plus, log_share = wall_law(y_plus)
+        log_share = np.where(at_wall, log_share, 0.0)
+        mu_w = np.where(at_wall, mu_c * np.maximum(y_plus / u_plus, 1.0), mu_c)
+        w_wall = np.sqrt((6.0 * nu_c / (SST_BETA1 * y_cell ** 2)) ** 2 +
+                         (u_tau / (math.sqrt(SST_CMU) * MIXING_KAPPA * y_cell)) ** 2)
+        # production, limited (Menter), with the onset of turbulence: a boundary layer turns
+        # turbulent where the vorticity Reynolds number y²·|S|/ν passes 300 … 600 (see the
+        # mixing-length model); where the eddies are there already, they stay.
+        # In a cell at a wall the shear is at least u / y (the grid's central difference gives
+        # a third of that), and 0.6 · u·y/ν stands for the vorticity Reynolds number of a
+        # boundary layer the cell does not resolve
+        rate_wall = np.where(at_wall, np.maximum(rate, speed / y_cell), rate)
+        vorticity_re = np.where(at_wall, y ** 2 * rate_wall / nu_c * 0.6, y ** 2 * rate / nu_c)
+        onset = np.clip(np.maximum((vorticity_re - 300.0) / 300.0,
+                                   (mu_t / mu_c - 2.0) / 3.0), 0.0, 1.0)
+        onset = np.where(sst_always, 1.0, onset)
+        production = np.minimum(mu_t * rate_wall ** 2, 10.0 * SST_BETA_STAR * rho_c * k_t * w_t)
+        # a wall cell: the production of the log layer by its share in the wall law. The
+        # ordinary production only starts the turbulence there (with u / y as the shear it
+        # would otherwise feed k without bound in the buffer layer)
+        production = log_share * mu_w * speed / y_cell * u_tau / (MIXING_KAPPA * y_cell) + \
+            np.where(at_wall, (1.0 - log_share) * (1.0 - eddies), 1.0) * production * onset
+        k_new = sst_scalar(k_t, k_in, mu_c + blend(SST_SIGMA_K1, SST_SIGMA_K2) * mu_t,
+                           production, SST_BETA_STAR * rho_c * w_t)
+        k_new = np.where(sst_cells, np.maximum(k_new, 1e-14), 0.0)
+        gamma = blend(SST_GAMMA1, SST_GAMMA2)
+        nu_t = np.maximum(mu_t / rho_c, 1e-12)
+        w_source = gamma * production / nu_t + np.maximum((1.0 - f1) * cross, 0.0)
+        w_sink = blend(SST_BETA1, SST_BETA2) * rho_c * w_t + \
+            np.maximum(-(1.0 - f1) * cross, 0.0) / np.maximum(w_t, 1e-12)
+        w_new = sst_scalar(w_t, w_in, mu_c + blend(SST_SIGMA_W1, SST_SIGMA_W2) * mu_t,
+                           w_source, w_sink, fix=(at_wall, w_wall[at_wall]), near_wall_law=True)
+        w_new = np.where(sst_cells, np.maximum(w_new, 1e-6), 1.0)
+        sst["k"], sst["w"] = k_new, w_new
+        shear = log_share * u_tau / (MIXING_KAPPA * y_cell) + (1.0 - log_share) * rate
+        new = rho_c * SST_A1 * k_new / np.maximum(SST_A1 * w_new, shear * f2)
+        new = np.where(sst_cells, np.minimum(new, 1e5 * mu_c), 0.0)
+        mu_t[:] = 0.5 * mu_t + 0.5 * new
+        sst["ratio"] = float((mu_t / mu_c)[sst_cells].max()) if sst_cells.any() else 0.0
+
     # momentum ---------------------------------------------------------------------------------
     def momentum(c):
         """Assemble and solve the c-momentum equation; returns d (pressure-correction factors)."""
@@ -8336,7 +8639,7 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
             wall_plus[sl(d, 0, -1)] = ~active[c][sl(d, 1, None)] & (fixed[c][sl(d, 1, None)] == 0)
             wall_minus[sl(d, 1, None)] = ~active[c][sl(d, 0, -1)] & (fixed[c][sl(d, 0, -1)] == 0)
             half = np.broadcast_to(along(D[d], d) / 2.0, Sc)
-            wall_coefficient = mu_face[c] * area_full / half
+            wall_coefficient = wall_viscosity(c, d) * area_full / half
             if regions:
                 # a neighbour face in another fluid region (air above a liquid): no coupling
                 # and no wall, i.e. free slip
@@ -8358,7 +8661,7 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
             for side, index in ((0, 0), (1, shape[d] - 1)):
                 if side_kind[d][side] in ("wall", "wall_fixed", "inlet"):
                     edge = sl(d, index, index + 1)
-                    aP[edge] += (np.broadcast_to(mu_face[c], Sc) * area_full / half)[edge]
+                    aP[edge] += (np.broadcast_to(wall_viscosity(c, d), Sc) * area_full / half)[edge]
             nb[(d, 1)], nb[(d, -1)] = north, south
         total = sum(nb.values())
         aP += total
@@ -8480,8 +8783,23 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
             diagonal[cell] += big
         matrix = _seven_point(sp, shape, diagonal, nb)
         mass_scale = max(float((np.abs(imbalance) / rho_cell).sum()), 1e-300)   # m³/s
-        correction, _info = spla.cg(matrix, rhs, rtol=0.05, atol=0.0, maxiter=200,
-                                    M=two_level(matrix, "pressure", refresh))
+        band = N // max(shape)
+        direct = coarse.get("direct") and N * band * band < 5e9
+        if direct:
+            correction, _info = spla.spsolve(matrix.tocsc(), rhs), 0
+        else:
+            correction, _info = spla.cg(matrix, rhs, rtol=0.05, atol=0.0, maxiter=200,
+                                        M=two_level(matrix, "pressure", refresh))
+        if _info:
+            coarse["direct"] = True
+            # not there in 200 steps (a long duct: the pressure has to travel through hundreds
+            # of cells, and the residual of CG is no smaller on the way). Applied as it was, the
+            # correction threw the velocities off by orders of magnitude within a few iterations
+            if N * band * band < 5e9:
+                correction = spla.spsolve(matrix.tocsc(), rhs)
+            else:
+                correction, _info = spla.cg(matrix, rhs, x0=correction, rtol=0.05, atol=0.0,
+                                            maxiter=5000, M=two_level(matrix, "pressure", False))
         correction = correction.reshape(shape)
         for c in range(3):
             pad = [(0, 0)] * 3
@@ -8551,6 +8869,8 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
                 still = along(D[c], c) / (2.0 * k_cell[c])
                 lo_half = np.where(kind == 2, np.minimum(still[sl(c, 0, -1)], film), lo_half)
                 hi_half = np.where(kind == 1, np.minimum(still[sl(c, 1, None)], film), hi_half)
+                if sst is not None:
+                    lo_half, hi_half = sst_wall_heat(c, kind, lo_half, hi_half)
             kind = liquid_face[c]                    # 1: solid below / liquid above
             if kind.any():
                 pick = lambda values: np.where(kind == 1, values[sl(c, 1, None)], values[sl(c, 0, -1)])
@@ -8562,6 +8882,8 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
                                                   pr_l, k_l), 1e-12)
                 lo_half = np.where(kind == 2, np.minimum(lo_half, film), lo_half)
                 hi_half = np.where(kind == 1, np.minimum(hi_half, film), hi_half)
+                if sst is not None:
+                    lo_half, hi_half = sst_wall_heat(c, kind, lo_half, hi_half, replace=True)
             if c == 2 and junction_faces is not None:        # the faces of packages, see above
                 lo_half = np.where(junction_faces[0], 0.0, lo_half)
                 hi_half = np.where(junction_faces[1], 0.0, hi_half)
@@ -8840,8 +9162,20 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
             preconditioner = spla.LinearOperator(matrix.shape, dtype=float, matvec=lambda v: inverse * v + P_ext @ lu.solve(P_ext.T @ v))
         else:
             preconditioner = two_level(nearby, "energy", refresh)
-        solution, _info = spla.bicgstab(matrix, rhs, x0=start, rtol=0.0, atol=tolerance,
-                                        maxiter=1000, M=preconditioner)
+        # a thin grid (a long duct, a flat board) is solved directly once the iterative solver
+        # has needed hundreds of steps: its coarse blocks do not reach along such a domain
+        band_e = N // max(shape)
+        counter = [0]
+
+        def count(_x):
+            counter[0] += 1
+        if coarse.get("energy_direct") and between is None and N * band_e * band_e < 5e9:
+            solution, _info = spla.spsolve(matrix.tocsc(), rhs), 0
+        else:
+            solution, _info = spla.bicgstab(matrix, rhs, x0=start, rtol=0.0, atol=tolerance,
+                                            maxiter=1000, M=preconditioner, callback=count)
+            if counter[0] > 150:
+                coarse["energy_direct"] = True
         if not np.all(np.isfinite(solution)):
             raise ThermalError("The temperatures did not converge.")
         for j in junctions:
@@ -8993,7 +9327,9 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
                                 max(speeds[:-1] + [0.0]), 0.01)
         if regions:
             update_liquid_properties()
-        if any_turbulent and number % 3 == 1:
+        if sst is not None:
+            update_sst()
+        elif any_turbulent and number % 3 == 1:
             update_turbulence()
         previous_velocity = [v.copy() for v in velocity]
         d = [momentum(c) for c in range(3)]
@@ -9396,6 +9732,27 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
     air_text = (f"Air: up to {float(air_T.max()):.1f} °C, speeds up to {float(speed.max()):.2g} m/s, "
                 f"{open_flow * 3600.0:.3g} m³/h through the open sides" +
                 (" · " + " · ".join(device_text) if device_text else ""))
+    turbulence_result = None
+    if sst is not None:
+        turbulence_result = {"model": "sst", "viscosity_ratio": sst["ratio"],
+                             "k": sst["k"].astype(np.float32), "omega": sst["w"].astype(np.float32),
+                             "y_plus": sst["y_plus"].astype(np.float32)}
+        y_plus_walls = sst["y_plus"][at_wall & (sst["y_plus"] > 0.0)]
+        if sst["ratio"] < 1.0:
+            flow_model = "laminar (the k-ω SST model found no turbulence)"
+        elif len(y_plus_walls):
+            low_y, mid_y, high_y = (float(np.percentile(y_plus_walls, q)) for q in (10, 50, 90))
+            turbulence_result["y_plus_range"] = (low_y, mid_y, high_y)
+            text = (f"Turbulence (k-ω SST): eddy viscosity up to {sst['ratio']:.0f} × the fluid's; "
+                    f"cells at the walls at y⁺ {low_y:.0f} … {high_y:.0f} (median {mid_y:.0f}).")
+            if 4.0 < mid_y < 25.0:
+                text += (" ⚠ Most wall cells lie in the buffer layer (y⁺ 5 … 30), where friction "
+                         f"and heat transfer are least accurate: cells about {30.0 / mid_y:.1f} × "
+                         "larger (wall functions, y⁺ 30 … 300) give better values.")
+            elif mid_y > 300.0:
+                text += (" ⚠ The wall cells are coarse for the wall functions (y⁺ above 300): "
+                         f"cells about {mid_y / 100.0:.0f} × smaller give better values.")
+            messages.append(text)
     elapsed = time.perf_counter() - started
     summary = [f"Grid: {shape[0]} × {shape[1]} × {shape[2]} = {N:,} cells "
                f"({int(fluid.sum()):,} air, {int(solid.sum()):,} solid), {h_mm:g} mm at the parts; "
@@ -9498,6 +9855,7 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
             "junctions": junction_results,
             "volume_frames": volume_frames, "volume_index": volume_index,
             "velocity_frames": velocity_frames, "velocity_index": velocity_index,
+            "pressure": p.astype(np.float32), "cell_temperature": T.astype(np.float32), "turbulence": turbulence_result,
             "grid": grid, "velocity": np.stack(centre_velocity, axis=-1).astype(np.float32),
             "speed": speed.astype(np.float32), "fluid": fluid,
             "speed_max": float(max(speed.max(), speed_frames.max())),
@@ -14511,11 +14869,16 @@ class ThermalDialog(QDialog):
         self.cb_turbulence = QComboBox()
         self.cb_turbulence.addItem("Automatic", "auto")
         self.cb_turbulence.addItem("Laminar", "laminar")
+        self.cb_turbulence.addItem("Turbulent (k-ω SST)", "sst")
         self.cb_turbulence.addItem("Turbulent (mixing length)", "mixing")
-        self.cb_turbulence.setToolTip("Automatic: laminar for natural convection, turbulent as soon "
-                                      "as a fan or an inlet blows.\nLaminar fits natural "
-                                      "convection in small housings; with fans or fast inlets the "
-                                      "flow is usually turbulent.")
+        self.cb_turbulence.setToolTip("Automatic: laminar for natural convection; with a fan, an "
+                                      "inlet or a liquid channel above Reynolds 2300 the k-ω SST "
+                                      "model, which itself stays laminar where the flow is slow.\n"
+                                      "k-ω SST: two transported turbulence quantities, wall "
+                                      "functions for friction and heat transfer; the result notes "
+                                      "say whether the cells at the walls suit it (y⁺).\n"
+                                      "Mixing length: the simpler earlier model.\n"
+                                      "Laminar fits natural convection in small housings.")
         self._airflow_rows += [self.cb_turbulence, put(self.cb_turbulence, "Flow:")]
         self.chk_auto_flow_cell = QCheckBox("Automatic grid")
         put(self.chk_auto_flow_cell, span=True)
@@ -16945,11 +17308,14 @@ class ThermalDialog(QDialog):
             table, rpm = project_pump_curve(pumps[source])
         except (ValueError, ArithmeticError):
             return
-        new = (source, table, rpm, 998.0)
+        # a centrifugal pump's curve is for water (its pressure goes with the density); a gear
+        # pump's flow does not depend on the density
+        density = 0.0 if pumps[source].get("kind") == "gear" else 998.0
+        new = (source, table, rpm, density)
         if (condition.get("pump_source"), condition.get("pump_curve"), condition.get("pump_rpm"),
                 condition.get("pump_density")) == new:
             return
-        condition.update(pump_source=source, pump_curve=table, pump_rpm=rpm, pump_density=998.0)
+        condition.update(pump_source=source, pump_curve=table, pump_rpm=rpm, pump_density=density)
         if quiet:
             self._changed()
 
@@ -17206,6 +17572,10 @@ class ThermalDialog(QDialog):
             if source and condition.get("pump_curve"):
                 table = condition["pump_curve"]
                 self.lbl_pump_source.setText(
+                    (f"gear pump at {condition['pump_rpm']:g} rpm: {max(row[0] for row in table):.3g} "
+                     f"L/min without pressure, {min(row[0] for row in table):.3g} L/min at "
+                     f"{max(row[1] for row in table):.3g} kPa (leak for the pump's own liquid)")
+                    if not condition.get("pump_density") else
                     f"pump tool estimate at {condition['pump_rpm']:g} rpm: {table[-1][0]:.3g} L/min free, "
                     f"{table[0][1]:.3g} kPa shut-off (water; scaled to the liquid's density)")
             for widget in (self.sp_flow_lpm, self._cap_flow_lpm):
@@ -19439,6 +19809,7 @@ class ThermalDialog(QDialog):
             rows.append(("Air domain sides", ", ".join(f"{FLOW_SIDE_TITLES[s]} {SIDE_KINDS[sides[s]].lower()}"
                                                        for s in FLOW_SIDES)))
             rows.append(("Flow model", {"auto": "Automatic", "laminar": "Laminar",
+                                        "sst": "Turbulent (k-ω SST)",
                                         "mixing": "Turbulent (mixing length)"}[settings["turbulence"]]))
         else:
             rows.append(("Convection", {"natural": "Natural convection (correlations)",

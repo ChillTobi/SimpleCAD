@@ -84,7 +84,7 @@ from PyQt5.QtWidgets import (
     QShortcut, QPlainTextEdit, QToolButton, QCheckBox, QTableWidget, QTableWidgetItem, QComboBox,
     QSizePolicy, QSplitter, QProgressBar, QHeaderView, QDialogButtonBox, QAbstractItemView,
     QScrollArea, QLineEdit, QStackedWidget, QSlider, QStyle)
-from PyQt5.QtCore import Qt, QThread, pyqtSignal, QSize, QPoint, QRectF, QTimer, QEvent
+from PyQt5.QtCore import Qt, QThread, pyqtSignal, QSize, QPoint, QRectF, QTimer, QEvent, QProcess
 from PyQt5.QtGui import (QIcon, QKeySequence, QColor, QPainter, QLinearGradient, QFont, QPen,
                          QFontMetricsF, QPolygonF, QCursor)
 from PyQt5.QtCore import QPointF
@@ -632,6 +632,7 @@ DEFAULT_SETTINGS = {
     "turbulence": "auto",      # "auto" (k-ω SST with fans, inlets and fast channels), "laminar",
     #                            "sst" (k-ω SST with wall functions) or "mixing" (mixing length)
     "curved_walls": True,      # cut cells at round and slanted walls (False: staircase walls)
+    "coarse_start": True,      # large steady runs start from the solution on a coarser grid
     "flow_cell_mm": 0.0,       # cell size at the parts; 0 = automatic
     "flow_max_cells": 250000,
     "flow_iterations": 800,
@@ -6755,6 +6756,9 @@ FLOW_MAX_RATIO = 10.0         # largest cell = this × the cell size at the part
 FLOW_RELAX_U = 0.7            # momentum under-relaxation (SIMPLEC)
 FLOW_RELAX_P = 1.0            # pressure under-relaxation (SIMPLEC)
 FLOW_RELAX_T = 1.0            # temperature
+FLOW_MULTIGRID = True         # pressure and energy: algebraic multigrid (pyamg) where installed
+FLOW_MULTIGRID_CELLS = 30000  # … from this number of cells (below, the two-level one is as fast)
+FLOW_COARSE_START_CELLS = 150000   # a steady run of this many cells starts from a coarser grid's solution
 FLOW_MASS_TOLERANCE = 1e-4    # converged: mass residual, temperature change and heat balance
 FLOW_DT_TOLERANCE = 2e-5      # temperature change per iteration, share of the temperature span
 FLOW_VELOCITY_TOLERANCE = 2e-4    # velocity change per iteration, share of the top speed
@@ -7547,6 +7551,45 @@ def _airflow_liquid_results(T, owner, solid, bodies, bath_bodies, regions, regio
     return entries, lines
 
 
+# fields of another solver (an OpenFOAM result) shown on the grid of a study: a function
+# (cell centres per axis in m, owner per cell, body names, liquid region per cell, liquid names)
+# → {"T" °C, "U" (…, 3) m/s, "p" Pa}; solve_airflow then takes them in place of iterating
+_IMPOSED_FIELDS = None
+
+
+def show_fields(study, fields, progress=None, cancelled=None):
+    """The result of an Airflow study with the temperatures, velocities and pressures of
+    `fields` (see _IMPOSED_FIELDS) in place of its own solution."""
+    global _IMPOSED_FIELDS
+    jobs, settings, conditions, contacts, flow_items, notes = study_inputs(study)
+    settings["mode"], settings["analysis"] = "airflow", "steady"
+    _IMPOSED_FIELDS = fields
+    try:
+        result = solve_airflow(jobs, settings, progress, cancelled, conditions, contacts, flow_items)
+    finally:
+        _IMPOSED_FIELDS = None
+    result["messages"] = notes + result["messages"]
+    return result
+
+
+def _resample_field(values, source, target):
+    """A field on a rectilinear grid (points `source` per axis) at the points `target` per
+    axis: linear between the points, constant outside them."""
+    values = np.asarray(values, float)
+    for axis in range(3):
+        src, dst = np.asarray(source[axis], float), np.asarray(target[axis], float)
+        if len(src) == 1:
+            values = np.repeat(values, len(dst), axis=axis)
+            continue
+        low = np.clip(np.searchsorted(src, dst, "right") - 1, 0, len(src) - 2)
+        weight = np.clip((dst - src[low]) / (src[low + 1] - src[low]), 0.0, 1.0)
+        form = [1, 1, 1]
+        form[axis] = len(dst)
+        weight = weight.reshape(form)
+        values = np.take(values, low, axis=axis) * (1.0 - weight) + np.take(values, low + 1, axis=axis) * weight
+    return values
+
+
 def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), contacts=(),
                   flow_items=()):
     """Air flow and temperatures of air and solids together (conjugate heat transfer), steady
@@ -7556,6 +7599,11 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
     sp, spla, ndi, cKDTree = _scipy()
     started = time.perf_counter()
     messages = []
+    # a large steady run starts from the solution on a grid of twice the cell size (below)
+    imposed = _IMPOSED_FIELDS
+    coarse_inputs = copy.deepcopy((jobs, conditions, contacts, flow_items)) \
+        if settings.get("coarse_start", True) and settings["analysis"] != "transient" and \
+        imposed is None else None
 
     def step(percent, text):
         if cancelled is not None and cancelled():
@@ -8328,6 +8376,27 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
         return spla.LinearOperator(matrix.shape, dtype=float,
                                    matvec=lambda v: inverse * v + prolongation @ lu.solve(prolongation.T @ v))
 
+    # algebraic multigrid (pyamg) as the preconditioner of the pressure and energy equations:
+    # the number of steps does not grow with the grid as it does with the two-level one. The
+    # hierarchy is built with the coarse matrices (every tenth iteration) and kept in between
+    multigrid_levels = {}
+
+    def multigrid(matrix, key, refresh, symmetric=True):
+        if not FLOW_MULTIGRID or matrix.shape[0] < FLOW_MULTIGRID_CELLS:
+            return None
+        if refresh or key not in multigrid_levels:
+            multigrid_levels[key] = None
+            try:
+                import pyamg
+                if symmetric:
+                    levels = pyamg.smoothed_aggregation_solver(matrix.tocsr(), max_coarse=500, coarse_solver="splu")
+                else:
+                    levels = pyamg.ruge_stuben_solver(matrix.tocsr(), max_coarse=500, coarse_solver="splu")
+                multigrid_levels[key] = levels.aspreconditioner(cycle="V")
+            except Exception:
+                multigrid_levels[key] = None
+        return multigrid_levels[key]
+
     # wall distance for the mixing-length model ("auto": turbulent as soon as a fan or an inlet
     # blows; buoyant flows of small parts are laminar)
     forced = any(device["kind"] == "fan" for device in devices) or \
@@ -8954,7 +9023,8 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
             correction, _info = spla.spsolve(matrix.tocsc(), rhs), 0
         else:
             correction, _info = spla.cg(matrix, rhs, rtol=0.05, atol=0.0, maxiter=200,
-                                        M=two_level(matrix, "pressure", refresh))
+                                        M=multigrid(matrix, "pressure", refresh) or
+                                        two_level(matrix, "pressure", refresh))
         if _info:
             coarse["direct"] = True
             # not there in 200 steps (a long duct: the pressure has to travel through hundreds
@@ -9349,7 +9419,8 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
             lu = coarse[key]
             preconditioner = spla.LinearOperator(matrix.shape, dtype=float, matvec=lambda v: inverse * v + P_ext @ lu.solve(P_ext.T @ v))
         else:
-            preconditioner = two_level(nearby, "energy", refresh)
+            preconditioner = multigrid(nearby, "energy", refresh, symmetric=False) or \
+                two_level(nearby, "energy", refresh)
         # a thin grid (a long duct, a flat board) is solved directly once the iterative solver
         # has needed hundreds of steps: its coarse blocks do not reach along such a domain
         band_e = N // max(shape)
@@ -9627,6 +9698,56 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
         return settled
 
     series = None
+    if not transient and coarse_inputs is not None and N >= FLOW_COARSE_START_CELLS:
+        # grid sequencing: the flow and the temperatures settle on a grid of twice the cell size
+        # first (an eighth of the cells, and fewer iterations), and the run starts from them.
+        # The result is that of this grid: the same equations to the same tolerances
+        step(22, "Solving on a coarse grid first...")
+        coarse_settings = copy.deepcopy(settings)
+        coarse_settings.update(flow_cell_mm=2.0 * h_mm, flow_max_cells=max(N // 6, 5000))
+        try:
+            first = solve_airflow(coarse_inputs[0], coarse_settings, None, cancelled, coarse_inputs[1],
+                                  coarse_inputs[2], coarse_inputs[3])
+        except ThermalCancelled:
+            raise
+        except Exception:
+            first = None
+        if first is not None:
+            grid_c = first["grid"]
+            coarse_points = [np.asarray(grid_c[name], float) / 1000.0 for name in ("xc", "yc", "zc")]
+            shape_c = tuple(grid_c["shape"])
+            centre_c = np.asarray(first["velocity"], float).reshape(shape_c + (3,))
+            for c in range(3):
+                fine_points = [F[a] if a == c else C[a] for a in range(3)]
+                velocity[c][...] = np.where(active[c], _resample_field(centre_c[..., c], coarse_points, fine_points), fixed[c])
+            p[...] = _resample_field(np.asarray(first["pressure"], float).reshape(shape_c), coarse_points, C)
+            T[...] = _resample_field(np.asarray(first["cell_temperature"], float).reshape(shape_c), coarse_points, C)
+            if sst is not None and (first.get("turbulence") or {}).get("model") == "sst":
+                k_c = np.asarray(first["turbulence"]["k"], float).reshape(shape_c)
+                w_c = np.asarray(first["turbulence"]["omega"], float).reshape(shape_c)
+                sst["k"] = np.where(sst_cells, np.maximum(_resample_field(k_c, coarse_points, C), 1e-12), sst["k"])
+                sst["w"] = np.where(sst_cells, np.maximum(_resample_field(w_c, coarse_points, C), 1e-6), sst["w"])
+            messages.append(f"Started from the solution on a coarse grid ({int(np.prod(shape_c)):,} cells, "
+                            f"{first['seconds']:.0f} s).".replace(",", " "))
+            del first
+    coarse_inputs = None
+    if imposed is not None:
+        # the fields of another solver: shown with everything a run of this study shows
+        step(50, "Taking the fields...")
+        given = imposed(C, owner, [body["name"] for body in bodies], liquid_region,
+                        [region["condition"]["name"] for region in regions])
+        T[...] = given["T"]
+        p[...] = given["p"]
+        for c in range(3):
+            centre = np.pad(np.asarray(given["U"], float)[..., c],
+                            [(1, 1) if axis == c else (0, 0) for axis in range(3)], mode="edge")
+            velocity[c][...] = np.where(active[c], 0.5 * (centre[sl(c, 0, -1)] + centre[sl(c, 1, None)]), fixed[c])
+        if any_turbulent:
+            update_turbulence() if sst is None else update_sst()
+        energy_parts["G"] = conductances()
+        energy_parts.setdefault("fixed", [])
+        max_iterations, converged = 0, True
+        balance_error = 0.0
     if not transient:
         if thermostats is not None:
             thermostats.duty[:] = 1.0
@@ -10357,6 +10478,54 @@ def solve_study(study, progress=None, cancelled=None):
         result = solve_thermal(jobs, settings, progress, cancelled, conditions, contacts)
     result["messages"] = notes + result["messages"]
     return result
+
+
+REFINE_FACTOR = 1.5            # Refine and compare: cells this much smaller (about 3.4 × as many)
+
+
+def refined_study(study, result, factor=REFINE_FACTOR):
+    """A copy of the study that solves on cells `factor` times smaller than those of `result`."""
+    finer = copy.deepcopy(study)
+    settings = finer["settings"]
+    cell, limit = ("flow_cell_mm", "flow_max_cells") if result.get("mode") == "airflow" else \
+        ("cell_mm", "max_cells")
+    settings[cell] = float(result["cell_mm"]) / factor
+    settings[limit] = int(max(settings.get(limit, 0), 1.3 * factor ** 3 * result.get("elements", 0)))
+    return finer
+
+
+def compare_runs(coarse, fine):
+    """Lines that say how far a run on a finer grid moved the results of a run: the highest
+    temperature, the hottest part that changed most, the pressure drop and outlet temperature
+    of solved coolant channels. The first line holds the verdict."""
+    ambient = coarse["ambient"]
+    rise = max(abs(coarse["hot_value"] - ambient), abs(fine["hot_value"] - ambient), 1e-9)
+    change = fine["hot_value"] - coarse["hot_value"]
+    share = abs(change) / rise
+    lines = [f"Maximum temperature {coarse['hot_value']:.2f} °C → {fine['hot_value']:.2f} °C on cells of "
+             f"{fine['cell_mm']:.3g} mm instead of {coarse['cell_mm']:.3g} mm: {change:+.2f} K, "
+             f"{share:.1%} of the rise above ambient."]
+    parts = []
+    for before, after in zip(coarse["bodies"], fine["bodies"]):
+        if before["max"] is not None and after["max"] is not None and before["name"] == after["name"]:
+            parts.append((abs(after["max"] - before["max"]), before["name"], before["max"], after["max"]))
+    if len(parts) > 1:
+        _delta, name, before, after = max(parts)
+        lines.append(f"Largest change of a part: {name} {before:.2f} °C → {after:.2f} °C.")
+    worst = share
+    for before, after in zip(coarse.get("liquids") or [], fine.get("liquids") or []):
+        if before.get("kind") != "coolant" or before["name"] != after["name"]:
+            continue
+        if before.get("dp_pa") and after.get("dp_pa"):
+            ratio = after["dp_pa"] / before["dp_pa"] - 1.0
+            worst = max(worst, abs(ratio))
+            lines.append(f"{before['name']}: pressure drop {before['dp_pa']:.4g} Pa → {after['dp_pa']:.4g} Pa "
+                         f"({ratio:+.1%}), outlet {before['t_out']:.2f} °C → {after['t_out']:.2f} °C.")
+    verdict = "the grid is fine enough" if worst < 0.03 else \
+        "the finer grid is the better answer; the difference shows the error to expect" if worst < 0.10 else \
+        "the result still depends on the grid: use the finer cells, or refine once more"
+    lines[0] += f" Changes up to {worst:.1%}: {verdict}."
+    return lines
 
 
 _STRUCTURAL_MISSING = []
@@ -11664,6 +11833,51 @@ class ThermalWorker(QThread):
             self.failed.emit(f"{type(ex).__name__}: {ex}")
         else:
             self.succeeded.emit(result)
+
+
+class FoamWorker(QThread):
+    """Reads the results of an OpenFOAM case and puts them on the grid of the study."""
+    progressed = pyqtSignal(int, str)
+    succeeded = pyqtSignal(object)
+    failed = pyqtSignal(str)            # "" = cancelled
+
+    def __init__(self, study, folder, parent=None):
+        super().__init__(parent)
+        self._study, self._folder, self._cancel = study, folder, False
+
+    def cancel(self):
+        self._cancel = True
+
+    def run(self):
+        import simplecad_openfoam as foam
+        try:
+            self.progressed.emit(2, "Reading the OpenFOAM results...")
+            results = foam.read_results(self._folder)
+            result = None
+            if "" not in results["regions"]:            # a flow case has no temperatures to show
+                self.progressed.emit(30, "Putting the fields on the grid of the study...")
+                model = foam.collect(_ADDON_MODULE(), self._study, None)
+                result = show_fields(self._study, foam.grid_fields(results, model),
+                                     lambda percent, text: self.progressed.emit(30 + int(0.7 * percent), text),
+                                     lambda: self._cancel)
+                result["messages"] = [f"Fields of the OpenFOAM case {self._folder} (time "
+                                      f"{results['time']})."] + results["summary"] + result["messages"]
+        except ThermalCancelled:
+            self.failed.emit("")
+        except (ThermalError, foam.FoamError, OSError, ValueError) as ex:
+            self.failed.emit(str(ex))
+        except MemoryError:
+            self.failed.emit("Not enough memory for these results.")
+        except Exception as ex:          # report, never crash the application
+            cad._trace("OpenFOAM import error:\n" + traceback.format_exc())
+            self.failed.emit(f"{type(ex).__name__}: {ex}")
+        else:
+            self.succeeded.emit({"results": results, "result": result})
+
+
+def _ADDON_MODULE():
+    import sys
+    return sys.modules[__name__]
 
 
 # ── small helpers ─────────────────────────────────────────────────────────────
@@ -13968,6 +14182,11 @@ class ThermalDialog(QDialog):
         self.import_menu.addAction("Parts of the open project", self._import_project_parts)
         self.import_menu.addSeparator()
         self.import_menu.addAction("PCB (KiCad board or Gerber files)", self._import_pcb)
+        self.import_menu.addSeparator()
+        self.act_import_foam = self.import_menu.addAction("OpenFOAM results (case folder)",
+                                                          self._import_openfoam)
+        self.act_import_foam.setToolTip("Temperatures, velocities and pressures of a finished OpenFOAM "
+                                        "run of this study, shown like a result of its own")
         self.act_import = action(
             "import.png", "Import", "Import — STEP, STL or OBJ files, a SimpleCAD project, an "
             "assembly, or parts of the open project", lambda: None)
@@ -13983,6 +14202,9 @@ class ThermalDialog(QDialog):
                                                          self._export_vtu)
         self.act_export_vtu.setToolTip("Temperatures (and air velocities) of the whole mesh as a "
                                        "VTK file for ParaView; a transient run also as a series")
+        self.act_export_foam = self.export_menu.addAction("OpenFOAM case (folder)", self._export_openfoam)
+        self.act_export_foam.setToolTip("The Airflow study as a case for OpenFOAM: geometry, mesh "
+                                        "settings, materials, conditions and a run script")
         self.act_export_png = self.export_menu.addAction("Image of the view (PNG)", self._export_png)
         self.export_menu.aboutToShow.connect(self._update_export_menu)
         self.act_export = action(
@@ -14008,6 +14230,11 @@ class ThermalDialog(QDialog):
                                         "restore the setup, compare and export")
         self.act_runs.triggered.connect(lambda _checked=False: self._open_run_history())
         self.act_runs.setEnabled(False)
+        self.act_refine = QAction("Refine and compare", self,
+                                  toolTip="Solve again on cells 1.5 times smaller and report how far the "
+                                          "maximum temperature (and the pressure drop of channels) moves")
+        self.act_refine.triggered.connect(lambda _checked=False: self._refine_and_compare())
+        self.act_refine.setEnabled(False)
         self.act_undo = action("undo.png", "Undo", "Undo the last study change", self._undo,
                                shortcut=QKeySequence.Undo)
         self.act_redo = action("redo.png", "Redo", "Redo the last undone study change", self._redo,
@@ -14147,7 +14374,8 @@ class ThermalDialog(QDialog):
         simulation_menu.addAction(self.act_probe)
         simulation_menu.addAction(self.act_materials)
         simulation_menu.addSeparator()
-        for item in (self.act_start, self.act_sweep, self.act_sweep_results, self.act_runs, self.act_cancel,
+        for item in (self.act_start, self.act_refine, self.act_sweep, self.act_sweep_results, self.act_runs,
+                     self.act_cancel,
                      self.act_results):
             simulation_menu.addAction(item)
 
@@ -19272,6 +19500,32 @@ class ThermalDialog(QDialog):
             self._worker.cancel()
             self._set_status("Stopping the simulation...")
 
+    def _refine_and_compare(self):
+        """Solve the study again on a finer grid; the comparison goes to the messages."""
+        coarse = self._result
+        if self._worker is not None or coarse is None or coarse.get("mode") == "structural":
+            return
+        cells = int(REFINE_FACTOR ** 3 * coarse.get("elements", 0))
+        if cells > 1500000 and QMessageBox.question(
+                self, ADDON_TITLE, f"The finer grid has about {cells / 1e6:.1f} million cells and can take "
+                                   "long. Start it?") != QMessageBox.Yes:
+            return
+        study = refined_study(self.study, coarse)
+        jobs, settings, conditions, contacts, flow_items, notes = study_inputs(study)
+        if self.view.pick_mode is not None:
+            self._set_pick_mode(None)
+        self._run_state = study_state(self.study)
+        self._compare_with = coarse
+        worker = ThermalWorker(jobs, settings, conditions, contacts, flow_items)
+        worker.progressed.connect(self._on_progress)
+        worker.succeeded.connect(self._on_simulation_done)
+        worker.failed.connect(self._on_simulation_failed)
+        worker.finished.connect(self._on_worker_finished)
+        self._worker = worker
+        self._set_running(True)
+        self._set_status("Refine and compare: solving on a finer grid...")
+        worker.start()
+
     def _pause_main_redraw(self, pause):
         """The main window's continuous FPS redraw holds the Python interpreter lock so often
         that it slows the solver thread several times; it pauses while a simulation runs."""
@@ -19300,6 +19554,8 @@ class ThermalDialog(QDialog):
         self.act_results.setEnabled(not running and self._result is not None)
         self.act_sweep_results.setEnabled(not running and self._sweep_result is not None)
         self.act_runs.setEnabled(not running and bool(self._runs))
+        self.act_refine.setEnabled(not running and self._result is not None and
+                                   self._result.get("mode") != "structural")
         self._update_history_actions()
         self._left_content.setEnabled(not running)
         if running:
@@ -19537,6 +19793,14 @@ class ThermalDialog(QDialog):
                                  f"Mises {hot['vm_max']:.4g} MPa in {hot['name']}, maximum "
                                  f"displacement {result['disp_max']:.4g} mm")
             return
+        coarse, self._compare_with = getattr(self, "_compare_with", None), None
+        if coarse is not None:
+            lines = compare_runs(coarse, result)
+            result["messages"] = ["Refine and compare: " + lines[0]] + lines[1:] + result["messages"]
+            self._result_note = "Finer grid (Refine and compare)"
+            self._show_result()
+            self._set_status(lines[0])
+            return
         hottest = max((b for b in result["bodies"] if b["max"] is not None),
                       key=lambda b: b["max"], default=None)
         self._set_status(f"Simulation finished in {result['seconds']:.1f} s — maximum "
@@ -19544,6 +19808,7 @@ class ThermalDialog(QDialog):
                          (f" in {hottest['name']}" if hottest else ""))
 
     def _on_simulation_failed(self, text):
+        self._compare_with = None
         if text:
             notes = self.txt_messages.toPlainText().strip()
             self.txt_messages.setPlainText(text + ("\n\n" + notes if notes else ""))
@@ -19694,6 +19959,188 @@ class ThermalDialog(QDialog):
         self.act_export_csv.setEnabled(result is not None)
         self.act_export_series.setEnabled(result is not None and result["analysis"] == "transient")
         self.act_export_vtu.setEnabled(result is not None)
+        self.act_export_foam.setEnabled(self.study["settings"].get("mode") == "airflow")
+
+    # ── OpenFOAM ──────────────────────────────────────────────────────────────
+    def _export_openfoam(self):
+        import simplecad_openfoam as foam
+        if self.study["settings"].get("mode") != "airflow":
+            QMessageBox.information(self, ADDON_TITLE, "An OpenFOAM case is written from an Airflow + heat study.")
+            return
+        if not self._check_runnable():
+            return
+        last = getattr(self, "_foam_options", None) or {}
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Export an OpenFOAM case")
+        form = QFormLayout(dialog)
+        physics = QComboBox()
+        for label, key in (("Automatic", "auto"), ("Airflow and heat in all parts (chtMultiRegionSimpleFoam)", "cht"),
+                           ("Flow only in the first coolant channel (simpleFoam)", "flow")):
+            physics.addItem(label, key)
+        physics.setCurrentIndex(max(physics.findData(last.get("physics", "auto")), 0))
+        iterations = QSpinBox(); iterations.setRange(10, 100000); iterations.setValue(int(last.get("iterations", 2000)))
+        processes = QSpinBox(); processes.setRange(1, 256); processes.setValue(int(last.get("processes", 1)))
+        level = QSpinBox(); level.setRange(0, 5); level.setValue(int(last.get("surface_level", 2)))
+        layers = QSpinBox(); layers.setRange(0, 10); layers.setValue(int(last.get("layers", 3)))
+        rotor = QComboBox(); rotor.addItem("None", "")
+        for component in self.study["components"]:
+            for body in component["bodies"]:
+                name = body.get("name") or component["name"]
+                if rotor.findData(name) < 0:
+                    rotor.addItem(name, name)
+        turning = (last.get("rotating") or [{}])[0]
+        rotor.setCurrentIndex(max(rotor.findData(turning.get("body", "")), 0))
+        rpm = _spin(-200000.0, 200000.0, " rpm", 100.0, 1); rpm.setValue(float(turning.get("rpm", 3000.0)))
+        axis = QComboBox(); axis.addItems(["X", "Y", "Z", "-X", "-Y", "-Z"])
+        axis.setCurrentText(str(turning.get("axis", "Z")))
+        command = foam.run_command(".")
+        start = QCheckBox("Start the run after writing" if command else
+                          "Start the run after writing (no OpenFOAM, WSL or Docker found)")
+        start.setEnabled(command is not None)
+        form.addRow("Physics", physics)
+        form.addRow("Iterations", iterations)
+        form.addRow("Processes", processes)
+        form.addRow("Refinement level at surfaces", level)
+        form.addRow("Wall layers (flow-only case)", layers)
+        form.addRow("Rotating part (impeller, MRF)", rotor)
+        form.addRow("Speed", rpm)
+        form.addRow("Axis of rotation", axis)
+        form.addRow(start)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        if dialog.exec_() != QDialog.Accepted:
+            return
+        options = {"physics": physics.currentData(), "iterations": iterations.value(),
+                   "processes": processes.value(), "surface_level": level.value(), "layers": layers.value(),
+                   "rotating": [{"body": rotor.currentData(), "rpm": rpm.value(), "axis": axis.currentText()}]
+                   if rotor.currentData() else []}
+        self._foam_options = options
+        base = os.path.splitext(self._window._thermal_file or "")[0] or \
+            os.path.join(self._start_directory(), self.study["name"] or THERMAL_DEFAULT_NAME)
+        folder = QFileDialog.getExistingDirectory(self, "Folder for the OpenFOAM case (a new, empty one)",
+                                                  os.path.dirname(base))
+        if not folder:
+            return
+        if os.listdir(folder) and not os.path.exists(os.path.join(folder, "case.foam")):
+            folder = os.path.join(folder, os.path.basename(base) + "_OpenFOAM")
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            report = foam.export_case(_ADDON_MODULE(), self.study, folder, options)
+        except (foam.FoamError, ThermalError, OSError, ValueError) as ex:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.warning(self, "Export not possible", str(ex))
+            return
+        QApplication.restoreOverrideCursor()
+        self._foam_folder = folder
+        lines = [f"OpenFOAM case written to {folder}: {len(report['regions'])} regions, about "
+                 f"{report['cells']:,} cells before refinement.".replace(",", " "),
+                 "Run it with ./Allrun (Linux), Allrun-wsl.bat (Windows with WSL) or ./Allrun-docker; "
+                 "see README.txt. Afterwards: Import, OpenFOAM results."] + list(report["notes"])
+        self.txt_messages.setPlainText("\n".join(lines))
+        self._set_status(lines[0])
+        if start.isChecked() and report["command"]:
+            self._run_openfoam(folder, report["command"])
+
+    def _run_openfoam(self, folder, command):
+        if getattr(self, "_foam_process", None) is not None:
+            return
+        process = QProcess(self)
+        process.setWorkingDirectory(folder)
+        process.setProcessChannelMode(QProcess.MergedChannels)
+
+        def output():
+            text = bytes(process.readAll()).decode("utf-8", "replace").strip()
+            if text:
+                self.txt_messages.appendPlainText(text)
+                self._set_status("OpenFOAM: " + text.splitlines()[-1][:160])
+
+        def finished(code, _status=None):
+            self._foam_process = None
+            process.deleteLater()
+            if code == 0 and os.path.isdir(os.path.join(folder, "VTK")):
+                self._set_status("OpenFOAM run finished.")
+                if QMessageBox.question(self, ADDON_TITLE, "The OpenFOAM run has finished. Show its results?") == \
+                        QMessageBox.Yes:
+                    self._import_openfoam(folder)
+            else:
+                self._set_status(f"OpenFOAM run stopped (exit code {code}); see the log.* files in {folder}")
+
+        def error(_kind):
+            if process.state() == QProcess.NotRunning and getattr(self, "_foam_process", None) is process:
+                finished(-1)
+
+        process.readyRead.connect(output)
+        process.finished.connect(finished)
+        process.errorOccurred.connect(error)
+        self._foam_process = process
+        self._set_status("OpenFOAM run started: " + " ".join(command))
+        process.start(command[0], command[1:])
+
+    def _import_openfoam(self, folder=None):
+        if self._worker is not None:
+            return
+        if not folder:
+            folder = QFileDialog.getExistingDirectory(
+                self, "Folder of the finished OpenFOAM case",
+                getattr(self, "_foam_folder", None) or self._start_directory())
+        if not folder:
+            return
+        if self.view.pick_mode is not None:
+            self._set_pick_mode(None)
+        self._run_state = study_state(self.study)
+        worker = FoamWorker(self.study, folder)
+        worker.progressed.connect(self._on_progress)
+        worker.succeeded.connect(self._on_openfoam_read)
+        worker.failed.connect(self._on_simulation_failed)
+        worker.finished.connect(self._on_worker_finished)
+        self._worker = worker
+        self._set_running(True)
+        self._set_status("Reading the OpenFOAM results...")
+        worker.start()
+
+    def _on_openfoam_read(self, data):
+        import simplecad_openfoam as foam
+        results, result = data["results"], data["result"]
+        if result is not None:
+            self._discard_results()
+            self._record_run(result, self._run_state)
+            self._result = result
+            self._result_note = "OpenFOAM"
+            self._show_result()
+            self._set_status(f"OpenFOAM results shown — maximum {result['hot_value']:.1f} °C")
+        else:
+            self.txt_messages.setPlainText("\n".join([f"OpenFOAM case {results['folder']} (time "
+                                                      f"{results['time']}):"] + results["summary"]))
+            self._set_status(results["summary"][0] if results["summary"] else "OpenFOAM results read")
+        # a run with a rotating zone gives an operating point of the pump or fan
+        if not os.path.exists(os.path.join(results["folder"], "constant", "MRFProperties")) and \
+                not any(os.path.exists(os.path.join(results["folder"], "constant", region, "MRFProperties"))
+                        for region in results["regions"]):
+            return
+        points = [(key[:-len(": flow")], flow, -results["values"][key[:-len(": flow")] + ": pressure drop"])
+                  for key, flow in results["values"].items()
+                  if key.endswith(": flow") and key[:-len(": flow")] + ": pressure drop" in results["values"]]
+        targets = [(f"Pump curve of {c['name']}", c, False) for c in self.study["conditions"]
+                   if c.get("kind") == "coolant"]
+        targets += [(f"Fan curve of {c['name']}", c.setdefault("flow", flow_new("fan")), True)
+                    for c in self.study["components"] if c.get("kind") == "fan"]
+        if not points or not targets:
+            return
+        title, flow, rise = points[0]
+        choice, ok = QInputDialog.getItem(
+            self, "Operating point of the rotating part",
+            f"The run gives {flow * 60000.0:.4g} L/min ({flow * 3600.0:.4g} m³/h) at a pressure rise of "
+            f"{rise:.4g} Pa ({title}).\nAdd it as a point of:", [t[0] for t in targets], 0, False)
+        if not ok:
+            return
+        _label, item, fan = next(t for t in targets if t[0] == choice)
+        curve = foam.add_curve_point(item, flow, rise, fan)
+        if fan:
+            item["flow_mode"] = "curve"
+        self._changed(results=False)
+        self._set_status(f"{choice}: {len(curve)} point(s)")
 
     def _export_vtu(self):
         result = self._result

@@ -769,7 +769,7 @@ python build.py --platform linux --venv</code></pre>
 <p>Choose a condition type, then click faces in the view (<i>Pick faces in the view</i>). Click a chosen face again to remove it; <kbd>Esc</kbd> ends picking. Faces without a condition exchange heat with the environment as set in the Simulation panel. A condition can be deactivated with its <i>Active</i> checkbox. Faces stay assigned when a part is updated, as long as they can be recognised.</p>
 <div class="table-wrap"><table>
 <tr><th>Condition</th><th>Colour</th><th>Settings</th><th>Typical use</th></tr>
-<tr><td><b>Fixed temperature</b></td><td>blue</td><td>Temperature</td><td>Part clamped to a cold plate, water-cooled surface</td></tr>
+<tr><td><b>Fixed temperature</b></td><td>blue</td><td>Temperature</td><td>Part clamped to a cold plate, water-cooled surface. In Conduction the face only exchanges heat with its part. In Airflow it is also a wall of that temperature for the air next to it, so it warms or cools the air, and the heat shown for the condition includes that share.</td></tr>
 <tr><td><b>Heat flux</b></td><td>magenta</td><td>Total power (W) or flux density (W/m²), optional profile and thermostat</td><td>Heating foil, a known load entering a surface (the faces still exchange heat with the air)</td></tr>
 <tr><td><b>Convection</b></td><td>cyan</td><td>h (W/m²K), air at ambient or at its own temperature</td><td>Fan-cooled side (h ≈ 20–100 W/m²K). Radiation stays as set for the environment.</td></tr>
 <tr><td><b>Insulated</b></td><td>grey</td><td>—</td><td>Face against insulation or a poorly conducting mounting surface (no convection, no radiation)</td></tr>
@@ -779,7 +779,7 @@ python build.py --platform linux --venv</code></pre>
 <p>If a face is part of several conditions, the last one counts.</p>
 
 <h3 id="th-contacts">Contacts</h3>
-<p>Touching bodies share grid nodes, so their contact is <b>bonded</b> (perfect heat transfer). A contact item between two bodies adds a thermal resistance where they touch. Use <b>Detect touching parts</b> to find all pairs automatically, or <b>Contact between two bodies</b> to add one.</p>
+<p>Touching bodies share grid nodes, so their contact is <b>bonded</b> (perfect heat transfer). A contact item between two bodies adds a thermal resistance where they touch: the temperature then jumps across the contact by heat flux × resistance (5 W through 4 cm² at 10 K·cm²/W: 12.5 K). The result lists the heat through every contact and this step. Both solvers give the same step, on any cell size. Use <b>Detect touching parts</b> to find all pairs automatically, or <b>Contact between two bodies</b> to add one.</p>
 <div class="table-wrap"><table>
 <tr><th>Type</th><th>Input</th><th>Notes</th></tr>
 <tr><td>Bonded</td><td>—</td><td>Same as no contact item</td></tr>
@@ -824,7 +824,7 @@ python build.py --platform linux --venv</code></pre>
 <p>If a wetted face gets hotter than the liquid's limit, the messages show a warning.</p>
 
 <h4>Coolant channel</h4>
-<p>Pick the <b>inner faces</b> of a pipe, drilled channel or cold-plate passage. SimpleCAD derives the channel's length, hydraulic diameter and cross-section from these faces, also for bent passages. The liquid enters at the lower end, takes up heat from the wall and warms up along the channel.</p>
+<p>Pick the <b>inner faces</b> of a pipe, drilled channel or cold-plate passage. SimpleCAD derives the channel's length, hydraulic diameter and cross-section from these faces, also for bent passages. The liquid enters at the lower end, takes up heat from the wall and warms up along the channel. The passage may be closed at its ends in the model (plugs, or fittings that are not drawn); both solvers then treat it like the open one.</p>
 <div class="table-wrap"><table>
 <tr><th>Setting</th><th>Default</th><th>Meaning</th></tr>
 <tr><td>Liquid</td><td>Water</td><td>One of the liquids above</td></tr>
@@ -880,6 +880,7 @@ python build.py --platform linux --venv</code></pre>
 
 <h4>Junction model</h4>
 <p>Every package is a block of <i>Mould compound</i> (k = 0.8 W/m·K) with a <b>two-resistor model</b>: the power enters at the junction, which is connected to the package top by θ top (θJC top) and to the board by θ board (θJB, or θJC of an exposed pad or tab). The results give the <b>junction temperature</b> of every package, together with the package top and board temperatures. If a junction exceeds Tj max, the messages show a warning. Packages can be edited later in the properties (θ to top, θ to board, Tj max).</p>
+<p>Both solvers apply θ board from the junction to the face on the board and θ top to the top face of the package. Example: a TO-220 lying flat (θ board 1.5 K/W) with 5 W on an 80 × 80 × 3 mm aluminium plate reads a junction of 89.8 °C in Conduction and 88–90 °C in Airflow (coarse and fine grid). A contact item between the package and the board (thermal pad, insulator) adds its temperature step on top.</p>
 <p>A package can also be placed by hand with <b>Heat Source ▾ → Component package (junction model)</b> (name, package, power, θ values, Tj max, top or bottom side). It is placed on the selected board, or at the origin, and can be moved with the arrows.</p>
 <div class="table-wrap"><table>
 <tr><th>Package</th><th>Size L × W × H (mm)</th><th>θ top (K/W)</th><th>θ board (K/W)</th><th>Tj max (°C)</th></tr>
@@ -908,7 +909,7 @@ python build.py --platform linux --venv</code></pre>
 <tr><td>Inductor 1812 / 6×6 / 10×10</td><td>4.5–10 square-ish × 3–4.5</td><td>100 / 60 / 40</td><td>50 / 30 / 20</td><td>125</td></tr>
 <tr><td>Custom block</td><td>size of the footprint's pads × 1.5</td><td>50</td><td>20</td><td>150</td></tr>
 </table></div>
-<div class="note">Not yet supported: detailed copper geometry as separate bodies, STEP models of components, automatic detection of thermal-via arrays as a group, and CEM-3 or ceramic cores. In Airflow mode, small boards on a coarse grid under-predict convection, so use a fine airflow grid (e.g. 0.5 mm or less) for single small boards.</div>
+<div class="note">Not yet supported: detailed copper geometry as separate bodies, STEP models of components, automatic detection of thermal-via arrays as a group, and CEM-3 or ceramic cores. In Airflow mode, small boards on a coarse grid under-predict convection, and a board that is only one or two cells thick spreads the heat of a small package too little (a 0.5 W SOIC-8 on FR-4: junction 153 °C with 1 mm cells, 145 °C in Conduction), so use a fine airflow grid (e.g. 0.5 mm or less) for single small boards.</div>
 
 <h3 id="th-materials">Materials</h3>
 <p>The <b>Materials</b> dialog lists the built-in materials (read only, shown in grey) and your own. Each of your materials shows where it is stored ("library" or, in italics, "this study") and how many bodies use it. Use <b>New</b>, <b>Duplicate</b> (e.g. copy a built-in one and change it) and <b>Delete</b>. Your materials are stored in <code>thermal_materials.json</code> next to SimpleCAD and copied into every study that uses them, so a study file still works on another computer.</p>
@@ -952,7 +953,7 @@ python build.py --platform linux --venv</code></pre>
 <div class="table-wrap"><table>
 <tr><th>Setting</th><th>Default</th><th>Meaning</th></tr>
 <tr><td>Ambient</td><td>25 °C</td><td>Temperature of the surrounding air and surfaces</td></tr>
-<tr><td>Convection (Conduction solver)</td><td><b>Natural convection (auto h)</b></td><td>h from correlations for vertical, upward- and downward-facing surfaces (gravity along −Z). Parts that touch count as one stack: the height and footprint of the whole stack set h, not those of the single part. Vertical faces that look at another surface across an air gap (the fins of a heat sink, a board next to a wall) are cooled as a channel, which is much weaker in gaps of a few millimetres</td></tr>
+<tr><td>Convection (Conduction solver)</td><td><b>Natural convection (auto h)</b></td><td>h from correlations for vertical, upward- and downward-facing surfaces (gravity along −Z). Parts that touch count as one stack: the height and footprint of the whole stack set h, not those of the single part. The footprint is the outline seen from above: two bars lying across each other or an L-shaped assembly count with the size of that shape, not of the rectangle around it. Vertical faces that look at another surface across an air gap (the fins of a heat sink, a board next to a wall) are cooled as a channel, which is much weaker in gaps of a few millimetres</td></tr>
 <tr><td></td><td>Fixed coefficient h</td><td>One h for all surfaces (default 10 W/m²K; ≈ 5–10 for still air, 20–100 with a fan). For moving air, place a fan and use the Airflow + heat solver</td></tr>
 <tr><td>Radiation</td><td>on</td><td>Radiation with each body's emissivity: to the surroundings at ambient temperature by the share of them a face sees (less between fins or behind a cover), and between the faces of the parts that see each other &ndash; a board and the walls of its housing, a hot part and the cover above it</td></tr>
 </table></div>
@@ -991,10 +992,11 @@ python build.py --platform linux --venv</code></pre>
   <li>All visible bodies are <b>voxelised</b> on one Cartesian grid. A cell belongs to a body if its centre is inside (majority vote of three ray directions, so slightly open meshes still work). Where bodies overlap the later body wins; placed heat sources always win.</li>
   <li>Touching bodies share grid nodes (bonded contact). Contact items lower the conductivity of the two touching cell layers accordingly.</li>
   <li>Trilinear 8-node <b>hexahedral finite elements</b>; laminates are orthotropic.</li>
-  <li>Exposed faces lose heat by <b>convection</b> (natural / fixed h) and <b>radiation</b>. Natural convection uses the simplified flat-plate formulas for air (height of a vertical face, side length of a horizontal one), taken from the size of the whole stack of touching parts; between facing vertical faces the channel formula of Bar-Cohen and Rohsenow applies.</li>
+  <li>Exposed faces lose heat by <b>convection</b> (natural / fixed h) and <b>radiation</b>. Natural convection uses the simplified flat-plate formulas for air (height of a vertical face, side length of a horizontal one), taken from the size of the whole stack of touching parts (the side length is 4 · area / outline of the stack's footprint, with gaps under 10 mm counted as filled); between facing vertical faces the channel formula of Bar-Cohen and Rohsenow applies.</li>
   <li><b>Radiation</b>: 24 rays from every face find what it sees. The share that reaches the surroundings radiates to the ambient; where a ray ends on another face, the two faces exchange heat (emissivities combined as between two facing plates). Inside a closed housing the faces only see each other, so a board hands its heat to the housing walls this way. With very many faces, the faces of a body are taken together in patches of a few cells.</li>
   <li><b>Air enclosed in a housing</b>: no air flow is solved. Where the air is warmer below or beside than above, it would move; this is estimated as a higher conductivity that grows with the distance from the walls and with the temperature gradient (a mixing length, fitted to housings solved with the Airflow solver). Warm above cold it stays still air (k = 0.026 W/m·K), and in gaps of a few millimetres nearly so, as real air does.</li>
   <li><b>Housings with small openings</b>: a space whose openings are narrower than the space behind them (a cable hole, vent slots, the gaps between housing parts) counts as closed, and the messages say so. The little air that passes such an opening cools far less than free air would; only the radiation of the faces behind it passes. A space as wide as its opening (an open box, the gaps between fins) is free air.</li>
+  <li><b>Contact resistances</b>: the two bodies get separate nodes on the faces where they touch, joined by the conductance area / R. The temperature jumps there, and no heat gets around the resistance through shared nodes. Checked: a 5 W chip on a larger plate with 10 K·cm²/W reads 88.2 °C with cells from 0.6 to 5 mm (Airflow solver: 88.2 °C).</li>
   <li><b>Steady state</b> by Picard iteration over the non-linear surface terms; <b>transient</b> by implicit Euler. Each linear system is solved by conjugate gradients with a two-level preconditioner.</li>
 </ul>
 <h4>Airflow + heat (CHT)</h4>
@@ -1086,7 +1088,7 @@ python build.py --platform linux --venv</code></pre>
 <tr><td>Still heating up at the end: … rises N K/min</td><td>The transient duration is too short to reach the final temperature. Use a longer duration (about 5 τ) or Steady state.</td></tr>
 <tr><td>An on / off cycle switches faster than the time step</td><td>Increase the number of time steps if the ripple matters.</td></tr>
 <tr><td>Thermostat switches at almost every time step</td><td>More time steps or a larger hysteresis.</td></tr>
-<tr><td>Face condition reaches no outside surface</td><td>The picked faces are covered by other bodies; pick exposed faces.</td></tr>
+<tr><td>Face condition reaches no outside surface</td><td>The picked faces are covered by other bodies or lie inside a closed housing; pick exposed faces. (The inner faces of a closed coolant passage or liquid container are fine.)</td></tr>
 <tr><td>Contact: the two bodies do not touch</td><td>Move the parts so they touch, or remove the contact.</td></tr>
 <tr><td>Fan / vent has no free air face, or is not aligned with a grid axis</td><td>Place it so one side is in free air; align it with X, Y or Z.</td></tr>
 <tr><td>… reaches N °C, above the material's limit</td><td>The material's max. service temperature is exceeded.</td></tr>
@@ -1103,7 +1105,7 @@ python build.py --platform linux --venv</code></pre>
   <li><b>Heat sinks:</b> fins closer than about 5 mm hinder the air between them. Both solvers account for that (3 mm gaps: 97 °C in Conduction, 93–95 °C in Airflow for the same 10 W heat sink); in the Airflow solver use a cell size that puts at least three cells into a gap, with two cells the gap is cooled about 30 % too well.</li>
   <li><b>Closed housings:</b> the parts inside hand their heat to the walls by radiation and through the enclosed air. Both solvers model the radiation between the faces; the air movement is solved in Airflow and estimated in Conduction. Example: a 1.5 W chip on a 50 mm board in a closed ABS housing of 70 × 70 × 34 mm reaches 128 °C in Conduction and 127 … 130 °C in Airflow (depending on the grid), against 115 °C without the housing. The estimate is made for boards and parts in a housing. Across an empty cavity between a warm and a cold wall it carries about a third less heat than the air really does, so such results lie on the safe side; where the path of the air matters (tall housings, baffles, vents), use the Airflow solver.</li>
   <li><b>Openings in a housing</b> do less than expected in still air. In the Airflow solver the chip of the example stays at 130 °C with a 6 mm cable hole or two vent slots of 4 × 40 mm, is 3 K cooler with a 20 mm hole in the lid or two slots of 10 × 60 mm, and 9 K cooler without the lid. Conduction takes a space with openings narrower than itself for closed and a wider one for free air, which agrees with the Airflow solver within 3 K in all these cases. It cannot show what a vent gains: use the Airflow solver for that.</li>
-  <li>The two solvers agree within a few kelvin on single blocks and plates in still air and on a board in a closed housing, and within about 7 K on a small heat source mounted on a larger part. Where they differ on stacked parts, trust the Airflow solver.</li>
+  <li>The two solvers agree within a few kelvin on single blocks and plates in still air and on a board in a closed housing, and within about 7 K on a small heat source mounted on a larger part. Contact resistances give the same temperature step in both, and closed coolant passages the same wall temperatures. Where they differ on stacked parts, trust the Airflow solver.</li>
   <li>Wide horizontal plates in still air tend to read somewhat hot in both solvers: measured values for the upper side are up to 50 % better than the formulas and the steady flow used here.</li>
   <li>With a fan or inlet, the results are checked for small parts in air up to 15 m/s. Long parts at high speed and ducts, where the boundary layer itself is turbulent, are less certain.</li>
   <li>The file <code>tests/test_thermal.py</code> holds reference cases for both solvers (blocks, plates, a source on a plastic block, a board in a closed housing, air cavities, radiation between plates, a plate in an air stream, a fan). Run <code>python -m unittest discover -s tests</code> after changing a solver; it takes about ten minutes.</li>

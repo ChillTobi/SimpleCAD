@@ -746,7 +746,7 @@ def heated_cavity(side, cell, difference=10.0):
                                 [sign * (side + wall) / 2, 0, 0], 0.0, "Aluminium")
         condition = sim.condition_new("fixed", name)
         condition["temperature_c"] = AMBIENT + (difference if name == "Warm" else 0.0)
-        condition["in_air"] = True              # the faces towards the cavity: the air touches them
+        condition["in_air"] = True                  # the faces are the walls the air touches
         condition["faces"] = [{"component": name, "body": 0, "face": 1 if sign < 0 else 0}]
         study["conditions"].append(condition)
     for sign in (-1, 1):

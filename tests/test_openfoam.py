@@ -433,7 +433,8 @@ class Import(unittest.TestCase):
             worker.run()
             self.assertEqual(failed, [])
             self.assertAlmostEqual(got[0]["result"]["hot_value"], 40.0, delta=0.1)
-            self.assertTrue(any("pressure drop" in line for line in got[0]["result"]["messages"]))
+            self.assertTrue(any("pressure drop" in line for line in got[0]["result"]["summary"]))
+            self.assertTrue(got[0]["result"]["summary"][0].startswith("Grid"))
         with tempfile.TemporaryDirectory() as folder:
             got, failed = [], []
             worker = sim.FoamWorker(plate_study(), folder)

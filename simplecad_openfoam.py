@@ -290,7 +290,9 @@ def collect(sim, study, options=None):
             patches.append({"name": safe_name(condition["name"], used, "face"), "label": condition["name"],
                             "kind": kind, "groups": [t for _j, t in groups], "solids": owners,
                             "temperature": float(condition.get("temperature_c", 25.0)) + 273.15,
-                            "power": power, "area": area})
+                            "power": power, "area": area,
+                            # a fixed face is covered by what holds it, unless the air touches it
+                            "in_air": kind == "fixed" and bool(condition.get("in_air"))})
         elif kind == "bath":
             notes.append(f"The liquid bath '{condition['name']}' is not written (a free surface "
                          "needs another solver); its space is air in the case.")
@@ -818,10 +820,12 @@ def _write_cht_case(sim, model, folder, put):
             create["air"].append({"name": air_name, "patchInfo": {"type": "wall"},
                                   "constructFrom": "set", "set": air_name})
             air_T[air_name] = {"type": "fixedValue", "value": f"uniform {patch['temperature']:.6g}"} \
-                if patch["kind"] == "fixed" else {"type": "zeroGradient"}
+                if patch["in_air"] else {"type": "zeroGradient"}
+        touched = "" if patch["kind"] != "fixed" else \
+            ", the air touches them" if patch["in_air"] else ", covered: no heat to the air beside them"
         patch_notes.append(f"{patch['name']}: {patch['kind']} faces '{patch['label']}' on "
-                           f"{', '.join(patch['solids'])} (selected by boxes around the faces: check "
-                           "the patch in ParaView)")
+                           f"{', '.join(patch['solids'])}{touched} (selected by boxes around the faces: "
+                           "check the patch in ParaView)")
     for zone in model["rotating"]:
         topo[zone["region"]].append({"name": zone["name"], "type": "cellZoneSet", "action": "new",
                                      "source": "cylinderToCell", "p1": vec(zone["p1"]), "p2": vec(zone["p2"]),

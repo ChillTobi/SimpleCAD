@@ -4733,6 +4733,51 @@ def _sheltered_air(air, ndi):
     return sheltered
 
 
+OPENING_DISCHARGE = 0.6       # discharge coefficient of an opening (sharp edges)
+
+
+def _open_columns(owner, air_index, ndi):
+    """The enclosed air right below the openings in the top of its space (a hole in a lid, seen
+    from above): (int grid with the number of the opening above each of these cells, -1
+    elsewhere; per opening its cells, its width in cells — of the largest circle that fits in
+    it — and the mean depth of the air below it in cells), or None without such an opening.
+    An opening is where enclosed air has only outside air above it up to the top of the grid;
+    what lies below it down to the first part is its column."""
+    air = owner == air_index
+    sky = np.logical_and.accumulate((owner == -1)[:, :, ::-1], axis=2)[:, :, ::-1]
+    mouth = air.copy()
+    mouth[:, :, :-1] &= sky[:, :, 1:]
+    if not mouth.any():
+        return None
+    labels, count = ndi.label(mouth, structure=np.ones((3, 3, 3)))
+    column = np.where(mouth, labels - 1, -1)
+    for k in range(air.shape[2] - 2, -1, -1):
+        below = air[:, :, k] & (column[:, :, k] < 0) & (column[:, :, k + 1] >= 0)
+        column[:, :, k][below] = column[:, :, k + 1][below]
+    area = np.bincount(column[mouth], minlength=count)
+    plan = column.max(axis=2)
+    width = 2.0 * np.asarray(ndi.maximum(ndi.distance_transform_edt(plan >= 0), plan + 1,
+                                         np.arange(1, count + 1))) - 1.0
+    return column, area, np.maximum(width, 1.0), np.bincount(column[column >= 0], minlength=count) / area
+
+
+def _column_flow(rise, area, width, depth, mean_k):
+    """Heat that the air below an opening in the top of a housing takes outside, in W per K
+    of its temperature above the outside air. The warm air rises through one half of the
+    opening and outside air comes down through the other half, driven by the lighter column
+    of air below the opening (stack effect, each half with the losses of an opening):
+    V = c_d · A / 2 · √(g · H · ΔT / T), which carries ρ · c_p · V · ΔT. H is the depth of
+    the air below the opening, but no more than half the width of the opening: further down
+    the two streams mix with the air around them. For a round hole that is
+    V = 0.17 · √(g · D⁵ · ΔT / T): the flow the Airflow solver finds through a 20 mm hole
+    above a warm part, and three times the exchange through a hole between two rooms of
+    still air (0.055, Epstein 1988). `rise`: ΔT of the column in K (colder air stays where
+    it is), `area`: of the opening in m², `width`: of the opening in m, `depth`: of the air
+    below it in m, `mean_k`: mean temperature of the column and the outside air in K."""
+    return AIR_DENSITY * AIR_HEAT_CAPACITY * OPENING_DISCHARGE * 0.5 * area * \
+        np.sqrt(GRAVITY * np.minimum(depth, 0.5 * width) * np.maximum(rise, 0.0) / mean_k)
+
+
 def _voxel_owner(bodies, settings, step, messages):
     """Voxelise the bodies on one grid: {"owner" (int16 grid: body index, -1 = outside air,
     len(bodies) = enclosed air), "h_mm", "origin", "shape", "air_index", "cavity_cells",
@@ -4782,8 +4827,9 @@ def _voxel_owner(bodies, settings, step, messages):
     closed = cut_off(solid)
     # air that reaches the outside only through a narrow opening counts as enclosed as well:
     # no air flow is solved here, and the little that passes a cable hole or a vent slot cools
-    # far less than free air would. What this air cuts off from the outside (the corners of
-    # its space) belongs to it
+    # far less than free air would (what rises through an opening in the top is estimated, see
+    # _column_flow). What this air cuts off from the outside (the corners of its space) belongs
+    # to it
     cavity = closed | _sheltered_air(~solid & ~closed, ndi)
     sheltered = None
     if cavity.sum() > closed.sum():
@@ -5236,13 +5282,24 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
         messages.append(f"Air enclosed in a housing ({cavity_cells * h_mm ** 3 / 1000.0:.4g} cm³): "
                         "its natural convection is estimated from the temperatures (no air flow "
                         "is solved in Conduction mode).")
+    # below an opening in the top of such a space the warm air does leave, see _column_flow
+    columns = _open_columns(owner, air_index, ndi) if sheltered_cells else None
     if sheltered_cells:
         messages.append(f"{sheltered_cells * h_mm ** 3 / 1000.0:.4g} cm³ of it have openings to the "
                         "outside that are narrower than the space behind them. They count as "
-                        "closed here; the Airflow solver shows what vents do.")
+                        "closed here" + ("" if columns is None else
+                                         ", except that the warm air below an opening in the top "
+                                         "rises through it (an estimate)") +
+                        "; the Airflow solver shows what vents do.")
     I, J, K = np.nonzero(owner >= 0)
     element_body = owner[I, J, K].astype(np.int64)
     n_elements = len(I)
+    element_column = np.full(n_elements, -1)       # the opening above an element of enclosed air
+    if columns is not None:
+        element_column = columns[0][I, J, K]
+        column_area, column_width, column_depth = columns[1] * h * h, columns[2] * h, columns[3] * h
+        column_cells = columns[1] * columns[3]
+    del columns
     group_extent, group_slender, group_of = _group_extents(owner, bodies, h_mm)
     cells = np.bincount(element_body, minlength=air_index + 1)
     for index, body in enumerate(bodies):
@@ -5533,8 +5590,9 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
         if len(tab_air):
             air_corners = tab_corners[:, tab_air]
             elements = tab_elements[tab_air]
-            wall = (ndi.distance_transform_edt(owner == air_index)[I[elements], J[elements], K[elements]]
-                    - 0.5) * h
+            # (to the nearest part: an opening to the outside is no wall)
+            wall = (ndi.distance_transform_edt((owner == air_index) | (owner == -1))[
+                I[elements], J[elements], K[elements]] - 0.5) * h
             air_reach = wall ** 2 * AIR_DENSITY * AIR_HEAT_CAPACITY / AIR_CONDUCTIVITY   # l² / a
             high = [np.nonzero(_CORNERS[:, axis] == 1)[0] for axis in range(3)]
             low = [np.nonzero(_CORNERS[:, axis] == 0)[0] for axis in range(3)]
@@ -5649,8 +5707,13 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
         neighbour = padded[I + 1 + step_vector[0], J + 1 + step_vector[1], K + 1 + step_vector[2]]
         stair_area += np.bincount(element_body[neighbour != element_body], minlength=air_index + 1)
         # (enclosed air that ends at a narrow opening hands nothing to the air outside; the
-        # radiation of the faces behind it passes the opening)
-        exposed = np.nonzero((neighbour == -1) & (element_body != air_index))[0]
+        # radiation of the faces behind it passes the opening. The air below an opening in the
+        # top is exchanged with outside air: every cell of it gives heat off through its upper
+        # face, see _column_flow)
+        exposed = (neighbour == -1) & (element_body != air_index)
+        if direction == 5:
+            exposed |= element_column >= 0
+        exposed = np.nonzero(exposed)[0]
         face_element.append(exposed); face_dir.append(np.full(len(exposed), direction))
         inner = np.nonzero((neighbour == air_index) & (element_body != air_index))[0]
         inner_element.append(inner); inner_dir.append(np.full(len(inner), direction))
@@ -5666,6 +5729,9 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
     face_facing = np.where(face_facing > air_index, air_index, face_facing)   # a bath: as cold
     in_channel = np.isfinite(face_gap) & (face_gap > 0)
     face_body = element_body[face_element]
+    column_faces = np.nonzero(face_body == air_index)[0]
+    column_of = element_column[face_element[column_faces]]
+    del element_column
     face_corners = np.array([[c for c in range(8) if _CORNERS[c][axis] == side]
                              for axis in range(3) for side in (0, 1)])       # (6, 4)
     face_nodes = conn[face_element[:, None], face_corners[face_dir]]          # (nf, 4)
@@ -5942,18 +6008,20 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
     # linearised radiation between the patches
     exchange = None
     if settings["radiation"]:
-        rad_element = np.r_[face_element, inner_element]
-        rad_dir = np.r_[face_dir, inner_dir]
+        outer = np.nonzero(face_body != air_index)[0]          # (air does not radiate)
+        rad_element = np.r_[face_element[outer], inner_element]
+        rad_dir = np.r_[face_dir[outer], inner_dir]
         rad_body = element_body[rad_element]
-        rad_area = np.r_[face_area, h * h * correction[element_body[inner_element]]]
+        rad_area = np.r_[face_area[outer], h * h * correction[element_body[inner_element]]]
         rad_emissivity = np.array([body["emissivity"] for body in bodies] + [0.0])[rad_body]
-        rad_emissivity[:n_faces][no_exchange | liquid_faces] = 0.0
+        rad_emissivity[:len(outer)][(no_exchange | liquid_faces)[outer]] = 0.0
         block = max(1, int(math.ceil(math.sqrt(len(rad_element) / RADIATION_PATCHES))))
         sky, patch, (pair_a, pair_b, pair_g) = _radiation_exchange(
             (owner >= 0) & (owner != air_index), [np.arange(n + 1, dtype=float) for n in owner.shape],
             (I[rad_element], J[rad_element], K[rad_element]), rad_dir, rad_area, rad_emissivity,
             rad_body, stairs=np.minimum(correction[rad_body], 1.0), block=block)
-        face_emissivity = sky[:n_faces]
+        face_emissivity = np.zeros(n_faces)
+        face_emissivity[outer] = sky[:len(outer)]
         if len(pair_g):
             patches = int(patch.max()) + 1
             share = rad_area / np.bincount(patch, rad_area, patches)[patch]
@@ -6036,6 +6104,12 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                 convection[in_channel] *= _channel_factor(
                     rise[face_body[in_channel]], face_gap[in_channel], air_length[in_channel],
                     rise[face_facing[in_channel]] / rise[face_body[in_channel]])
+        if len(column_faces):              # the air below an opening in the top of a housing
+            warmer = np.bincount(column_of, face_t[column_faces] - ambient, len(column_cells)) / column_cells
+            convection[column_faces] = (
+                _column_flow(warmer, column_area, column_width, column_depth,
+                             ambient_k + 0.5 * np.maximum(warmer, 0.0)) /
+                (column_cells * h * h))[column_of]
         radiation = np.zeros(len(face_t))
         if settings["radiation"]:
             tk = face_t + 273.15
@@ -6634,7 +6708,7 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
         body_results.append(entry)
     elapsed = time.perf_counter() - started
     summary = [f"Mesh: cell size {h_mm:g} mm, {n_elements:,} elements, {n_nodes:,} nodes, "
-               f"{len(face_element):,} exposed faces".replace(",", " ")]
+               f"{len(face_element) - len(column_faces):,} exposed faces".replace(",", " ")]
     fixed_in = float(reaction[reaction > 0].sum())
     fixed_out = -float(reaction[reaction < 0].sum())
     sources = " + ".join([f"sources {total_power:.4g} W"] +
@@ -6756,6 +6830,10 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                          for entry in body_results])
     if q_between > 0.005 * max(total_in, 1e-12):
         summary.append(f"Radiation from part to part: {q_between:.3g} W")
+    q_openings = float(convection_flow[column_faces].sum())
+    if abs(q_openings) > 0.005 * max(total_in, 1e-12):
+        summary.append(f"With the air that rises through openings in the top: {q_openings:.3g} W "
+                       "of the convection")
     for entry in condition_results:
         if entry["kind"] in LIQUID_KINDS:              # reported in their own lines below
             continue

@@ -4792,34 +4792,49 @@ CAVITY_CALM = 1.0
 CAVITY_RELAX = 0.75
 
 
-def _cast_rays(blocked, edges, cells, direction, step):
-    """Rays over the half space in front of cell faces, marched in steps of `step` through the
+def _cast_rays(blocked, edges, cells, direction):
+    """Rays over the half space in front of cell faces, followed from cell to cell through the
     grid (`blocked`: solid cells, `edges`: cell faces per axis, `cells`: (I, J, K) of the solid
     cell behind every face, `direction`: 2 · axis + (1 for the + side)); SKY_RINGS × SKY_SPOKES
     rays per face, each with the same share of the radiation of a diffuse emitter. A ray that
-    leaves the box around the solid cells has reached the surroundings. Returns the share of
-    the rays of every face that get there and, for the rays that end on a solid cell: the face
-    they come from, the flat index of that cell and the sides (direction codes) through which
-    the ray may have entered it, the most likely first."""
+    leaves the box around the solid cells has reached the surroundings. Every cell on the way
+    counts, however thin (steps of a fixed length ran through a board thinner than a step and
+    ended behind the first of several thin layers of cells). Returns the share of the rays of
+    every face that get there and, for the rays that end on a solid cell: the face they come
+    from, the flat index of that cell and the sides (direction codes) of it, the one the ray
+    entered through first."""
     solid_index = np.nonzero(blocked)
     view = np.ones(len(direction))
     source, target, sides = [], [], []
     none = (view, np.zeros(0, np.int64), np.zeros(0, np.int64), np.zeros((0, 3), np.int64))
     if not len(direction) or not len(solid_index[0]):
         return none
-    low = np.array([edges[a][solid_index[a].min()] for a in range(3)])
-    high = np.array([edges[a][solid_index[a].max() + 1] for a in range(3)])
-    centre = [0.5 * (np.asarray(edges[a])[1:] + np.asarray(edges[a])[:-1]) for a in range(3)]
-    limit = int(np.ceil(np.linalg.norm(high - low) / step)) + 2
+    edges = [np.asarray(edge, float) for edge in edges]
+    centre = [0.5 * (edge[1:] + edge[:-1]) for edge in edges]
+    # the box around the solid cells with one more cell on every side, which stands for the
+    # surroundings; the cells of the box in one row, and so the faces of its cells per axis
+    low = np.array([solid_index[a].min() for a in range(3)])
+    size = np.array([solid_index[a].max() for a in range(3)]) - low + 1
+    state = np.full(tuple(size + 2), 2, np.int8)              # 0: open, 1: solid, 2: surroundings
+    state[1:-1, 1:-1, 1:-1] = blocked[tuple(slice(low[a], low[a] + size[a]) for a in range(3))]
+    state = state.ravel()
+    stride = np.array([(size[1] + 2) * (size[2] + 2), size[2] + 2, 1])
+    box_edges = [edges[a][low[a]:low[a] + size[a] + 1] for a in range(3)]
+    box_edges = [np.r_[edge[0] - 1.0, edge, edge[-1] + 1.0] for edge in box_edges]
+    offset = np.r_[0, np.cumsum([len(edge) for edge in box_edges])[:-1]]
+    box_edges = np.concatenate(box_edges)
+    limit = int(size.sum()) + 9
     for d in range(6):
-        axis, sign = d // 2, (1.0 if d % 2 else -1.0)
+        axis, sign = d // 2, (1 if d % 2 else -1)
         members = np.nonzero(direction == d)[0]
         if not len(members):
             continue
         t1, t2 = [a for a in range(3) if a != axis]
-        origin = np.stack([centre[a][cells[a][members]] for a in range(3)], axis=1)
-        plane = np.asarray(edges[axis])[cells[axis][members] + (1 if d % 2 else 0)]
-        origin[:, axis] = plane + sign * 1e-3 * step
+        first = np.stack([cells[a][members] for a in range(3)], axis=1)
+        origin = np.stack([centre[a][first[:, a]] for a in range(3)], axis=1)
+        origin[:, axis] = edges[axis][first[:, axis] + (1 if d % 2 else 0)]
+        first += 1 - low                                      # cell of the box …
+        first[:, axis] += sign                                # … in front of the face
         free = np.zeros(len(members))
         for ring in range(SKY_RINGS):
             sine = math.sqrt((ring + 0.5) / SKY_RINGS)        # equal shares of a diffuse emitter
@@ -4828,25 +4843,37 @@ def _cast_rays(blocked, edges, cells, direction, step):
                 angle = 2.0 * math.pi * (spoke + 0.5 * (ring % 2)) / SKY_SPOKES
                 ray = np.zeros(3)
                 ray[axis], ray[t1], ray[t2] = sign * cosine, sine * math.cos(angle), sine * math.sin(angle)
-                entered = np.array([2 * a + (0 if ray[a] > 0 else 1)
-                                    for a in np.argsort(-np.abs(ray), kind="stable")])
+                along = np.abs(ray) > 1e-9
+                pace = np.where(along, 1.0 / np.where(along, ray, 1.0), 0.0)
+                forward = (ray > 0).astype(np.int64)
+                move = np.where(ray > 0, 1, -1)
+                entered = 2 * np.arange(3) + 1 - forward      # side of a cell met along each axis
                 alive = np.arange(len(members))
-                position = origin.copy()
+                index = first.copy()
+                flat = index @ stride
+                came = np.full(len(members), axis)            # axis of the last step
+                # way along the ray to the next cell face across every axis
+                reach = np.where(along, (box_edges[offset + index + forward] - origin) * pace, np.inf)
                 for _ in range(limit):
-                    position += ray * step
-                    outside = np.any((position < low) | (position >= high), axis=1)
-                    free[alive[outside]] += 1.0
-                    alive, position = alive[~outside], position[~outside]
-                    if not len(alive):
-                        break
-                    index = tuple(np.searchsorted(edges[a], position[:, a], "right") - 1 for a in range(3))
-                    open_cell = ~blocked[index]
-                    if not open_cell.all():
-                        met = ~open_cell
-                        source.append(members[alive[met]])
-                        target.append(np.ravel_multi_index(tuple(i[met] for i in index), blocked.shape))
-                        sides.append(np.broadcast_to(entered, (int(met.sum()), 3)))
-                    alive, position = alive[open_cell], position[open_cell]
+                    kind = state[flat]
+                    if kind.any():
+                        met = kind == 1
+                        if met.any():
+                            source.append(members[alive[met]])
+                            target.append(np.ravel_multi_index(tuple((index[met] - 1 + low).T),
+                                                               blocked.shape))
+                            sides.append(entered[(came[met][:, None] + np.arange(3)) % 3])
+                        free[alive[kind == 2]] += 1.0
+                        go = kind == 0
+                        alive, index, flat, reach = alive[go], index[go], flat[go], reach[go]
+                        if not len(alive):
+                            break
+                    came = np.argmin(reach, axis=1)
+                    rows = np.arange(len(alive))
+                    index[rows, came] += move[came]
+                    flat += (stride * move)[came]
+                    reach[rows, came] = (box_edges[offset[came] + index[rows, came] + forward[came]] -
+                                         origin[alive, came]) * pace[came]
         view[members] = free / (SKY_RINGS * SKY_SPOKES)
     if not source:
         return none
@@ -4860,7 +4887,7 @@ def _cavity_emissivity(emissivity, view):
     return emissivity * view / np.maximum(1.0 - (1.0 - emissivity) * (1.0 - view), 1e-12)
 
 
-def _radiation_exchange(blocked, edges, cells, direction, area, emissivity, body, step,
+def _radiation_exchange(blocked, edges, cells, direction, area, emissivity, body,
                         stairs=None, block=1):
     """Radiation of the cell faces of the parts: to the surroundings by the share of them a
     face sees, and between the faces that see each other. Rays (see _cast_rays) find both; a
@@ -4891,7 +4918,7 @@ def _radiation_exchange(blocked, edges, cells, direction, area, emissivity, body
         patch = middle = np.arange(n)
     patches = len(middle)
     view, source, target, sides = _cast_rays(blocked, edges, tuple(c[middle] for c in cells),
-                                             direction[middle], step)
+                                             direction[middle])
     patch_area = np.bincount(patch, area, patches)
     weight = area / np.maximum(patch_area, 1e-30)[patch]
     stairs = np.ones(patches) if stairs is None else np.bincount(patch, weight * stairs, patches)
@@ -5896,7 +5923,7 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
         sky, patch, (pair_a, pair_b, pair_g) = _radiation_exchange(
             (owner >= 0) & (owner != air_index), [np.arange(n + 1, dtype=float) for n in owner.shape],
             (I[rad_element], J[rad_element], K[rad_element]), rad_dir, rad_area, rad_emissivity,
-            rad_body, 1.0, stairs=np.minimum(correction[rad_body], 1.0), block=block)
+            rad_body, stairs=np.minimum(correction[rad_body], 1.0), block=block)
         face_emissivity = sky[:n_faces]
         if len(pair_g):
             patches = int(patch.max()) + 1
@@ -6973,9 +7000,14 @@ SST_RELAX = 0.7               # under-relaxation of k and ω
 
 
 FLOW_SNAP_SHARE = 0.3        # part faces closer together than this share of the cell size merge
-FLOW_POOR_K = 5.0            # W/m·K: below it a plate under a heat source gets FLOW_PLATE_CELLS
-FLOW_PLATE_CELLS = 3         # cells through its thickness …
+FLOW_POOR_K = 5.0            # W/m·K: below it a plate under a heat source, and a heat source
+FLOW_PLATE_CELLS = 3         # itself, get so many cells through their thickness …
 FLOW_PLATE_SHARE = 0.2       # … as long as they stay thicker than this share of the cell size
+FLOW_SOURCE_FEW = 4          # a heat source on another part with a footprint of fewer cells …
+FLOW_SOURCE_CELLS = 6        # … gets so many across it,
+FLOW_SOURCE_SHARES = (0.35, 0.5, 0.7)   # none of them smaller than this share of the cell size
+FLOW_SOURCE_MARGIN = 0.5     # (the first that fits), and as fine beside the footprint over
+FLOW_SOURCE_COST = 1.3       # this share of its width; the cell size may grow by this for it
 
 
 def _stretched_axis(lo_dom, lo_fine, hi_fine, hi_dom, h, planes=(), layers=()):
@@ -7031,17 +7063,27 @@ def plan_flow_grid(jobs, settings, flow_items=()):
     # that comes in through the face spreads sideways in the upper part of the plate; with the
     # plate one cell thick it has to cross half the thickness first (a SOIC-8 with 0.5 W on
     # FR-4 read 175 °C, in Conduction 149 °C). Such a plate gets cells through its thickness.
-    sources = [box for job, box in zip(parts, boxes) if job.get("power", 0.0) > 0 or job.get("junction")]
+    # The heat source itself, where it conducts poorly or has a junction (a package of mould
+    # compound), gets cells through its thickness as well: one cell cannot hold the fall of
+    # temperature from its inside to its faces, nor tell the top of a package from its face on
+    # the board. And where a source sits on another part with a footprint of a few cells only,
+    # the cells are finer across the footprint and beside it, where the heat fans out into
+    # that part. (The SOIC-8 read 162 °C with 60 000 cells and 151 °C with 250 000.)
+    sources = []                                    # (low, high, gets layers) of the heat sources
     plates = []                                     # (low, high, axis) of the poor conductors
     for job, (box_low, box_high) in zip(parts, boxes):
         props = job.get("props") or material_properties(job.get("material")) or {}
-        if not props.get("k"):
-            continue
-        thinnest = int(np.argmin(box_high - box_low))
-        for axis in range(3):
-            k = props["k"] if axis == thinnest or not props.get("k_plane") else props["k_plane"]
-            if k < FLOW_POOR_K:
-                plates.append((box_low, box_high, axis))
+        poor = False
+        if props.get("k"):
+            thinnest = int(np.argmin(box_high - box_low))
+            for axis in range(3):
+                k = props["k"] if axis == thinnest or not props.get("k_plane") else props["k_plane"]
+                if k < FLOW_POOR_K:
+                    plates.append((box_low, box_high, axis))
+                    poor = True
+        if job.get("power", 0.0) > 0 or job.get("junction"):
+            sources.append((box_low, box_high, poor or bool(job.get("junction"))))
+    part_boxes = list(boxes)
     boxes += [(np.asarray(item["low"], float), np.asarray(item["high"], float)) for item in flow_items]
     if not boxes:
         return None
@@ -7077,30 +7119,77 @@ def plan_flow_grid(jobs, settings, flow_items=()):
         thin = [e for e in extents if e > 1e-3]
         if thin:
             h = min(h, _nice(max(min(thin) / 2.0, h / 4.0)))
-    for _ in range(60):
-        # an extent thinner than a cell keeps its real size as one cell, unless it is so thin
-        # that the cell would be a sliver
-        sliver = size < FLOW_SNAP_SHARE * h
-        lo_fine = np.where(sliver, (low + high) / 2.0 - h / 2.0, low)
-        hi_fine = np.where(sliver, (low + high) / 2.0 + h / 2.0, high)
-        dom_low = np.minimum(lo_fine - pad_low, lo_fine)
-        dom_high = np.maximum(hi_fine + pad_high, hi_fine)
-        reach = FLOW_SNAP_SHARE * h                 # closer than this is touching on the grid
-        layers = [[], [], []]
-        for box_low, box_high, axis in plates:
-            others = [a for a in range(3) if a != axis]
-            if any((abs(low_s[axis] - box_high[axis]) < reach or abs(high_s[axis] - box_low[axis]) < reach)
-                   and all(low_s[a] < box_high[a] and high_s[a] > box_low[a] for a in others)
-                   for low_s, high_s in sources if low_s is not box_low):
-                layers[axis].append((float(box_low[axis]), float(box_high[axis]), FLOW_PLATE_CELLS))
-        faces = [_stretched_axis(dom_low[a], lo_fine[a], hi_fine[a], dom_high[a], h,
-                                 [box[side][a] for box in boxes for side in (0, 1)], layers[a])
-                 for a in range(3)]
-        shape = tuple(len(f) - 1 for f in faces)
-        cells = int(np.prod(shape))
-        if cells <= max_cells:
+    # sources next to another part: (source, part, axis across which they meet, distance,
+    # area in which they overlap)
+    contacts = []
+    for source in sources:
+        for part in part_boxes:
+            for axis in range(3):
+                overlap = [min(source[1][a], part[1][a]) - max(source[0][a], part[0][a])
+                           for a in range(3) if a != axis]
+                if part[0] is not source[0] and min(overlap) > 0:
+                    contacts.append((source, part, axis, float(min(abs(source[0][axis] - part[1][axis]),
+                                                                   abs(source[1][axis] - part[0][axis]))),
+                                     float(overlap[0] * overlap[1])))
+    plane_values = [[float(box[side][a]) for box in boxes for side in (0, 1)] for a in range(3)]
+
+    def fit(h, share):
+        """(h, faces, shape, cells, domain low, high) of the grid with a cell size of h, or of
+        the next larger one that stays within max_cells. `share`: smallest cell across the
+        footprints of the heat sources, as a share of h (None: no finer cells there)."""
+        for _ in range(200):
+            # an extent thinner than a cell keeps its real size as one cell, unless it is so
+            # thin that the cell would be a sliver
+            sliver = size < FLOW_SNAP_SHARE * h
+            lo_fine = np.where(sliver, (low + high) / 2.0 - h / 2.0, low)
+            hi_fine = np.where(sliver, (low + high) / 2.0 + h / 2.0, high)
+            dom_low = np.minimum(lo_fine - pad_low, lo_fine)
+            dom_high = np.maximum(hi_fine + pad_high, hi_fine)
+            # closer than FLOW_SNAP_SHARE · h is touching on the grid
+            touching = [contact for contact in contacts if contact[3] < FLOW_SNAP_SHARE * h]
+            layers = [[], [], []]
+            ends = [[], [], []]                     # cell faces where the finer cells end
+            for box_low, box_high, axis in plates:
+                if any(contact[1][0] is box_low and contact[2] == axis for contact in touching):
+                    layers[axis].append((float(box_low[axis]), float(box_high[axis]), FLOW_PLATE_CELLS))
+            for source in sources:
+                if source[2]:                       # across the face it sits on, or its thinnest
+                    seat = max((contact for contact in touching if contact[0] is source),
+                               key=lambda contact: contact[4], default=None)
+                    axis = seat[2] if seat else int(np.argmin(source[1] - source[0]))
+                    layers[axis].append((float(source[0][axis]), float(source[1][axis]), FLOW_PLATE_CELLS))
+            for source, part, axis, _gap, _area in touching if share else ():
+                for a in range(3):
+                    start, stop = max(source[0][a], part[0][a]), min(source[1][a], part[1][a])
+                    if a == axis or stop - start >= FLOW_SOURCE_FEW * h:
+                        continue
+                    cell = max((stop - start) / FLOW_SOURCE_CELLS, share * h)
+                    margin = FLOW_SOURCE_MARGIN * (stop - start)
+                    start, stop = float(max(start - margin, part[0][a])), float(min(stop + margin, part[1][a]))
+                    ends[a] += [start, stop]
+                    layers[a].append((start, stop, int(math.ceil((stop - start) / cell - 1e-6))))
+            faces = [_stretched_axis(dom_low[a], lo_fine[a], hi_fine[a], dom_high[a], h,
+                                     plane_values[a] + ends[a], layers[a]) for a in range(3)]
+            shape = tuple(len(f) - 1 for f in faces)
+            cells = int(np.prod(shape))
+            if cells <= max_cells:
+                break
+            h = _nice_up(h * 1.03)                  # (in steps of 8 % a grid could end a third
+                                                    # below the cells it was allowed)
+        return h, faces, shape, cells, dom_low, dom_high
+
+    # The finer cells at the footprints are cell faces through the whole grid, paid for by
+    # larger cells everywhere else. They are worth it at one or a few sources; on a board with
+    # dozens of small parts they would more than double the cell size in the air (3.3 → 8 mm
+    # with 40 parts and 250 000 cells), so they are made coarser, or left out, until the cell
+    # size stays within FLOW_SOURCE_COST of the grid without them.
+    chosen = plain = fit(h, None)
+    for share in FLOW_SOURCE_SHARES if contacts else ():
+        refined = fit(h, share)
+        if refined[0] <= FLOW_SOURCE_COST * plain[0]:
+            chosen = refined
             break
-        h = _nice_up(h * 1.08)
+    h, faces, shape, cells, dom_low, dom_high = chosen
     if requested > 0 and h > requested * 1.0001:
         notes.append(f"Cell size raised to {h:g} mm to stay within {max_cells:,} cells "
                      "(Max cells of the air domain).".replace(",", " "))
@@ -8143,9 +8232,13 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
     # these cell layers stand for the faces: the half cell of mould compound between their
     # centres and the face is left out there (with 2.5 mm cells it added 8 K/W under a TO-220,
     # 37 K at 4.5 W). A package of one cell layer keeps the half cell towards its top.
-    junction_faces = None
+    # Towards the inside of the package such a layer counts with its whole thickness instead
+    # (junction_inner): the mould compound between the two faces keeps its real length (with
+    # two layers it was half as long, and carried twice the heat past the junction).
+    junction_faces = junction_inner = None
     if junctions:
         junction_faces = [np.zeros((shape[0], shape[1], shape[2] - 1), bool) for _side in range(2)]
+        junction_inner = [np.zeros((shape[0], shape[1], shape[2] - 1), bool) for _side in range(2)]
         for j in junctions:
             upright = j["junction"].get("side", "top") != "bottom"
             layers = [(j["board"][0], not upright)]
@@ -8156,9 +8249,13 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
                 if upwards:                              # the face above the cells
                     keep = ck < shape[2] - 1
                     junction_faces[0][ci[keep], cj[keep], ck[keep]] = True
+                    if len(layers) == 2:                 # the face below them, inside the package
+                        junction_inner[1][ci, cj, ck - 1] = True
                 else:                                    # the face below them
                     keep = ck > 0
                     junction_faces[1][ci[keep], cj[keep], ck[keep] - 1] = True
+                    if len(layers) == 2:
+                        junction_inner[0][ci, cj, ck] = True
     # heat sources in W per cell; a source with a time profile or a thermostat is kept as its
     # distribution of 1 W and scaled in every time step (or by its thermostat); a package's
     # power goes in at its junction
@@ -9401,8 +9498,8 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
                 if sst is not None:
                     lo_half, hi_half = sst_wall_heat(c, kind, lo_half, hi_half, replace=True)
             if c == 2 and junction_faces is not None:        # the faces of packages, see above
-                lo_half = np.where(junction_faces[0], 0.0, lo_half)
-                hi_half = np.where(junction_faces[1], 0.0, hi_half)
+                lo_half = np.where(junction_faces[0], 0.0, np.where(junction_inner[0], 2.0 * lo_half, lo_half))
+                hi_half = np.where(junction_faces[1], 0.0, np.where(junction_inner[1], 2.0 * hi_half, hi_half))
             extra = contact_resistance_grid[c][sl(c, 1, -1)]
             if film_grid is not None:
                 extra = extra + film_grid[c][sl(c, 1, -1)]
@@ -9451,7 +9548,7 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
             area_r = np.concatenate(area_r)
             sky, _patch, (face_a, face_b, g) = _radiation_exchange(
                 solid, [np.asarray(f, float) for f in faces_mm], cells_r, np.concatenate(direction_r),
-                area_r, emissivity[cells_r], owner_index[cells_r], h_mm)
+                area_r, emissivity[cells_r], owner_index[cells_r])
             flat_r = np.ravel_multi_index(cells_r, shape)
             radiating = np.bincount(flat_r, area_r * sky, N).reshape(shape)
             cell_a, cell_b = flat_r[face_a], flat_r[face_b]
@@ -10192,11 +10289,21 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
         messages.append("A laminar jet from a fan or an inlet is often unsteady: Flow → Turbulent "
                         "(or Automatic) usually settles.")
     if not converged and not transient:
-        messages.append(f"⚠ The air flow did not fully settle in {iteration} iterations (mass "
-                        f"residual {mass_residual:.2e}, last temperature change {T_change:.2e} K, "
-                        f"heat balance {balance_error:+.1%}). More iterations or a coarser grid "
-                        "help; natural convection at large temperature differences may also be "
-                        "unsteady.")
+        # how far from settled: the change of the parts over the last 50 iterations. A wake
+        # that needs long to form (a plate in 15 m/s: 950 iterations) ends within a hundredth
+        # of the temperatures it settles at; that is said, not hidden behind the residuals
+        drift = float(np.abs(snapshots[2] - snapshots[0]).max()) if len(snapshots) == 3 else None
+        if drift is not None and drift < 0.01 * span and abs(balance_error) < FLOW_BALANCE_TOLERANCE:
+            messages.append(f"⚠ The air flow had nearly settled after {iteration} iterations: the "
+                            f"parts still changed by {drift:.2g} K over the last 50 iterations "
+                            f"({drift / span:.1%} of the temperature span; heat balance "
+                            f"{balance_error:+.1%}). More iterations settle it fully.")
+        else:
+            messages.append(f"⚠ The air flow did not fully settle in {iteration} iterations (mass "
+                            f"residual {mass_residual:.2e}, last temperature change {T_change:.2e} K, "
+                            f"heat balance {balance_error:+.1%}). More iterations or a coarser grid "
+                            "help; natural convection at large temperature differences may also be "
+                            "unsteady.")
 
     # 7. results -----------------------------------------------------------------------------
     step(97, "Evaluating results...")

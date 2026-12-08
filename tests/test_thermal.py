@@ -317,7 +317,7 @@ class Conduction(unittest.TestCase):
 
     def test_closed_housing(self):
         # the board hands most of its heat to the housing walls by radiation, the rest through
-        # the air inside. The Airflow solver gives 126.5 °C on a fine grid (115.2 °C without
+        # the air inside. The Airflow solver gives 128.7 °C on a fine grid (115.2 °C without
         # the housing). Before the parts exchanged radiation the chip read 236 °C here.
         result = self.check(HOUSING, EXPECTED["fem_housing"], tolerance=1.5, cell_mm=1.0)
         self.assertGreater(between_parts(result), 0.6)
@@ -326,12 +326,12 @@ class Conduction(unittest.TestCase):
 
     def test_housing_with_openings(self):
         # a cable hole of 6 mm in the lid: the Airflow solver finds no difference to the closed
-        # housing (130.6 °C both, on the same grid). The air behind an opening narrower than
+        # housing (130.0 °C both, with 60 000 cells). The air behind an opening narrower than
         # the space counts as enclosed; taken for free air, the chip once read 6 K cooler.
         hole = self.check(housing(lid_with_hole(6.0)), EXPECTED["fem_housing"], tolerance=1.5,
                           cell_mm=1.0)
         self.assertTrue(any("openings" in message for message in hole["messages"]))
-        # without the lid the air inside is free air: 9 K cooler than closed in Airflow
+        # without the lid the air inside is free air: 7 K cooler than closed in Airflow
         without = self.check(housing(()), EXPECTED["fem_housing_open"], tolerance=1.5, cell_mm=1.0)
         self.assertFalse(any("enclosed" in message for message in without["messages"]))
 
@@ -381,7 +381,9 @@ class Airflow(unittest.TestCase):
         self.assertAlmostEqual(hottest(result), EXPECTED["fem_heat_sink_black"], delta=5.0)
 
     def test_closed_housing(self):
-        # 126.5 °C on a fine grid (250 000 cells)
+        # 128.7 °C on a fine grid (250 000 cells; 129.6 °C with 80 000, 132.9 °C with 30 000).
+        # The results once moved by 4 K from grid to grid: the rays of the radiation between
+        # the parts went in steps of a cell size and missed thin layers of cells
         result = self.check(HOUSING, EXPECTED["cfd_housing"], tolerance=2.0, cells=60000)
         self.assertGreater(between_parts(result), 0.5)
         self.assertAlmostEqual(hottest(result), EXPECTED["fem_housing"], delta=8.0)
@@ -405,20 +407,33 @@ class Airflow(unittest.TestCase):
     def test_package_on_board(self):
         # a board that conducts poorly gets three cells through its thickness under a heat
         # source: the heat spreads sideways in its upper part. With the board one cell thick
-        # it had to cross half the thickness first, and the junction read 175 °C (Conduction
-        # with fine cells: 149 °C; Airflow with 250 000 cells: 151 °C)
+        # it had to cross half the thickness first, and the junction read 175 °C
         study = package_on_board()
         plan = sim.plan_flow_grid(sim.study_jobs(study), dict(study["settings"], flow_max_cells=60000))
-        z = plan["faces"][2]
-        self.assertEqual(int(((z > -0.8 - 1e-6) & (z < 0.8 + 1e-6)).sum()), 4)
+        x, _y, z = plan["faces"]
+        inside = lambda faces, low, high: int(((faces > low - 1e-6) & (faces < high + 1e-6)).sum()) - 1
+        self.assertEqual(inside(z, -0.8, 0.8), 3)
+        # so does the package (its top and its face on the board are different cells), and its
+        # footprint of 4.9 mm, three cells wide otherwise, gets six: 162 °C without these two.
+        # Conduction with fine cells gives 149 °C, Airflow with 500 000 cells 150 °C
+        self.assertEqual(inside(z, 0.8, 2.3), 3)
+        self.assertEqual(inside(x, -2.45, 2.45), 6)
+        self.assertLessEqual(plan["cells"], 60000)
+        self.assertGreater(plan["cells"], 0.9 * 60000)        # the cells allowed are used
         study["settings"].update(mode="airflow", flow_max_cells=60000)
         junction = sim.solve_study(study)["junctions"][0]
-        self.assertAlmostEqual(junction["t_j"], EXPECTED["cfd_package_board"], delta=3.0)
+        self.assertAlmostEqual(junction["t_j"], EXPECTED["cfd_package_board"], delta=2.0)
         # an aluminium board spreads the heat anyway and keeps its one cell
         metal = package_on_board("Aluminium")
         plan = sim.plan_flow_grid(sim.study_jobs(metal), dict(metal["settings"], flow_max_cells=60000))
         z = plan["faces"][2]
         self.assertEqual(int(((z > -0.8 - 1e-6) & (z < 0.8 + 1e-6)).sum()), 2)
+
+    def test_chip_on_board(self):
+        # a chip of mould compound with 1 W on FR-4: 121.5 °C with 250 000 cells. One cell
+        # through the chip and three across it read 131.9 °C
+        result = self.check(CHIP_ON_BOARD, EXPECTED["cfd_chip_on_board"], tolerance=2.0, cells=60000)
+        self.assertAlmostEqual(hottest(result), EXPECTED["fem_chip_on_board"], delta=4.0)
 
     def test_stacked_blocks(self):
         result = self.check(STACKED_BLOCKS, EXPECTED["cfd_stack"], tolerance=2.0, cells=60000,
@@ -731,6 +746,7 @@ def heated_cavity(side, cell, difference=10.0):
                                 [sign * (side + wall) / 2, 0, 0], 0.0, "Aluminium")
         condition = sim.condition_new("fixed", name)
         condition["temperature_c"] = AMBIENT + (difference if name == "Warm" else 0.0)
+        condition["in_air"] = True              # the faces towards the cavity: the air touches them
         condition["faces"] = [{"component": name, "body": 0, "face": 1 if sign < 0 else 0}]
         study["conditions"].append(condition)
     for sign in (-1, 1):
@@ -904,14 +920,14 @@ def open_faces(solid):
     return tuple(np.concatenate(cells, axis=1)), np.concatenate(direction)
 
 
-def exchange(solid, emissivity, block=1):
+def exchange(solid, emissivity, block=1, edges=None):
     """(emissivity towards the surroundings per face, Σ g of the pairs, face directions) of
-    the faces of a grid of unit cells."""
+    the faces of a grid of unit cells (or of cells between `edges`, faces counted as 1 each)."""
     cells, direction = open_faces(solid)
     count = len(direction)
     sky, _patch, (_a, _b, g) = sim._radiation_exchange(
-        solid, [np.arange(n + 1.0) for n in solid.shape], cells, direction, np.ones(count),
-        np.full(count, emissivity), np.zeros(count, np.int64), 1.0, block=block)
+        solid, edges or [np.arange(n + 1.0) for n in solid.shape], cells, direction, np.ones(count),
+        np.full(count, emissivity), np.zeros(count, np.int64), block=block)
     return sky, float(g.sum()), direction
 
 
@@ -940,6 +956,19 @@ class Radiation(unittest.TestCase):
         solid, view = self.plates(40, 8)
         _sky, g, _direction = exchange(solid, 0.9)
         self.assertAlmostEqual(g / 40 ** 2, view / (2 / 0.9 - 1), delta=0.03)
+
+    def test_thin_layers(self):
+        # the rays go from cell to cell: plates made of thin layers of cells exchange what
+        # plates of whole cells do. In steps of a cell size the rays ended behind the first
+        # layer, where no face is, or passed a plate thinner than a step
+        solid, view = self.plates(40, 8)
+        thin = [np.arange(n + 1.0) for n in solid.shape]
+        thin[2] = np.r_[0.0, np.cumsum(np.where(solid.any(axis=(0, 1)), 0.1, 1.0))]
+        sky, g, _direction = exchange(solid, 1.0, edges=thin)
+        whole_sky, whole_g, _direction = exchange(solid, 1.0)
+        self.assertAlmostEqual(g / 40 ** 2, view, delta=0.03)
+        self.assertAlmostEqual(g, whole_g, delta=1e-6)
+        self.assertAlmostEqual(float(sky.sum()), float(whole_sky.sum()), delta=1e-6)
 
     def test_patches(self):
         # one set of rays per patch of 2 × 2 faces gives the same exchange
@@ -989,9 +1018,10 @@ EXPECTED = {            # °C of the hottest body (packages: of the junction)
     "fem_hot_face_in_air": -2.61,       # W
     "cfd_contact": 88.2,
     "cfd_package": 88.2,
-    "cfd_package_board": 161.9,
+    "cfd_package_board": 151.6,
+    "cfd_chip_on_board": 125.1,
     "cfd_stack": 105.6,
-    "cfd_housing": 126.3,
+    "cfd_housing": 130.0,
     "cfd_heat_sink_black": 76.9,
     "cfd_cube": 56.1,
     "cfd_source_on_plastic": 141.3,

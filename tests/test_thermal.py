@@ -424,6 +424,106 @@ class Turbulence(unittest.TestCase):
             self.assertIsNone(result["turbulence"])
 
 
+def laminar_duct(hole, side, lpm=0.01, length=60.0, cell=1.0, curved=True):
+    """Water (hardly heated) through a hole (manifold3d solid along X) in an aluminium block:
+    the pressure gradient in Pa/m of the developed laminar flow."""
+    import manifold3d as m3
+    mesh = (m3.Manifold.cube([length, side, side], True) - hole).to_mesh()
+    vertices = np.asarray(mesh.vert_properties)[:, :3].astype(float)
+    triangles = np.asarray(mesh.tri_verts).astype(int)
+    faces = sim.segment_faces(vertices.tolist(), [tuple(t) for t in triangles])
+    study = sim.study_new()
+    body = sim.thermal_body("Block", vertices.tolist(), [tuple(int(i) for i in t) for t in triangles],
+                            faces, material="Aluminium", power_w=0.001)
+    component = sim.cad.assembly_add_component(study, "Block", "block", [body],
+                                               shape={"size": [length, side, side]}, source="test")
+    body["name"] = component["name"]
+    component["pivot"], component["position"] = [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]
+    walls = []
+    for index, face in enumerate(faces):
+        corners = vertices[triangles[face["tris"]]]
+        normal = np.cross(corners[0][1] - corners[0][0], corners[0][2] - corners[0][0])
+        centre = corners.reshape(-1, 3).mean(0)
+        if abs(normal[0]) < 1e-6 * np.linalg.norm(normal) and \
+                max(abs(centre[1]), abs(centre[2])) < side / 2.0 - 1e-3:
+            walls.append(index)
+    channel = sim.condition_new("coolant", "Channel")
+    channel.update(faces=[{"component": component["name"], "body": 0, "face": i} for i in walls],
+                   liquid_model="flow", flow_lpm=lpm, fluid="Water", inlet_c=20.0)
+    study.setdefault("conditions", []).append(channel)
+    study["settings"].update(mode="airflow", flow_cell_mm=cell, radiation=False, turbulence="laminar",
+                             curved_walls=curved, flow_sides={name: "symmetry" for name in sim.FLOW_SIDES})
+    result = sim.solve_study(study)
+    grid = result["grid"]
+    shape, x = grid["shape"], grid["xc"]
+    pressure = result["pressure"].reshape(shape)
+    liquid = ~grid["solid"].reshape(shape)
+    first, last = int(np.argmin(np.abs(x))), int(np.argmin(np.abs(x - 20.0)))
+    mean = lambda i: float(pressure[i][liquid[i]].mean())
+    return (mean(first) - mean(last)) / ((x[last] - x[first]) / 1000.0)
+
+
+class CurvedWalls(unittest.TestCase):
+    """Cut cells at round and slanted walls against the exact laminar pressure drop."""
+    VISCOSITY = 1.002e-3            # water at 20 °C, Pa·s
+    FLOW = 0.01 / 60000.0           # m³/s
+
+    def pipe(self, cell, offset=(0.0, 0.0), curved=True):
+        import manifold3d as m3
+        hole = m3.Manifold.cylinder(62.0, 4.0, 4.0, 64, True).rotate([0, 90, 0]).translate([0, *offset])
+        exact = 128.0 * self.VISCOSITY * self.FLOW / (math.pi * 0.008 ** 4)        # Hagen–Poiseuille
+        return laminar_duct(hole, 12.0, cell=cell, curved=curved) / exact
+
+    def slot(self, angle, cell=1.0, gap=4.0, width=16.0):
+        import manifold3d as m3
+        hole = m3.Manifold.cube([62.0, gap, width], True).rotate([angle, 0, 0])
+        a = gap / width          # rectangular duct (Shah & London): f·Re of the Darcy factor
+        f_re = 96.0 * (1 - 1.3553 * a + 1.9467 * a ** 2 - 1.7012 * a ** 3 + 0.9564 * a ** 4 - 0.2537 * a ** 5)
+        dh = 2.0 * gap * width / (gap + width) / 1000.0
+        exact = f_re * self.VISCOSITY * self.FLOW / (gap * width * 1e-6) / (2.0 * dh ** 2)
+        return laminar_duct(hole, 22.0, cell=cell) / exact
+
+    def test_round_pipe(self):
+        # 8 cells across, on and off the grid lines: within 2 % of Poiseuille
+        self.assertAlmostEqual(self.pipe(1.0), 1.0, delta=0.02)
+        self.assertAlmostEqual(self.pipe(1.0, (0.3, 0.2)), 1.0, delta=0.02)
+
+    def test_round_pipe_coarse(self):
+        # 6 cells across; as a staircase the same pipe is 4 % … 16 % off
+        self.assertAlmostEqual(self.pipe(1.3, (0.4, 0.1)), 1.0, delta=0.02)
+        self.assertGreater(abs(self.pipe(1.3, (0.4, 0.1), curved=False) - 1.0), 0.03)
+
+    def test_flat_channel(self):
+        # walls along the grid, 4 cells across: without the pressure term of the wall shear
+        # stress the drop was 12 % low (2 / N²)
+        self.assertAlmostEqual(self.slot(0.0), 1.0, delta=0.03)
+
+    def test_slanted_channel(self):
+        self.assertAlmostEqual(self.slot(25.0), 1.0, delta=0.04)
+
+    def test_geometry(self):
+        # a cylinder Ø 30 × 40 mm in a 2 mm grid: fluid volume and wall area of the cut cells
+        study = sim.study_new()
+        sim.study_add_primitive(study, "cylinder", {"diameter": 30.0, "height": 40.0}, "C", (0.3, 0.2, 0), 1.0,
+                                "Aluminium")
+        job = sim.study_jobs(study)[0]
+        faces = [np.arange(-20.0, 20.01, 2.0)] * 2 + [np.arange(-30.0, 30.01, 2.0)]
+        centres = [(f[1:] + f[:-1]) / 2.0 for f in faces]
+        vertices = np.asarray(job["V"], float)
+        inside = sim.voxelize_rect(vertices[job["T"]], centres)
+        owner = np.where(inside, 0, -1).astype(np.int16)
+        body = {"V": vertices, "T": job["T"], "low": vertices.min(0), "high": vertices.max(0)}
+        cut = sim._cut_cell_geometry([body], owner, faces)
+        cell = 8e-9
+        fluid = float((cut["volume"] * cell)[owner < 0].sum())
+        exact = 40.0 * 40.0 * 60.0 * 1e-9 - math.pi * 0.015 ** 2 * 0.04
+        self.assertAlmostEqual(fluid / exact, 1.0, delta=0.003)
+        area = float(cut["wall_area"].sum())
+        self.assertAlmostEqual(area / (math.pi * 0.03 * 0.04 + 2 * math.pi * 0.015 ** 2), 1.0, delta=0.04)
+        self.assertIsNone(sim._cut_cell_geometry([dict(body, V=np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0.0]]),
+                                                       T=np.array([[0, 1, 2]]))], owner, faces))
+
+
 def open_faces(solid):
     """(cells, direction) of the faces of the solid cells of a grid that look at an empty cell."""
     padded = np.pad(solid, 1)

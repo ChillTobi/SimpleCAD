@@ -2632,6 +2632,9 @@ def study_wind_tunnel(study, objects, alpha=None):
         messages.append(f"{component['name']}: in the wind at {parameters['speed']:g} m/s, α {angle:g}°")
     if changed:
         _wind_tunnel_settings(study, speed)
+        if not study["settings"].get("flow_cell_mm"):       # automatic: about 4 cells across the airfoil
+            study["settings"]["flow_cell_mm"] = round(min(wing_thickness_mm(c["wing_of"]) for c in
+                                                          study["components"] if c.get("wing_of")) / 4.0, 2)
         if len(changed) > 1:
             messages.append(f"One inlet speed for all: {speed:g} m/s")
     return changed, messages
@@ -2652,9 +2655,18 @@ def wind_tunnel_study(parameters, alpha=None, speed=None, cells=None):
     component["rotation"] = [0.0, float(p["alpha"] if alpha is None else alpha), 0.0]
     component["wing_of"] = p
     _wind_tunnel_settings(study, p["speed"])
+    study["settings"]["flow_cell_mm"] = round(wing_thickness_mm(p) / 4.0, 2)
     if cells:
         study["settings"]["flow_max_cells"] = int(cells)
     return study
+
+
+def wing_thickness_mm(parameters):
+    """Thickness of the wing's root section (mm)."""
+    name = str(parameters.get("airfoil", ""))
+    if name.startswith("naca") and name[-2:].isdigit():
+        return float(parameters["chord_root"]) * int(name[-2:]) / 100.0
+    return float(parameters["chord_root"]) * float(parameters.get("plate_t", 4.0)) / 100.0   # % of the chord
 
 
 def wind_tunnel_lines(study, result):
@@ -2677,12 +2689,19 @@ def wind_tunnel_lines(study, result):
         area = theory["area_m2"]
         cl, cd = lift / (q * area), drag / (q * area)
         chord = float(p["chord_root"])
-        across = chord / max(float(result.get("cell_mm", chord)), 1e-9)
+        cell = max(float(result.get("cell_mm", chord)), 1e-9)
+        across = chord / cell
+        thick = wing_thickness_mm(p) / cell
         rows.append({"name": component["name"], "alpha": alpha, "speed": speed, "lift": lift, "drag": drag,
                      "cl": cl, "cd": cd, "cl_line": theory["cl"], "cd_line": theory["cd"]})
         lines.append(f"Wind tunnel '{component['name']}' at α {alpha:.3g}°, {speed:g} m/s: CL {cl:.3g} "
                      f"(lifting line {theory['cl']:.3g}), CD {cd:.3g} ({theory['cd']:.3g}); lift "
                      f"{lift:.3g} N, drag {drag:.3g} N; rough, about {across:.0f} cells along the root chord")
+        if thick < 4.0:
+            result["messages"].append(
+                f"⚠ Wind tunnel '{component['name']}': only {thick:.1g} cells across the airfoil's "
+                f"thickness: its lift and drag mean little. Set the cell size at the parts to about "
+                f"{wing_thickness_mm(p) / 4.0:.2g} mm (Airflow settings) and keep the air around it small.")
     if rows:
         result["wings"] = rows
     return lines

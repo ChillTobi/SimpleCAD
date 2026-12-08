@@ -275,6 +275,7 @@ class AirForces(unittest.TestCase):
         self.assertEqual(study["settings"]["mode"], "airflow")
         self.assertEqual(study["settings"]["flow_sides"]["-X"], "inlet")
         self.assertEqual(study["settings"]["inlet_speed"], 15.0)
+        self.assertAlmostEqual(study["settings"]["flow_cell_mm"], 200.0 * 0.12 / 4.0)   # NACA 2412
         component = study["components"][0]
         self.assertAlmostEqual(sim.wing_tunnel_alpha(component), 6.0, places=9)
         # the nose comes up
@@ -295,6 +296,7 @@ class AirForces(unittest.TestCase):
         self.assertEqual(changed, [study["components"][0]["name"]])
         self.assertAlmostEqual(sim.wing_tunnel_alpha(study["components"][0]), 5.0, places=9)
         self.assertEqual(study["settings"]["flow_sides"]["-X"], "inlet")
+        self.assertAlmostEqual(study["settings"]["flow_cell_mm"], 6.0)
         self.assertEqual(sim.study_wind_tunnel(sim.study_new(), [wing]), ([], []))
 
 

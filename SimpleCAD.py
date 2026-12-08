@@ -53212,6 +53212,8 @@ class MainWindow(QMainWindow):
                                                   False, objects=objs, ring=e["ring"])
                     if res is None: raise ValueError(f"cannot rebuild {od['name']}")
                     self._set_solid(e, res)
+            if isinstance(od.get("motion_loads"), dict) and isinstance(e, dict):
+                e["motion_loads"] = od["motion_loads"]      # loads from a motion study (Structural)
             objs.append(e)
             if progress is not None and object_count:
                 progress(30 + 70 * (object_index + 1) // object_count)
@@ -53343,6 +53345,8 @@ class MainWindow(QMainWindow):
                              if source.get("entry") is not None and id(source["entry"]) in index]
                     if extra:
                         d["extra_sources"] = extra
+            if o.get("motion_loads"):
+                d["motion_loads"] = _json_safe_value(o["motion_loads"])
             out.append(d)
             if progress is not None and object_count:
                 progress(70 * (object_index + 1) // object_count)

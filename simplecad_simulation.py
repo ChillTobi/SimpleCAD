@@ -11864,8 +11864,10 @@ class FoamWorker(QThread):
                 result = show_fields(self._study, foam.grid_fields(results, model),
                                      lambda percent, text: self.progressed.emit(30 + int(0.7 * percent), text),
                                      lambda: self._cancel)
-                result["messages"] = [f"Fields of the OpenFOAM case {self._folder} (time "
-                                      f"{results['time']})."] + results["summary"] + result["messages"]
+                # the grid line stays; the balance of SimpleCAD's own solver does not apply
+                result["summary"] = result["summary"][:1] + [
+                    f"Fields of the OpenFOAM case {self._folder} (time {results['time']}):"] + results["summary"]
+                result["imported"] = True
         except ThermalCancelled:
             self.failed.emit("")
         except (ThermalError, foam.FoamError, OSError, ValueError) as ex:
@@ -19629,6 +19631,8 @@ class ThermalDialog(QDialog):
                 return f"lowest natural frequency {frequencies[0]:.4g} Hz" if len(frequencies) else "modal"
             hot = max(result["bodies"], key=lambda b: b["vm_max"])
             return f"von Mises {hot['vm_max']:.4g} MPa max, displacement {result['disp_max']:.4g} mm"
+        if result.get("imported"):
+            return f"max {result['hot_value']:.1f} °C, OpenFOAM results"
         return f"max {result['hot_value']:.1f} °C, heat balance {result['balance_error']:+.2%}"
 
     def _record_run(self, result, state):
@@ -19800,7 +19804,8 @@ class ThermalDialog(QDialog):
         coarse, self._compare_with = getattr(self, "_compare_with", None), None
         if coarse is not None:
             lines = compare_runs(coarse, result)
-            result["messages"] = ["Refine and compare: " + lines[0]] + lines[1:] + result["messages"]
+            result["summary"] = result["summary"][:1] + ["Refine and compare: " + lines[0]] + lines[1:] + \
+                result["summary"][1:]
             self._result_note = "Finer grid (Refine and compare)"
             self._show_result()
             self._set_status(lines[0])
@@ -20038,8 +20043,8 @@ class ThermalDialog(QDialog):
             return
         QApplication.restoreOverrideCursor()
         self._foam_folder = folder
-        lines = [f"OpenFOAM case written to {folder}: {len(report['regions'])} regions, about "
-                 f"{report['cells']:,} cells before refinement.".replace(",", " "),
+        lines = [f"OpenFOAM case written to {folder}: {len(report['regions'])} regions, about " +
+                 f"{report['cells']:,}".replace(",", " ") + " cells before refinement.",
                  "Run it with ./Allrun (Linux), Allrun-wsl.bat (Windows with WSL) or ./Allrun-docker; "
                  "see README.txt. Afterwards: Import, OpenFOAM results."] + list(report["notes"])
         self.txt_messages.setPlainText("\n".join(lines))
@@ -20130,6 +20135,7 @@ class ThermalDialog(QDialog):
                    if c.get("kind") == "coolant"]
         targets += [(f"Fan curve of {c['name']}", c.setdefault("flow", flow_new("fan")), True)
                     for c in self.study["components"] if c.get("kind") == "fan"]
+        points = [point for point in points if point[2] > 0]       # a pump or fan raises the pressure
         if not points or not targets:
             return
         title, flow, rise = points[0]

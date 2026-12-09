@@ -5109,6 +5109,33 @@ def gear_pump_meshes(parameters, segments=96):
             "idler gear": mesh(gears[1]), "drive shaft": mesh(drive), "idler shaft": mesh(idler)}
 
 
+def gear_pump_layout(meshes, separate, gap=None):
+    """The parts of a gear pump as placed: assembled (as built) or side by side on the XY plane
+    (to look at or print): each part stands on Z = 0, in a row along +X from the housing in the
+    order of GEAR_PUMP_ROLES, centred on Y, `gap` mm apart (default: a tenth of the housing,
+    at least 5 mm). Returns {role: (vertices, triangles)}."""
+    if not separate:
+        return {role: (list(map(list, meshes[role][0])), list(meshes[role][1]))
+                for role in GEAR_PUMP_ROLES if role in meshes}
+    boxes = {role: (np.min(np.asarray(meshes[role][0], float), 0), np.max(np.asarray(meshes[role][0], float), 0))
+             for role in GEAR_PUMP_ROLES if role in meshes}
+    if gap is None:
+        low, high = boxes["housing"] if "housing" in boxes else next(iter(boxes.values()))
+        gap = max(5.0, 0.1 * float(high[0] - low[0]))
+    placed, cursor = {}, None
+    for role in GEAR_PUMP_ROLES:
+        if role not in meshes:
+            continue
+        low, high = boxes[role]
+        if cursor is None:                              # the housing stays centred on the origin in X
+            cursor = float(low[0])
+        shift = np.array([cursor - low[0], -(low[1] + high[1]) / 2.0, -low[2]])
+        vertices = (np.asarray(meshes[role][0], float) + shift).tolist()
+        placed[role] = (vertices, list(meshes[role][1]))
+        cursor += float(high[0] - low[0]) + gap
+    return placed
+
+
 # ── fans and propellers: blades on a hub, fan curve by blade element momentum (Turbomachinery, 9b) ──
 # An axial fan or a propeller is a row of airfoil sections along the radius; each section sees the
 # air from its own turning and from the flow through the rotor, and its lift and drag give thrust
@@ -6892,6 +6919,7 @@ def wing_meshes(parameters):
 # ── pump: hollow housing, lid with smooth round intake, bladed impeller and an optional motor
 # mount (separate bodies) ──
 PUMP_ROLES = ("housing", "lid", "impeller", "mount", "rotor")
+PUMP_KINDS = {"water": "Water pump (centrifugal)", "gear": "Gear pump"}     # the Pump tool's types
 PUMP_AXIAL_CLEARANCE = 0.6      # mm between the impeller and the floor / lid
 PUMP_BLADE_ANGLE = 45.0         # default blade angle from the tangent (inner and outer, backward curved)
 PUMP_BLADE_SHAPES = {"backward": "Backward curved", "radial": "Radial", "forward": "Forward curved"}
@@ -34569,107 +34597,6 @@ class GearPumpCurve(QWidget):
             painter.drawEllipse(point(*self._point), 4.0, 4.0)
 
 
-class GearPumpDialog(QDialog):
-    """Gear pump tool: two equal spur gears in a housing, with flow, torque and power from the
-    displacement and the leak through the clearances."""
-
-    def __init__(self, parent, parameters=None):
-        super().__init__(parent)
-        self.setWindowTitle("Gear pump")
-        p = gear_pump_parameters(parameters)
-        layout = QHBoxLayout(self)
-        left = QVBoxLayout()
-        layout.addLayout(left)
-        form = QFormLayout()
-        left.addLayout(form)
-        left.addStretch(1)
-        self._spins = {}
-
-        def spin(key, low, high, suffix, step, decimals=2, tip=None):
-            box = QDoubleSpinBox()
-            box.setRange(low, high); box.setDecimals(decimals); box.setSingleStep(step)
-            box.setSuffix(suffix); box.setValue(p[key]); box.setKeyboardTracking(False)
-            if tip:
-                box.setToolTip(tip)
-            self._spins[key] = box
-            return box
-        self.teeth = QSpinBox()
-        self.teeth.setRange(8, 60); self.teeth.setValue(int(p["teeth"])); self.teeth.setKeyboardTracking(False)
-        self.liquid = QComboBox()
-        for key, item in GEAR_PUMP_LIQUIDS.items():
-            self.liquid.addItem(item[0], key)
-        self.liquid.setCurrentIndex(max(0, self.liquid.findData(p["liquid"])))
-        form.addRow(QLabel("<b>Gears</b>"))
-        form.addRow("Module:", spin("module", 0.3, 20.0, " mm", 0.25))
-        form.addRow("Teeth (each gear):", self.teeth)
-        form.addRow("Gear width:", spin("width", 1.0, 500.0, " mm", 1.0))
-        form.addRow("Pressure angle:", spin("pressure_angle", 14.5, 30.0, " °", 0.5, 1))
-        form.addRow("Backlash:", spin("backlash", 0.0, 0.3, " module", 0.01, 3,
-                                      tip="Play between the teeth of the two gears, in modules"))
-        form.addRow(QLabel("<b>Housing</b>"))
-        form.addRow("Tip clearance:", spin("tip_clearance", 0.005, 2.0, " mm", 0.01, 3,
-                                           tip="Between the tooth tips and the housing bore. "
-                                               "The leak grows with its cube."))
-        form.addRow("Side clearance:", spin("side_clearance", 0.005, 2.0, " mm", 0.01, 3,
-                                            tip="Between a gear face and the floor or lid, on each side. "
-                                                "The leak grows with its cube."))
-        form.addRow("Wall:", spin("wall", 1.0, 100.0, " mm", 0.5, tip="Housing wall, floor and lid"))
-        form.addRow("Ports Ø:", spin("port_d", 1.0, 200.0, " mm", 1.0, tip="Suction (−Y) and pressure (+Y) port"))
-        form.addRow("Shafts Ø:", spin("shaft_d", 1.0, 100.0, " mm", 0.5))
-        form.addRow("Lid screws:", spin("screw_d", 0.0, 12.0, " mm", 0.5, 1,
-                                        tip="Nominal thread of the eight lid screws; 0 = no holes"))
-        form.addRow(QLabel("<b>Working point</b>"))
-        form.addRow("Speed:", spin("speed", 1.0, 20000.0, " rpm", 100.0, 0))
-        form.addRow("Pressure:", spin("pressure", 0.0, 400.0, " bar", 0.5, 2,
-                                      tip="Pressure rise from the suction to the pressure port"))
-        form.addRow("Liquid:", self.liquid)
-        right = QVBoxLayout()
-        layout.addLayout(right, 1)
-        self.curve = GearPumpCurve()
-        right.addWidget(self.curve)
-        self.info = QLabel()
-        self.info.setTextFormat(Qt.PlainText)
-        self.info.setWordWrap(True)
-        self.info.setMinimumWidth(480)
-        self.info.setAlignment(Qt.AlignTop | Qt.AlignLeft)
-        right.addWidget(self.info, 1)
-        note = QLabel("The flow is the displacement × the speed, less a laminar leak through the "
-                      "clearances: an estimate, typically within 10–20 %. Real clearances, wear, "
-                      "the housing bending under pressure and trapped liquid are not included.")
-        note.setWordWrap(True)
-        note.setStyleSheet("color:#aab2bd;")
-        right.addWidget(note)
-        self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        self.buttons.button(QDialogButtonBox.Ok).setText("Insert")
-        self.buttons.accepted.connect(self.accept)
-        self.buttons.rejected.connect(self.reject)
-        right.addWidget(self.buttons)
-        self.liquid.currentIndexChanged.connect(self._update)
-        for box in list(self._spins.values()) + [self.teeth]:
-            box.valueChanged.connect(self._update)
-        _style_dialog_widgets(self)
-        self._update()
-
-    def parameters(self):
-        data = {key: box.value() for key, box in self._spins.items()}
-        data.update(teeth=self.teeth.value(), liquid=self.liquid.currentData())
-        return gear_pump_parameters(data)
-
-    def _update(self, *_):
-        try:
-            design = gear_pump_design(self.parameters())
-        except ValueError as ex:
-            self.info.setText(f"⚠ {ex}")
-            self.curve.set_curve(None)
-            self.buttons.button(QDialogButtonBox.Ok).setEnabled(False)
-            return
-        self.buttons.button(QDialogButtonBox.Ok).setEnabled(True)
-        point = design["point"]
-        self.curve.set_curve(design["curve"], (point["pressure"], point["flow_lpm"]))
-        self.info.setText("\n".join(gear_pump_text(design) + [""] +
-                                    [f"⚠ {text}" for text in design["warnings"]]).rstrip())
-
-
 class FanCurvePlot(QWidget):
     """A curve of a fan (pressure against flow) or a propeller (thrust against speed of travel),
     with the working point."""
@@ -44047,7 +43974,9 @@ class MainWindow(QMainWindow):
                                 toolTip="Thread - Preview and apply an ISO or Unified thread")
         self.act_pump=QAction(QIcon(os.path.join(icon_dir, "pump.png")),
                               "Pump", self, triggered=self._create_pump,
-                              toolTip="Pump - Generate a simple water pump housing with inlet and outlet")
+                              toolTip="Pump - Generate a centrifugal water pump (housing, lid, impeller, "
+                                      "motor mount) or a gear pump (two gears in a housing with lid and "
+                                      "shafts): choose the type at the top of the panel")
         self.act_bearing=QAction(QIcon(os.path.join(icon_dir, "bearing.png")),
                                  "Bearing", self, triggered=self._create_bearing,
                                  toolTip="Bearing - Insert a standard ball, needle or plain bearing; "
@@ -44123,7 +44052,7 @@ class MainWindow(QMainWindow):
         self.act_measure=QAction(QIcon(os.path.join(icon_dir, "measurement.png")), "Measurement", self,
                                  checkable=True,toggled=self._set_measure_mode,
                                  toolTip="Measurement — Click edges and corners to measure")
-        tb2.addAction(self.act_gear); tb2.addAction(self.act_thread); tb2.addAction(self.act_pump); tb2.addAction(self.act_gear_pump); tb2.addAction(self.act_fan); tb2.addAction(self.act_turbine); tb2.addAction(self.act_wing)
+        tb2.addAction(self.act_gear); tb2.addAction(self.act_thread); tb2.addAction(self.act_pump); tb2.addAction(self.act_fan); tb2.addAction(self.act_turbine); tb2.addAction(self.act_wing)
         tb2.addAction(self.act_bearing); tb2.addAction(self.act_spring); tb2.addAction(self.act_fastener); tb2.addAction(self.act_magnet)
         tb2.addAction(self.act_measure)
         tb2.addSeparator()
@@ -45538,7 +45467,8 @@ class MainWindow(QMainWindow):
         on=bool(on)
         if on and (self.state["mode"]!=MODE_NORMAL or self._ext_pending is not None
                    or self.view3d._feat_mode or self.view3d._bridge_mode
-                   or self._gear_preview is not None or self._pump_preview is not None):
+                   or self._gear_preview is not None or self._pump_preview is not None
+                   or getattr(self, "_gear_pump_preview", None) is not None):
             self._st("Finish or cancel the current sketch / extrusion / bridge / chamfer / fillet / gear first")
             on=False
         if self.act_measure.isChecked()!=on:
@@ -45941,7 +45871,7 @@ class MainWindow(QMainWindow):
         word = "Undo" if undo else "Redo"
         if getattr(self, "_dock_thread", None) is not None and self._dock_thread.isVisible():
             self._st(f"{word}: finish or cancel the thread tool first"); return
-        if self._pump_preview is not None:
+        if self._pump_preview is not None or self._gear_pump_preview is not None:
             self._st(f"{word}: finish or cancel the pump tool first"); return
         if self._gear_preview is not None:
             self._st(f"{word}: finish or cancel the gear generator first"); return
@@ -46065,7 +45995,7 @@ class MainWindow(QMainWindow):
             self._st("Finish or cancel the Cut Surface first"); return True
         if self._gear_preview is not None:
             self._st("Finish or cancel the gear generator first"); return True
-        if self._pump_preview is not None:
+        if self._pump_preview is not None or self._gear_pump_preview is not None:
             self._st("Finish or cancel the pump tool first"); return True
         if self.state["mode"] != MODE_NORMAL or self._ext_pending is not None or \
                 self.view3d._bridge_mode:
@@ -46551,7 +46481,26 @@ class MainWindow(QMainWindow):
         self._dock_pump.setFeatures(QDockWidget.DockWidgetMovable)
         widget = QWidget(); layout = QVBoxLayout(widget)
         layout.setContentsMargins(8, 8, 8, 8); layout.setSpacing(6)
-        layout.addWidget(QLabel("<b>Water Pump</b>"))
+        self.lbl_pump_title = QLabel("<b>Water Pump</b>")
+        layout.addWidget(self.lbl_pump_title)
+        kind_row = CompactFormLayout()
+        kind_row.setContentsMargins(0, 0, 0, 0); kind_row.setHorizontalSpacing(8)
+        kind_row.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        kind_row.setColumnStretch(0, 1); kind_row.setColumnStretch(1, 0)
+        self.cb_pump_kind = QComboBox()
+        for key, label in PUMP_KINDS.items():
+            self.cb_pump_kind.addItem(label, key)
+        self.cb_pump_kind.setToolTip("Water pump: a centrifugal pump (housing, lid, impeller, motor mount) "
+                                     "for water at low pressure. Gear pump: two equal spur gears in a housing "
+                                     "with lid and shafts, a positive-displacement pump for oil and other "
+                                     "liquids at high pressure.")
+        self.cb_pump_kind.currentIndexChanged.connect(self._pump_kind_changed)
+        kind_row.addRow("Type:", self.cb_pump_kind)
+        layout.addLayout(kind_row)
+        self._pump_water_page = QWidget()
+        water_layout = QVBoxLayout(self._pump_water_page)
+        water_layout.setContentsMargins(0, 0, 0, 0); water_layout.setSpacing(6)
+        layout.addWidget(self._pump_water_page)
 
         # one form for all sections, so the labels and fields of every section line up
         shared = CompactFormLayout()
@@ -46560,7 +46509,7 @@ class MainWindow(QMainWindow):
         # the fields keep one fixed size at the right edge; the label column takes any spare
         # width, so the labels stay right beside their fields when the panel grows
         shared.setColumnStretch(0, 1); shared.setColumnStretch(1, 0)
-        layout.addLayout(shared)
+        water_layout.addLayout(shared)
 
         def section(title):
             if title:
@@ -46849,22 +46798,23 @@ class MainWindow(QMainWindow):
         self.pump_curve_plot = PumpCurvePlot()
         self.pump_curve_plot.setToolTip("Pressure against flow at the motor speed: the pump (estimate) and the "
                                         "hose with the lift; they cross at the operating point.")
-        layout.addWidget(self.pump_curve_plot)
+        water_layout.addWidget(self.pump_curve_plot)
         self.lbl_pump_curve = QLabel(); self.lbl_pump_curve.setWordWrap(True)
         self.lbl_pump_curve.setTextFormat(Qt.RichText)
         self.lbl_pump_curve.setStyleSheet("font-size:12px;")
-        layout.addWidget(self.lbl_pump_curve)
+        water_layout.addWidget(self.lbl_pump_curve)
         self.lbl_pump_estimate = QLabel(); self.lbl_pump_estimate.setWordWrap(True)
         self.lbl_pump_estimate.setTextFormat(Qt.RichText)
         self.lbl_pump_estimate.setStyleSheet("font-size:12px;")
-        layout.addWidget(self.lbl_pump_estimate)
+        water_layout.addWidget(self.lbl_pump_estimate)
+        self._build_gear_pump_page(layout)
         self.lbl_pump_info = QLabel(); self.lbl_pump_info.setWordWrap(True)
         self.lbl_pump_info.setStyleSheet("color:#aab2bd;font-size:12px;")
         layout.addWidget(self.lbl_pump_info)
         layout.addStretch()
         self.btn_pump_ok = QPushButton("✔ Create")
-        self.btn_pump_ok.clicked.connect(self._confirm_pump)
-        cancel = QPushButton("Cancel"); cancel.clicked.connect(self._cancel_pump)
+        self.btn_pump_ok.clicked.connect(self._confirm_pump_tool)
+        cancel = QPushButton("Cancel"); cancel.clicked.connect(self._cancel_pump_tool)
         layout.addLayout(_right_aligned_buttons([self.btn_pump_ok, cancel], 2))
         scroll = QScrollArea()                  # the panel is tall: it scrolls on small screens
         scroll.setWidgetResizable(True)
@@ -47373,52 +47323,329 @@ class MainWindow(QMainWindow):
                  "Motion: Spring ▾ → Electromagnet; Thermal: Heat from the coils")
 
     def _create_gear_pump(self, _checked=False):
-        """Gear pump tool: housing, lid, two gears and two shafts as parts at the origin (gear
-        axes along +Z). Each carries the pump's data ("gear_pump"); Thermal offers its curve as
-        the pump of a Coolant channel."""
-        if self._busy():
-            return
-        dialog = GearPumpDialog(self, getattr(self, "_last_gear_pump", None))
-        if dialog.exec_() != QDialog.Accepted:
-            return
-        parameters = dialog.parameters()
+        """Gear pump: the Pump tool with its type set to a gear pump."""
+        if self._pump_preview is None and self._gear_pump_preview is None:
+            self.cb_pump_kind.blockSignals(True)
+            self.cb_pump_kind.setCurrentIndex(max(0, self.cb_pump_kind.findData("gear")))
+            self.cb_pump_kind.blockSignals(False)
+        self._create_pump()
+
+    # -- Pump tool, gear pump type: two spur gears in a housing with lid and shafts -------
+    GEAR_PUMP_COLORS = {"housing": (0.55, 0.60, 0.68), "lid": (0.62, 0.67, 0.75),
+                        "drive gear": (0.85, 0.65, 0.25), "idler gear": (0.80, 0.72, 0.35),
+                        "drive shaft": (0.75, 0.77, 0.80), "idler shaft": (0.75, 0.77, 0.80)}
+
+    def _build_gear_pump_page(self, layout):
+        """The gear pump's fields in the Pump panel (shown for the type 'Gear pump')."""
+        self._gear_pump_preview = None
+        self._gear_pump_timer = QTimer(self); self._gear_pump_timer.setSingleShot(True)
+        self._gear_pump_timer.setInterval(250)
+        self._gear_pump_timer.timeout.connect(self._update_gear_pump_preview)
+        page = QWidget()
+        page_layout = QVBoxLayout(page)
+        page_layout.setContentsMargins(0, 0, 0, 0); page_layout.setSpacing(6)
+        form = CompactFormLayout()
+        form.setContentsMargins(0, 0, 0, 0); form.setHorizontalSpacing(8)
+        form.setVerticalSpacing(4); form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        form.setColumnStretch(0, 1); form.setColumnStretch(1, 0)
+        page_layout.addLayout(form)
+        p = gear_pump_parameters(None)
+        self._gear_pump_spins = {}
+
+        def header(title):
+            label = QLabel(f"<b>{title}</b>")
+            label.setContentsMargins(0, 6, 0, 0)
+            form.addRow(label)
+
+        def spin(key, low, high, suffix, step, decimals=2, tip=None):
+            box = QDoubleSpinBox()
+            box.setRange(low, high); box.setDecimals(decimals); box.setSingleStep(step)
+            box.setSuffix(suffix); box.setValue(p[key]); box.setKeyboardTracking(False)
+            if tip:
+                box.setToolTip(tip)
+            box.valueChanged.connect(self._queue_gear_pump_preview)
+            self._gear_pump_spins[key] = box
+            return box
+        self.sp_gear_pump_teeth = QSpinBox()
+        self.sp_gear_pump_teeth.setRange(8, 60); self.sp_gear_pump_teeth.setValue(int(p["teeth"]))
+        self.sp_gear_pump_teeth.setKeyboardTracking(False)
+        self.sp_gear_pump_teeth.valueChanged.connect(self._queue_gear_pump_preview)
+        self.cb_gear_pump_liquid = QComboBox()
+        for key, item in GEAR_PUMP_LIQUIDS.items():
+            self.cb_gear_pump_liquid.addItem(item[0], key)
+        self.cb_gear_pump_liquid.setCurrentIndex(max(0, self.cb_gear_pump_liquid.findData(p["liquid"])))
+        self.cb_gear_pump_liquid.currentIndexChanged.connect(self._queue_gear_pump_preview)
+        header("Gears")
+        form.addRow("Module:", spin("module", 0.3, 20.0, " mm", 0.25))
+        form.addRow("Teeth (each gear):", self.sp_gear_pump_teeth)
+        form.addRow("Gear width:", spin("width", 1.0, 500.0, " mm", 1.0))
+        form.addRow("Pressure angle:", spin("pressure_angle", 14.5, 30.0, " °", 0.5, 1))
+        form.addRow("Backlash:", spin("backlash", 0.0, 0.3, " module", 0.01, 3,
+                                      tip="Play between the teeth of the two gears, in modules"))
+        header("Housing")
+        form.addRow("Tip clearance:", spin("tip_clearance", 0.005, 2.0, " mm", 0.01, 3,
+                                           tip="Between the tooth tips and the housing bore. "
+                                               "The leak grows with its cube."))
+        form.addRow("Side clearance:", spin("side_clearance", 0.005, 2.0, " mm", 0.01, 3,
+                                            tip="Between a gear face and the floor or lid, on each side. "
+                                                "The leak grows with its cube."))
+        form.addRow("Wall:", spin("wall", 1.0, 100.0, " mm", 0.5, tip="Housing wall, floor and lid"))
+        form.addRow("Ports Ø:", spin("port_d", 1.0, 200.0, " mm", 1.0,
+                                     tip="Suction (−Y) and pressure (+Y) port"))
+        form.addRow("Shafts Ø:", spin("shaft_d", 1.0, 100.0, " mm", 0.5))
+        form.addRow("Lid screws:", spin("screw_d", 0.0, 12.0, " mm", 0.5, 1,
+                                        tip="Nominal thread of the eight lid screws; 0 = no holes"))
+        self.chk_gear_pump_separate = QCheckBox("Place parts side by side")
+        _style_checkbox_like_explorer(self.chk_gear_pump_separate)
+        self.chk_gear_pump_separate.setChecked(True)
+        self.chk_gear_pump_separate.setToolTip("Housing, lid, both gears and both shafts are laid out next to "
+                                               "each other on the XY plane, each standing on it (to look at "
+                                               "or print). Off: placed as assembled, the lid see-through.")
+        self.chk_gear_pump_separate.toggled.connect(self._queue_gear_pump_preview)
+        form.addRow("", self.chk_gear_pump_separate)
+        header("Working point")
+        form.addRow("Speed:", spin("speed", 1.0, 20000.0, " rpm", 100.0, 0))
+        form.addRow("Pressure:", spin("pressure", 0.0, 400.0, " bar", 0.5, 2,
+                                      tip="Pressure rise from the suction to the pressure port"))
+        form.addRow("Liquid:", self.cb_gear_pump_liquid)
+        self.gear_pump_curve = GearPumpCurve()
+        self.gear_pump_curve.setToolTip("Flow against the pressure at the speed, with the working point")
+        page_layout.addWidget(self.gear_pump_curve)
+        self.lbl_gear_pump_info = QLabel()
+        self.lbl_gear_pump_info.setTextFormat(Qt.PlainText)
+        self.lbl_gear_pump_info.setWordWrap(True)
+        self.lbl_gear_pump_info.setStyleSheet("font-size:12px;")
+        page_layout.addWidget(self.lbl_gear_pump_info)
+        note = QLabel("The flow is the displacement × the speed, less a laminar leak through the "
+                      "clearances: an estimate, typically within 10–20 %. Its curve can drive a Coolant "
+                      "channel in a Thermal study.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color:#aab2bd;font-size:12px;")
+        page_layout.addWidget(note)
+        page.hide()
+        layout.addWidget(page)
+        self._pump_gear_page = page
+
+    def _pump_kind(self):
+        return self.cb_pump_kind.currentData() or "water"
+
+    def _show_pump_kind(self, kind):
+        water = kind != "gear"
+        self._pump_water_page.setVisible(water)
+        self._pump_gear_page.setVisible(not water)
+        self.lbl_pump_title.setText("<b>Water Pump</b>" if water else "<b>Gear Pump</b>")
+        self.lbl_pump_info.setText("")
+
+    def _pump_kind_changed(self, *_):
+        """Another type chosen while the tool runs: the preview of the other type goes."""
+        kind = self._pump_kind()
+        self._show_pump_kind(kind)
+        if kind == "gear" and self._pump_preview is not None and self._pump_preview.get("edit") is None:
+            selected = self._pump_preview["selected"]
+            self._discard_water_pump_preview()
+            self._begin_gear_pump_preview(selected)
+        elif kind == "water" and self._gear_pump_preview is not None and \
+                self._gear_pump_preview.get("edit") is None:
+            selected = self._gear_pump_preview["selected"]
+            self._discard_gear_pump_preview()
+            self._begin_water_pump_preview(selected)
+        self.view3d.update()
+
+    def _gear_pump_parameters_from_controls(self):
+        data = {key: box.value() for key, box in self._gear_pump_spins.items()}
+        data.update(teeth=self.sp_gear_pump_teeth.value(), liquid=self.cb_gear_pump_liquid.currentData())
+        return gear_pump_parameters(data)
+
+    def _gear_pump_controls_from_parameters(self, parameters):
+        p = gear_pump_parameters(parameters)
+        boxes = list(self._gear_pump_spins.values()) + [self.sp_gear_pump_teeth, self.cb_gear_pump_liquid]
+        for box in boxes:
+            box.blockSignals(True)
         try:
-            data = gear_pump_data(parameters)
-            meshes = gear_pump_meshes(parameters)
-        except Exception as ex:                       # (manifold3d missing or failing)
-            QMessageBox.critical(self, "Gear pump", f"The gear pump could not be built:\n{ex}")
+            for key, box in self._gear_pump_spins.items():
+                box.setValue(float(p[key]))
+            self.sp_gear_pump_teeth.setValue(int(p["teeth"]))
+            self.cb_gear_pump_liquid.setCurrentIndex(max(0, self.cb_gear_pump_liquid.findData(p["liquid"])))
+        finally:
+            for box in boxes:
+                box.blockSignals(False)
+
+    def _queue_gear_pump_preview(self, *_):
+        if getattr(self, "_gear_pump_preview", None) is not None:
+            self._gear_pump_timer.start()
+
+    def _begin_gear_pump_preview(self, selected, edit=None):
+        """Preview parts of a new gear pump (or of the edited one, whose parts are hidden meanwhile)."""
+        if edit is None and getattr(self, "_last_gear_pump", None):
+            self._gear_pump_controls_from_parameters(self._last_gear_pump)
+        self._gear_pump_preview = {"entries": {}, "selected": selected, "edit": edit, "key": None,
+                                   "meshes": None}
+        self.btn_pump_ok.setText("✔ Apply" if edit is not None else "✔ Create")
+        self._update_gear_pump_preview()
+
+    def _update_gear_pump_preview(self, *_):
+        preview = self._gear_pump_preview
+        if preview is None:
             return
+        self._gear_pump_timer.stop()
+        try:
+            parameters = self._gear_pump_parameters_from_controls()
+            design = gear_pump_design(parameters)
+            # speed, pressure and liquid change the curve, not the parts
+            key = tuple(sorted((k, v) for k, v in parameters.items() if k not in ("speed", "pressure", "liquid")))
+            if preview["key"] != key:
+                preview["meshes"], preview["key"] = gear_pump_meshes(parameters), key
+        except Exception as ex:                       # (bad values, or manifold3d missing / failing)
+            self.lbl_gear_pump_info.setText(f"⚠ Preview unavailable: {ex}")
+            self.gear_pump_curve.set_curve(None)
+            self.btn_pump_ok.setEnabled(False)
+            for entry in preview["entries"].values():
+                entry["visible"] = False
+            self.view3d.update()
+            return
+        self.btn_pump_ok.setEnabled(True)
+        point = design["point"]
+        self.gear_pump_curve.set_curve(design["curve"], (point["pressure"], point["flow_lpm"]))
+        self.lbl_gear_pump_info.setText("\n".join(gear_pump_text(design) + [""] +
+                                                  [f"⚠ {text}" for text in design["warnings"]]).rstrip())
+        separate = self.chk_gear_pump_separate.isChecked()
+        placed = gear_pump_layout(preview["meshes"], separate)
+        for role in GEAR_PUMP_ROLES:
+            vertices, triangles = placed[role]
+            entry = preview["entries"].get(role)
+            if entry is None:
+                entry = {"type": "imported", "name": f"Gear pump {role} preview", "tree_item": None,
+                         "parent": None, "color": self.GEAR_PUMP_COLORS[role],
+                         "position": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0], "mesh_faces": [],
+                         "source_format": "gear_pump", "fixed_position": False,
+                         "material": "Steel" if "shaft" in role or "gear" in role else "Aluminium",
+                         "preview": True}
+                self.state["objects"].append(entry)
+                preview["entries"][role] = entry
+            entry.update(mesh_vertices=vertices, triangles=triangles, faces=_mesh_face_records([], triangles),
+                         solid=(list(vertices), triangles), visible=True,
+                         opacity=0.45 if role == "lid" and not separate else 1.0)
+            self._cache_normals(entry)
+        self.view3d.update()
+
+    def _discard_gear_pump_preview(self):
+        preview = self._gear_pump_preview
+        self._gear_pump_timer.stop()
+        if preview is None:
+            return
+        temporary = list(preview["entries"].values())
+        for entry in temporary:
+            self.view3d.release_buffers(entry)
+        self.state["objects"][:] = [e for e in self.state["objects"] if not any(e is t for t in temporary)]
+        edit = preview.get("edit")
+        if edit is not None:
+            for member in edit["members"].values():
+                member["visible"] = edit["visible"].get(id(member), True)
+        self._gear_pump_preview = None
+
+    def _confirm_gear_pump(self):
+        preview = self._gear_pump_preview
+        if preview is None or not self.btn_pump_ok.isEnabled():
+            return
+        self._update_gear_pump_preview()                     # (a change may still be queued)
+        if not self.btn_pump_ok.isEnabled():
+            return
+        parameters = self._gear_pump_parameters_from_controls()
+        data = gear_pump_data(parameters)
+        separate = self.chk_gear_pump_separate.isChecked()
         self._last_gear_pump = parameters
+        edit = preview.get("edit")
+        if edit is not None:
+            name = edit["set"]
+            placed = gear_pump_layout(preview["meshes"], separate)
+            for role, member in edit["members"].items():
+                vertices, triangles = placed[role]
+                self.view3d.release_buffers(member)
+                member.update(mesh_vertices=vertices, triangles=triangles,
+                              faces=_mesh_face_records([], triangles), solid=(list(vertices), triangles),
+                              position=[0.0, 0.0, 0.0], rotation=[0.0, 0.0, 0.0],
+                              gear_pump=dict(data, role=role, set=name, side_by_side=separate))
+                if role == "lid":
+                    member["opacity"] = 1.0 if separate else 0.45
+                self._cache_normals(member)
+            self._discard_gear_pump_preview()
+            self._dock_pump.hide()
+            self.btn_pump_ok.setText("✔ Create")
+            self._rebuild_tree(); self._mark_dirty(); self.view3d.update()
+            self._st(f"Updated {name}: {data['flow_lpm']:.3g} L/min at {data['speed']:g} rpm and "
+                     f"{data['pressure']:g} bar, {data['power_w']:.3g} W")
+            return
         names = {o["name"] for o in self.state["objects"]}
         number = 1
         while any(f"Gear pump {number} {role}" in names for role in GEAR_PUMP_ROLES):
             number += 1
-        colors = {"housing": (0.55, 0.60, 0.68), "lid": (0.62, 0.67, 0.75),
-                  "drive gear": (0.85, 0.65, 0.25), "idler gear": (0.80, 0.72, 0.35),
-                  "drive shaft": (0.75, 0.77, 0.80), "idler shaft": (0.75, 0.77, 0.80)}
         first = None
         for role in GEAR_PUMP_ROLES:
-            vertices, triangles = meshes[role]
-            entry = {
-                "type": "imported", "name": f"Gear pump {number} {role}", "tree_item": None, "parent": None,
-                "visible": True, "opacity": 0.45 if role == "lid" else 1.0, "color": colors[role],
-                "position": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0],
-                "mesh_vertices": vertices, "triangles": triangles,
-                "faces": _mesh_face_records([], triangles),
-                "mesh_faces": [], "source_format": "gear_pump", "fixed_position": False,
-                "solid": (list(vertices), triangles),
-                "material": "Steel" if "shaft" in role or "gear" in role else "Aluminium",
-                "gear_pump": dict(data, role=role, set=f"Gear pump {number}"),
-            }
-            self._cache_normals(entry)
-            self.state["objects"].append(entry)
+            entry = preview["entries"][role]
+            entry.pop("preview", None)
+            entry["name"] = f"Gear pump {number} {role}"
+            entry["visible"] = True
+            entry["gear_pump"] = dict(data, role=role, set=f"Gear pump {number}", side_by_side=separate)
             first = first or entry
+        self._gear_pump_preview = None
+        self._dock_pump.hide()
         self.state["selected"] = first
-        self._rebuild_tree()
-        self._mark_dirty()
-        self.view3d.update()
+        self._rebuild_tree(); self._mark_dirty(); self._fit_all()
         self._st(f"Gear pump {number}: {data['flow_lpm']:.3g} L/min at {data['speed']:g} rpm and "
                  f"{data['pressure']:g} bar, {data['power_w']:.3g} W · Thermal: pump of a Coolant channel")
+
+    def _cancel_gear_pump(self):
+        preview = self._gear_pump_preview
+        self._dock_pump.hide()
+        self.btn_pump_ok.setText("✔ Create")
+        if preview is None:
+            return
+        editing = preview.get("edit") is not None
+        self.state["selected"] = preview["selected"]
+        self._discard_gear_pump_preview()
+        self.view3d.update()
+        self._st("Gear pump editing cancelled" if editing else "Gear pump generation cancelled")
+
+    def _open_gear_pump_editor(self, entry):
+        """Re-edit a gear pump of the Pump tool: all six parts of its set are rebuilt together."""
+        data = entry.get("gear_pump") or {}
+        name = data.get("set")
+        members = {e["gear_pump"].get("role"): e for e in self.state["objects"]
+                   if e.get("type") == "imported" and isinstance(e.get("gear_pump"), dict)
+                   and not e.get("preview") and (e is entry or (name and e["gear_pump"].get("set") == name))}
+        if any(role not in members for role in GEAR_PUMP_ROLES):
+            self._st("This gear pump is missing some of its parts: insert a new one with the Pump tool")
+            return
+        if self._busy():
+            return
+        self._set_measure_mode(False)
+        self.cb_pump_kind.blockSignals(True)
+        self.cb_pump_kind.setCurrentIndex(max(0, self.cb_pump_kind.findData("gear")))
+        self.cb_pump_kind.blockSignals(False)
+        self.cb_pump_kind.setEnabled(False)
+        self._show_pump_kind("gear")
+        self._gear_pump_controls_from_parameters(data)
+        self.chk_gear_pump_separate.blockSignals(True)
+        self.chk_gear_pump_separate.setChecked(bool(data.get("side_by_side", False)))
+        self.chk_gear_pump_separate.blockSignals(False)
+        edit = {"set": name or entry["name"], "members": members,
+                "visible": {id(m): m.get("visible", True) for m in members.values()}}
+        for member in members.values():
+            member["visible"] = False
+        self._begin_gear_pump_preview(self.state.get("selected"), edit)
+        self._show_compact_dock(self._dock_pump)
+
+    def _confirm_pump_tool(self):
+        if self._gear_pump_preview is not None:
+            self._confirm_gear_pump()
+        else:
+            self._confirm_pump()
+
+    def _cancel_pump_tool(self):
+        if self._gear_pump_preview is not None:
+            self._cancel_gear_pump()
+        else:
+            self._cancel_pump()
 
     def _create_fan(self, _checked=False):
         """Fan tool: the rotor (and the frame of an axial fan) as parts at the origin, the axis of
@@ -47707,19 +47934,43 @@ class MainWindow(QMainWindow):
         return {"role": role, "sketch": sketch_entry, "entry": entry, "new": True}
 
     def _create_pump(self, _checked=False):
-        if self._pump_preview is not None:
+        """Pump tool: a centrifugal water pump or a gear pump (Type at the top of the panel)."""
+        if self._pump_preview is not None or self._gear_pump_preview is not None:
             self._show_compact_dock(self._dock_pump); return
         if self._busy():
             return
         self._set_measure_mode(False)
+        self.cb_pump_kind.setEnabled(True)
+        kind = self._pump_kind()
+        self._show_pump_kind(kind)
+        if kind == "gear":
+            self._begin_gear_pump_preview(self.state.get("selected"))
+            self._show_compact_dock(self._dock_pump)
+        else:
+            self._begin_water_pump_preview(self.state.get("selected"))
+
+    def _begin_water_pump_preview(self, selected):
         parts = [self._new_pump_preview_part(role) for role in PUMP_ROLES]
-        self._pump_preview = {"parts": parts, "selected": self.state.get("selected"), "edit": None}
+        self._pump_preview = {"parts": parts, "selected": selected, "edit": None}
         self.btn_pump_ok.setText("✔ Create")
         self.chk_pump_separate.blockSignals(True)
         self.chk_pump_separate.setChecked(self._pump_new_separate)     # not the last edited pump's
         self.chk_pump_separate.blockSignals(False)
         self._show_compact_dock(self._dock_pump)
         self._update_pump_preview()
+
+    def _discard_water_pump_preview(self):
+        """Drop the temporary parts of a new water pump (the type was switched)."""
+        preview = self._pump_preview
+        self._pump_timer.stop()
+        if preview is None:
+            return
+        temporary = [item for part in preview["parts"] if part.get("new")
+                     for item in (part["sketch"], part["entry"])]
+        self.state["objects"][:] = [e for e in self.state["objects"]
+                                     if not any(e is t for t in temporary)]
+        self._pump_preview = None
+        self.lbl_pump_info.setText("")
 
     def _open_pump_editor(self, entry):
         """Re-edit a generated pump: housing, lid, impeller (and motor mount) of the same group
@@ -47746,6 +47997,11 @@ class MainWindow(QMainWindow):
             if all(part["role"] != role for part in parts) and by_role.get(role) is None:
                 parts.append(self._new_pump_preview_part(role))
         self._pump_controls_from_parameters(parameters)
+        self.cb_pump_kind.blockSignals(True)
+        self.cb_pump_kind.setCurrentIndex(max(0, self.cb_pump_kind.findData("water")))
+        self.cb_pump_kind.blockSignals(False)
+        self.cb_pump_kind.setEnabled(False)
+        self._show_pump_kind("water")
         self._pump_preview = {"parts": parts, "selected": self.state.get("selected"),
                               "edit": {"group": group, "backups": backups}}
         self.btn_pump_ok.setText("✔ Apply")
@@ -52189,6 +52445,9 @@ class MainWindow(QMainWindow):
         if entry["type"] == "imported" and (entry.get("fastener") or {}).get("kind") in FASTENER_SCREWS:
             self._joint_check_entry(entry)
             return
+        if entry["type"] == "imported" and isinstance(entry.get("gear_pump"), dict):
+            self._open_gear_pump_editor(entry)
+            return
         if entry["type"] == "imported":
             self._st("Change an imported model's position in the Properties panel")
             return
@@ -55811,6 +56070,7 @@ class MainWindow(QMainWindow):
         if getattr(self, "_cut_panel_active", False): self._cancel_cut_surface()
         if self._gear_preview is not None: self._cancel_gear()
         if self._pump_preview is not None: self._cancel_pump()
+        if self._gear_pump_preview is not None: self._cancel_gear_pump()
         if self.state["mode"] != MODE_NORMAL: self._cancel_sketch()
         if self._ext_pending is not None: self._cancel_extrude()
         if self._assembly_dialog is not None:
@@ -56151,7 +56411,8 @@ class MainWindow(QMainWindow):
                     try:
                         e["gear_pump"] = dict(gear_pump_data(od["gear_pump"]),
                                               role=od["gear_pump"].get("role", "housing"),
-                                              set=od["gear_pump"].get("set", ""))
+                                              set=od["gear_pump"].get("set", ""),
+                                              side_by_side=bool(od["gear_pump"].get("side_by_side", False)))
                     except ValueError:
                         pass
                 if isinstance(od.get("fastener"), dict):

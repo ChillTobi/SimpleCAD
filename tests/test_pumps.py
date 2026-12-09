@@ -149,5 +149,111 @@ class GearPump(unittest.TestCase):
         self.assertAlmostEqual(q, by_hand, delta=1e-6 * by_hand)
 
 
+class GearPumpLayout(unittest.TestCase):
+    def test_side_by_side(self):
+        """Side by side every part stands on Z = 0, centred on Y, in a row along +X without
+        overlapping; assembled they are exactly as built."""
+        meshes = cad.gear_pump_meshes({})
+        placed = cad.gear_pump_layout(meshes, True)
+        self.assertEqual(list(placed), list(cad.GEAR_PUMP_ROLES))
+        right = None
+        for role in cad.GEAR_PUMP_ROLES:
+            v = np.asarray(placed[role][0])
+            built = np.asarray(meshes[role][0])
+            self.assertAlmostEqual(v[:, 2].min(), 0.0, places=9)
+            self.assertAlmostEqual(v[:, 1].min(), -v[:, 1].max(), places=9)
+            self.assertTrue(np.allclose(np.ptp(v, 0), np.ptp(built, 0)))         # moved, not changed
+            self.assertEqual(placed[role][1], list(meshes[role][1]))
+            if right is not None:
+                self.assertGreaterEqual(v[:, 0].min() - right, 5.0 - 1e-9)
+            right = v[:, 0].max()
+        housing = np.asarray(placed["housing"][0])
+        self.assertAlmostEqual(housing[:, 0].min(), np.asarray(meshes["housing"][0])[:, 0].min(), places=9)
+        assembled = cad.gear_pump_layout(meshes, False)
+        for role in cad.GEAR_PUMP_ROLES:
+            self.assertTrue(np.allclose(assembled[role][0], meshes[role][0]))
+
+
+class PumpToolGearType(unittest.TestCase):
+    """The gear pump as a type of the Pump tool: preview, switching, create, edit and cancel."""
+
+    @classmethod
+    def setUpClass(cls):
+        from PyQt5.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+        cls.window = cad.MainWindow()
+
+    def previews(self):
+        return [o for o in self.window.state["objects"] if o.get("preview")]
+
+    def test_switch_create_edit_cancel(self):
+        w = self.window
+        w.cb_pump_kind.setCurrentIndex(w.cb_pump_kind.findData("water"))   # (the last type stays chosen)
+        w._create_pump()
+        self.assertIsNotNone(w._pump_preview)                       # a water pump to start with
+        w.cb_pump_kind.setCurrentIndex(w.cb_pump_kind.findData("gear"))
+        self.assertIsNone(w._pump_preview)                          # its preview parts are gone
+        self.assertEqual(sorted(w._gear_pump_preview["entries"]), sorted(cad.GEAR_PUMP_ROLES))
+        self.assertEqual(len(self.previews()), 6)
+        self.assertIn("Displacement", w.lbl_gear_pump_info.text())
+        # a changed value rebuilds the preview; side by side they stand apart on the bed
+        w.chk_gear_pump_separate.setChecked(True)
+        w._gear_pump_spins["width"].setValue(20.0)
+        w._update_gear_pump_preview()
+        gear = np.asarray(w._gear_pump_preview["entries"]["drive gear"]["mesh_vertices"])
+        self.assertAlmostEqual(np.ptp(gear[:, 2]), 20.0, places=6)
+        self.assertAlmostEqual(gear[:, 2].min(), 0.0, places=9)
+        w.chk_gear_pump_separate.setChecked(False)
+        w._update_gear_pump_preview()
+        self.assertEqual(w._gear_pump_preview["entries"]["lid"]["opacity"], 0.45)
+        w.chk_gear_pump_separate.setChecked(True)
+        w._confirm_pump_tool()
+        parts = [o for o in w.state["objects"] if o.get("gear_pump")]
+        self.assertEqual(len(parts) % 6, 0)
+        parts = parts[-6:]
+        self.assertEqual([o["name"].split(" ", 3)[-1] for o in parts], list(cad.GEAR_PUMP_ROLES))
+        self.assertEqual(self.previews(), [])
+        self.assertTrue(all(o["gear_pump"]["side_by_side"] and o["gear_pump"]["width"] == 20.0 for o in parts))
+        # Thermal finds it as a pump
+        self.assertIn(parts[0]["gear_pump"]["set"], sim.project_pumps(w.state["objects"]))
+        # edit: all six rebuilt together, the type cannot change meanwhile
+        lid = parts[1]
+        w._open_gear_pump_editor(lid)
+        self.assertFalse(w.cb_pump_kind.isEnabled())
+        self.assertTrue(all(not o["visible"] for o in parts))
+        self.assertEqual(w._gear_pump_spins["width"].value(), 20.0)
+        w.sp_gear_pump_teeth.setValue(14)
+        w._confirm_pump_tool()
+        self.assertTrue(all(o["gear_pump"]["teeth"] == 14 and o["visible"] for o in parts))
+        self.assertEqual(len([o for o in w.state["objects"] if o.get("gear_pump")]) % 6, 0)
+        # cancelling an edit leaves the parts as they were
+        before = [list(map(tuple, o["mesh_vertices"][:3])) for o in parts]
+        w._open_gear_pump_editor(lid)
+        w.sp_gear_pump_teeth.setValue(10)
+        w._update_gear_pump_preview()
+        w._cancel_pump_tool()
+        self.assertEqual([list(map(tuple, o["mesh_vertices"][:3])) for o in parts], before)
+        self.assertTrue(all(o["gear_pump"]["teeth"] == 14 and o["visible"] for o in parts))
+        self.assertEqual(self.previews(), [])
+        # the type is free again for a new pump; back to the water pump and cancel
+        w._create_pump()
+        self.assertTrue(w.cb_pump_kind.isEnabled())
+        self.assertIsNotNone(w._gear_pump_preview)
+        w.cb_pump_kind.setCurrentIndex(w.cb_pump_kind.findData("water"))
+        self.assertIsNone(w._gear_pump_preview)
+        self.assertIsNotNone(w._pump_preview)
+        w._cancel_pump_tool()
+        self.assertEqual(self.previews(), [])
+
+    def test_saved_with_its_layout(self):
+        w = self.window
+        w._create_gear_pump()
+        self.assertEqual(w._pump_kind(), "gear")
+        w.chk_gear_pump_separate.setChecked(False)
+        w._confirm_pump_tool()
+        part = [o for o in w.state["objects"] if o.get("gear_pump")][-1]
+        self.assertFalse(part["gear_pump"]["side_by_side"])
+
+
 if __name__ == "__main__":
     unittest.main()

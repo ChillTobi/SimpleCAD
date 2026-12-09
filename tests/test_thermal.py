@@ -1067,7 +1067,7 @@ EXPECTED = {            # °C of the hottest body (packages: of the junction)
     "cfd_source_on_plastic": 141.3,
     "cfd_plate_5ms": 35.3,
     "cfd_block_fan": 42.8,
-    "cfd_block_fan_curve": 41.0,
+    "cfd_block_fan_curve": 39.8,     # 9e: the fan jump adds the dynamic pressure through the fan, more flow
 }
 
 if __name__ == "__main__":

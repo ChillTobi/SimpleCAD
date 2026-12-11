@@ -5003,6 +5003,116 @@ def _column_flow(rise, area, width, depth, mean_k):
         np.sqrt(GRAVITY * np.minimum(depth, 0.5 * width) * np.maximum(rise, 0.0) / mean_k)
 
 
+# Conduction: a part in the warm air that rises from another part below it (see _rising_air).
+# Fitted to the Airflow solver with a passive plate or cube 5 to 100 mm above a heated one:
+# the same size, smaller, wider, and shifted sideways. Its temperature rise as a share of the
+# rise of the heated part comes out within 0.09 of Airflow (0.15 to 0.54 there); without the
+# rising air it read 0.01 to 0.03
+PLUME_SHARE = 0.6             # how much warmer the air right above a warm surface is, as a share
+#                               of the temperature rise of that surface
+PLUME_REACH = 0.085           # m: it falls as 1 / √(1 + height / PLUME_REACH) above the surface,
+PLUME_FAR = 4.0               # and as 1 / height beyond this many widths of the part (beyond
+#                               what was compared with Airflow: the rising air thins out)
+PLUME_NECK = 0.25             # the rising air draws together: the margin it leaves inside the
+#                               outline of the part, per height,
+PLUME_CORE = 0.5              # at most this share of the half width of the part
+PLUME_SPREAD = 0.025          # m: along the part it hits, the warm air fades by e over this length
+PLUME_WAKE = 0.2              # what is left of it on top of that part, in its lee
+PLUME_DRAFT = 0.9             # the rising air also cools better: how much of the warming a face as
+#                               warm as the part below makes up for (see solve_thermal)
+
+
+def _rising_air(owner, air_index, group, cells, direction, h):
+    """The exposed faces that stand in the warm air rising from another part, for the
+    Conduction solver (which solves no air flow): (faces, share, source cells). `faces`:
+    indices of these faces; `share`: how much warmer than the surroundings the air at each
+    of them is, as a share of the temperature rise of the surface it comes from; `source
+    cells`: (I, J, K) of the cell of that surface, per face.
+    A face is hit where it looks down or sideways and the first part below the air in front of
+    it belongs to another group of touching bodies (the air around a group is in the
+    correlations of its own faces already), at a place inside the outline of that group that
+    the rising air has not left yet (see PLUME_NECK): a plate above a heater, a small part in
+    the air above a large one. From the faces that are hit the warm air spreads along the
+    part, by the share of the rising air that the part catches; nothing reaches a part beside
+    or below the warm one. How warm the air is depends on the temperature of the part below,
+    so the caller multiplies the share by it.
+    `owner`: the cell grid (-1 = outside air, `air_index` = enclosed air), `group`: the group
+    of every body, `cells`: (I, J, K) of the solid cell of every exposed face, `direction`:
+    2 · axis + (1 for the + side) of every face, `h`: cell size in m."""
+    _sp, _spla, ndi, cKDTree = _scipy()
+    nx, ny, _nz = owner.shape
+    empty = np.zeros(0, np.int64)
+    nothing = (empty, np.zeros(0), (empty, empty, empty))
+    # level of the first part below every cell, with nothing but outside air in between
+    below = np.full(owner.shape, -1, np.int32)
+    last = np.full((nx, ny), -1, np.int32)
+    for k in range(owner.shape[2]):
+        below[:, :, k] = last
+        layer = owner[:, :, k]
+        last = np.where(layer < 0, last, np.where(layer == air_index, -1, k)).astype(np.int32)
+    I, J, K = cells
+    body = owner[I, J, K].astype(np.int64)
+    step = np.array([[-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1]])[direction]
+    ai, aj, ak = I + step[:, 0], J + step[:, 1], K + step[:, 2]
+    front = np.nonzero((direction != 5) & (body != air_index) & (ai >= 0) & (ai < nx) &
+                       (aj >= 0) & (aj < ny) & (ak >= 0))[0]
+    level = below[ai[front], aj[front], ak[front]]
+    front, level = front[level >= 0], level[level >= 0]
+    group = np.asarray(group)
+    face_group = np.append(group, -1)[body]
+    source_group = group[owner[ai[front], aj[front], level]]
+    foreign = source_group != face_group[front]
+    hit, level, source_group = front[foreign], level[foreign], source_group[foreign]
+    if not len(hit):
+        return nothing
+    height = (ak[hit] - level - np.where(direction[hit] == 4, 0.0, 0.5)) * h
+    # the rising air has drawn together: how far inside the outline of its group the source lies
+    group_grid = np.r_[group, -2, -1].astype(np.int32)[owner]
+    inside = np.zeros(len(hit))
+    outline = {}
+    for g in np.unique(source_group):
+        outline[g] = ndi.distance_transform_edt(np.pad((group_grid == g).any(axis=2), 1))[1:-1, 1:-1] * h
+        chosen = source_group == g
+        inside[chosen] = outline[g][ai[hit][chosen], aj[hit][chosen]]
+    widest = np.zeros(len(hit))
+    for g in np.unique(source_group):
+        widest[source_group == g] = outline[g].max()
+    margin = np.minimum(PLUME_NECK * height, PLUME_CORE * widest)
+    reached = inside - 0.5 * h >= margin
+    hit, level, source_group, height, margin = (a[reached] for a in (hit, level, source_group, height, margin))
+    if not len(hit):
+        return nothing
+    widest = widest[reached]
+    hit_share = PLUME_SHARE / np.sqrt(1.0 + height / PLUME_REACH) * \
+        np.minimum(1.0, PLUME_FAR * 2.0 * widest / np.maximum(height, 1e-30))
+    faces, share, source = [hit], [hit_share], [np.arange(len(hit))]
+    # the other faces of the parts that are hit: the warm air spreads along them, by the share
+    # of the rising air that the part catches (the faces looking down that are hit, of the
+    # outline the rising air still fills at that height)
+    centre = (np.stack([I, J, K], axis=1) + 0.5 + 0.5 * step) * h
+    is_hit = np.zeros(len(direction), bool)
+    is_hit[hit] = True
+    hit_group = face_group[hit]
+    for g in np.unique(hit_group):
+        mine = np.nonzero(hit_group == g)[0]
+        caught = np.ones(len(mine))
+        for s in np.unique(source_group[mine]):
+            chosen = source_group[mine] == s
+            down = chosen & (direction[hit[mine]] == 4)
+            filled = (outline[s] - 0.5 * h >= np.mean(margin[mine][chosen])).sum()
+            caught[chosen] = min(1.0, down.sum() / max(float(filled), 1.0))
+        others = np.nonzero((face_group == g) & ~is_hit)[0]
+        if not len(others):
+            continue
+        distance, nearest = cKDTree(centre[hit[mine]]).query(centre[others])
+        left = hit_share[mine[nearest]] * caught[nearest] * np.exp(-distance / PLUME_SPREAD) * \
+            np.where(direction[others] == 5, PLUME_WAKE, 1.0)
+        keep = left > 0.01
+        faces.append(others[keep]); share.append(left[keep]); source.append(mine[nearest[keep]])
+    source = np.concatenate(source)
+    return np.concatenate(faces), np.concatenate(share), (ai[hit][source], aj[hit][source], level[source])
+
+
 def _voxel_owner(bodies, settings, step, messages):
     """Voxelise the bodies on one grid: {"owner" (int16 grid: body index, -1 = outside air,
     len(bodies) = enclosed air), "h_mm", "origin", "shape", "air_index", "cavity_cells",
@@ -6313,6 +6423,22 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
         share = 1.0 - (1.0 - TOP_SHARE) * covered * np.clip(below / np.maximum(above, 1e-9), 0.0, 1.0)
         return np.where(orientation == 1, share[group_index], 1.0)
 
+    # parts in the warm air that rises from another part: see _rising_air
+    plume_faces = np.zeros(0, np.int64)
+    if settings["convection"] != "fixed" and len(set(group_of)) > 1:
+        plume_faces, plume_share, plume_cells = _rising_air(
+            owner, air_index, group_of, (I[face_element], J[face_element], K[face_element]), face_dir, h)
+        element_at = np.full(shape, -1, np.int32)
+        element_at[I, J, K] = np.arange(n_elements)
+        gives_heat = np.zeros(n_elements, bool)           # no air rises from a covered surface
+        gives_heat[face_element[in_air & (face_dir == 5)]] = True
+        free = in_air[plume_faces] & ~own_convection[plume_faces] & gives_heat[element_at[plume_cells]]
+        plume_faces, plume_share = plume_faces[free], plume_share[free]
+        plume_cells = tuple(c[free] for c in plume_cells)
+        plume_nodes = conn[element_at[plume_cells]]
+        plume_from = owner[plume_cells]                   # the body the air rises from
+        del element_at, plume_cells, gives_heat
+
     def face_coefficients(T):
         """(convection h, radiation h) per exposed face for the nodal temperatures T."""
         face_t = T[face_nodes].mean(1)
@@ -6329,6 +6455,17 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                 convection[in_channel] *= _channel_factor(
                     rise[face_body[in_channel]], face_gap[in_channel], air_length[in_channel],
                     rise[face_facing[in_channel]] / rise[face_body[in_channel]])
+            if len(plume_faces):
+                # warmer air, but air that moves: a face as warm as the surface the air comes
+                # from loses nearly as much as in still air (of two heated plates 20 mm above
+                # each other the upper one reads 4 K warmer in the Airflow solver), a passive
+                # part takes the temperature of the air. A warm part above a cold one keeps
+                # its own coefficients: no air rises from below
+                below = np.maximum(T[plume_nodes].mean(1) - ambient, 0.0)
+                warmer = plume_share * below
+                face_ambient[plume_faces] = ambient + warmer
+                convection[plume_faces] /= 1.0 - PLUME_DRAFT * warmer / np.maximum(
+                    np.maximum(face_t[plume_faces] - ambient, below), 1e-9)
         if len(column_faces):              # the air below an opening in the top of a housing
             warmer = np.bincount(column_of, face_t[column_faces] - ambient, len(column_cells)) / column_cells
             convection[column_faces] = (
@@ -6844,6 +6981,22 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
     scale = max(total_in, abs(q_convection) + abs(q_radiation) + abs(q_liquid) +
                 float(np.abs(reaction).sum()), 1e-9)
     balance_error = (q_out + q_stored - total_in) / scale
+    if len(plume_faces):
+        warmer = plume_share * np.maximum(T[plume_nodes].mean(1) - ambient, 0.0)
+        most = np.zeros(air_index + 1)
+        np.maximum.at(most, face_body[plume_faces], warmer)
+        touched = [int(i) for i in np.argsort(-most) if most[i] >= 1.0]
+        if touched:
+            def below(i):
+                chosen = np.nonzero(face_body[plume_faces] == i)[0]
+                return bodies[int(plume_from[chosen[np.argmax(warmer[chosen])]])]["name"]
+            messages.append(
+                "In the warm air that rises from a part below: " +
+                ", ".join(f"'{bodies[i]['name']}' (up to {most[i]:.0f} K warmer, from '{below(i)}')"
+                          for i in touched[:4]) +
+                (f" and {len(touched) - 4} more" if len(touched) > 4 else "") +
+                ". The air at these parts counts as warmer than the surroundings (an estimate); "
+                "the Airflow solver shows the real flow.")
     if abs(balance_error) > (0.05 if transient else 0.02):
         messages.append(f"⚠ Heat balance off by {balance_error:+.1%}; the result is not converged"
                         + (" (use more time steps)." if transient else "."))

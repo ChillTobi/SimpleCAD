@@ -344,6 +344,88 @@ class Conduction(unittest.TestCase):
         self.assertTrue(any("rises" in message for message in wide["messages"]))
         self.assertTrue(any("openings in the top" in line for line in wide["summary"]))
 
+    def test_part_in_rising_air(self):
+        # a passive aluminium cube 20 mm above one that gives off 5 W stands in its warm air:
+        # the Airflow solver finds it 29 K above the surroundings (115.4 °C below, 54.4 °C
+        # above; a third of the rise of the cube below with 60 000 and with 150 000 cells).
+        # Conduction solves no air flow and read 25.2 °C before it took the rising air along
+        cube = (30, 30, 30)
+        pair = solve([(cube, (0, 0, 0), 5.0, "Aluminium"), (cube, (0, 0, 50), 0.0, "Aluminium")],
+                     "thermal")
+        lower, upper = (body["mean"] for body in pair["bodies"])
+        self.assertAlmostEqual(lower, EXPECTED["fem_rising_air"][0], delta=1.5)
+        self.assertAlmostEqual(upper, EXPECTED["fem_rising_air"][1], delta=1.5)
+        self.assertAlmostEqual((upper - 25.0) / (lower - 25.0), 0.33, delta=0.05)
+        note = [message for message in pair["messages"] if "rises from a part below" in message]
+        self.assertEqual(len(note), 1)
+        self.assertIn("'B1'", note[0])
+        self.assertIn("from 'B0'", note[0])
+        self.assertLess(abs(pair["balance_error"]), 0.01)
+        # the cube below does not notice: no warm air sinks to it (115.7 °C alone)
+        alone = solve([(cube, (0, 0, 0), 5.0, "Aluminium")], "thermal")
+        self.assertAlmostEqual(lower, alone["bodies"][0]["mean"], delta=0.3)
+        # nor does a part beside the warm one (Airflow: 25.8 °C), and a warm part above a cold
+        # one keeps its temperature: its own air counts for it, as before
+        for position in ((40, 0, 0), (0, 0, -50)):
+            other = solve([(cube, (0, 0, 0), 5.0, "Aluminium"), (cube, position, 0.0, "Aluminium")],
+                          "thermal")
+            self.assertLess(other["bodies"][1]["mean"], 27.0)
+            self.assertAlmostEqual(other["bodies"][0]["mean"], lower, delta=0.5)
+            self.assertFalse(any("rises from a part below" in message for message in other["messages"]))
+        # two plates of 60 × 60 × 3 mm, 20 mm apart, 5 W in each: the warmer air and the
+        # better cooling of the upper one nearly cancel (Airflow: 106.1 °C below, 110.1 °C above)
+        plate = (60, 60, 3)
+        both = solve([(plate, (0, 0, 0), 5.0, "Aluminium"), (plate, (0, 0, 23), 5.0, "Aluminium")],
+                     "thermal")
+        self.assertAlmostEqual(both["bodies"][0]["mean"], 106.1, delta=2.0)
+        self.assertAlmostEqual(both["bodies"][1]["mean"], 110.1, delta=2.0)
+
+    def test_faces_in_rising_air(self):
+        # a plate of 12 × 12 cells (body 0) and, 4 cells above it, a part of 4 × 4 × 2 cells in
+        # the middle (body 1) and one of 4 × 4 × 2 cells half beside the plate (body 2)
+        owner = np.full((24, 16, 12), -1)
+        owner[2:14, 2:14, 1] = 0
+        owner[6:10, 6:10, 6:8] = 1
+        owner[12:16, 6:10, 6:8] = 2
+        I, J, K = np.nonzero(owner >= 0)
+        cells, direction = [], []
+        for d, (axis, side) in enumerate(((0, -1), (0, 1), (1, -1), (1, 1), (2, -1), (2, 1))):
+            beside = np.stack([I, J, K], axis=1)
+            beside[:, axis] += side
+            exposed = owner[tuple(beside.T)] == -1
+            cells.append(np.stack([I, J, K], axis=1)[exposed])
+            direction.append(np.full(int(exposed.sum()), d))
+        cells, direction = np.concatenate(cells), np.concatenate(direction)
+        body = owner[tuple(cells.T)]
+        faces, share, source = sim._rising_air(owner, 3, [0, 1, 2], tuple(cells.T), direction, 0.005)
+        warm = np.zeros(len(body))
+        warm[faces] = share
+        # nothing reaches the plate itself; the air comes from its top cells
+        self.assertFalse((body[faces] == 0).any())
+        self.assertTrue((owner[source] == 0).all())
+        self.assertTrue((source[2] == 1).all())
+        # the part in the middle: below and at its sides the air has 0.6 / √(1 + z / 85 mm) of
+        # the rise of the plate (z = 20 mm below it), on top a fifth of that at most
+        under = (body == 1) & (direction == 4)
+        self.assertTrue(np.allclose(warm[under], 0.6 / math.sqrt(1.0 + 0.020 / 0.085)))
+        sides = (body == 1) & (direction < 4)
+        self.assertTrue((warm[sides] > 0.5).all())
+        self.assertTrue((warm[sides] < warm[under].max()).all())
+        top = (body == 1) & (direction == 5)
+        self.assertTrue((warm[top] < 0.2 * warm[under].max()).all())
+        # the part half beside the plate: the rising air has drawn in by a quarter of the
+        # height (one cell here), so it only touches the cell row furthest in, and what the
+        # part does not catch passes it by
+        under = (body == 2) & (direction == 4)
+        self.assertEqual(sorted(set(cells[under & (warm > 0.5)][:, 0].tolist())), [12])
+        self.assertLess(warm[body == 2].mean(), 0.5 * warm[body == 1].mean())
+        # a part beside the plate or below it stays in the air of the surroundings
+        owner[12:16, 6:10, 6:8] = -1
+        owner[16:20, 6:10, 6:8] = 2
+        I, J, K = np.nonzero(owner == 2)
+        faces, share, source = sim._rising_air(owner, 3, [0, 1, 2], (I, J, K), np.full(len(I), 4), 0.005)
+        self.assertEqual(len(faces), 0)
+
     def test_air_below_an_opening(self):
         # a box of 20 × 20 × 14 cells with enclosed air (owner 1) and a hole of 6 × 6 cells in
         # its top, above a part of 4 × 4 × 2 cells on the floor
@@ -1046,6 +1128,7 @@ EXPECTED = {            # °C of the hottest body (packages: of the junction)
     "fem_housing": 122.5,
     "fem_housing_open": 114.8,
     "fem_housing_hole": 120.9,
+    "fem_rising_air": (115.7, 53.1),        # °C of the heated cube and of the one above it
     "fem_board": 111.1,
     "fem_cavity_side": 2.73,
     "fem_crossed_bars": 97.4,

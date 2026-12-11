@@ -323,6 +323,15 @@ class Conduction(unittest.TestCase):
         self.assertGreater(between_parts(result), 0.6)
         free = self.check(BOARD, EXPECTED["fem_board"], tolerance=1.5, cell_mm=1.0)
         self.assertAlmostEqual(hottest(result) - hottest(free), 12.3, delta=4.0)
+        # a cover 4 mm above the lid: a narrow gap in the free air beside the enclosed air
+        # (whose conductivity is assembled again in every iteration; that once failed with a
+        # narrow gap in the model). The lid loses its top face and the chip reads 1 K warmer
+        cover = solve(HOUSING + [((70, 70, 2), (0, 0, 22), 0.0, "ABS")], "thermal", cell_mm=1.0)
+        self.assertTrue(any("enclosed" in message for message in cover["messages"]))
+        self.assertTrue(any(message.startswith("Air gap of 4 mm") for message in cover["messages"]))
+        self.assertGreater(hottest(cover), hottest(result) + 0.3)
+        self.assertLess(hottest(cover), hottest(result) + 3.0)
+        self.assertLess(abs(cover["balance_error"]), 0.001)
 
     def test_housing_with_openings(self):
         # a cable hole of 6 mm in the lid: the Airflow solver finds no difference to the closed
@@ -332,6 +341,8 @@ class Conduction(unittest.TestCase):
                           cell_mm=1.0)
         self.assertTrue(any("openings" in message for message in hole["messages"]))
         # without the lid the air inside is free air: 7 K cooler than closed in Airflow
+        # (123.2 °C). The 6 mm of air between the board and the floor stay a narrow gap, whose
+        # air is exchanged slowly: 5 K cooler than closed here (122.9 °C with the own cell size)
         without = self.check(housing(()), EXPECTED["fem_housing_open"], tolerance=1.5, cell_mm=1.0)
         self.assertFalse(any("enclosed" in message for message in without["messages"]))
         # a hole of 16 mm above the chip: its warm air rises through the hole and takes 0.16 W
@@ -373,12 +384,124 @@ class Conduction(unittest.TestCase):
             self.assertAlmostEqual(other["bodies"][0]["mean"], lower, delta=0.5)
             self.assertFalse(any("rises from a part below" in message for message in other["messages"]))
         # two plates of 60 × 60 × 3 mm, 20 mm apart, 5 W in each: the warmer air and the
-        # better cooling of the upper one nearly cancel (Airflow: 106.1 °C below, 110.1 °C above)
+        # better cooling of the upper one nearly cancel (Airflow with 200 000 cells: 107.4 °C
+        # below and 107.7 °C above, 106.1 °C for one plate alone)
         plate = (60, 60, 3)
         both = solve([(plate, (0, 0, 0), 5.0, "Aluminium"), (plate, (0, 0, 23), 5.0, "Aluminium")],
                      "thermal")
-        self.assertAlmostEqual(both["bodies"][0]["mean"], 106.1, delta=2.0)
-        self.assertAlmostEqual(both["bodies"][1]["mean"], 110.1, delta=2.0)
+        self.assertAlmostEqual(both["bodies"][0]["mean"], 107.4, delta=2.5)
+        self.assertAlmostEqual(both["bodies"][1]["mean"], 107.7, delta=4.5)
+
+    def test_narrow_gap_between_plates(self):
+        # an aluminium plate of 60 × 60 × 3 mm that gives off 5 W, and an unheated one 5 mm
+        # above it: the air between them stands still (the Airflow solver shows a straight
+        # temperature profile across the gap and no flow, up to 3 mm from the rim), so the top
+        # of the heated plate only hands its heat across the gap. Airflow with 200 000 cells:
+        # 118.1 °C below and 73.4 °C above, 106.1 °C for the plate alone. Conduction took the
+        # gap for free air and read 107.5 °C
+        plate = (60, 60, 3)
+        alone = solve([(plate, (0, 0, 0), 5.0, "Aluminium")], "thermal")["bodies"][0]["mean"]
+        cover = solve([(plate, (0, 0, 0), 5.0, "Aluminium"), (plate, (0, 0, 8), 0.0, "Aluminium")],
+                      "thermal")
+        lower, upper = (body["mean"] for body in cover["bodies"])
+        self.assertAlmostEqual(lower, EXPECTED["fem_gap_cover"][0], delta=1.0)
+        self.assertAlmostEqual(upper, EXPECTED["fem_gap_cover"][1], delta=1.5)
+        self.assertAlmostEqual(lower, 118.1, delta=2.0)
+        self.assertGreater(lower, alone + 8.0)
+        note = [message for message in cover["messages"] if message.startswith("Air gap of")]
+        self.assertEqual(len(note), 1)
+        self.assertIn("between 'B0' and 'B1'", note[0])
+        self.assertTrue(any("narrow gaps" in line for line in cover["summary"]))
+        self.assertLess(abs(cover["balance_error"]), 0.001)
+        # the heated plate above the unheated one: Airflow 111.8 °C and 52.0 °C. Its top is
+        # free here, and it gets fresher air than that of a plate alone, because the face
+        # below it no longer warms the air that passes
+        under = solve([(plate, (0, 0, 0), 5.0, "Aluminium"), (plate, (0, 0, -8), 0.0, "Aluminium")],
+                      "thermal")
+        upper, lower = (body["mean"] for body in under["bodies"])
+        self.assertAlmostEqual(upper, EXPECTED["fem_gap_under"][0], delta=1.0)
+        self.assertAlmostEqual(lower, EXPECTED["fem_gap_under"][1], delta=1.5)
+        self.assertAlmostEqual(upper, 111.8, delta=2.5)
+        # 2.5 mm above: more heat crosses the thinner air, and the cover spreads it
+        # (Airflow: 114.4 °C, cooler than with 5 mm)
+        close = solve([(plate, (0, 0, 0), 5.0, "Aluminium"), (plate, (0, 0, 5.5), 0.0, "Aluminium")],
+                      "thermal")
+        self.assertLess(close["bodies"][0]["mean"], cover["bodies"][0]["mean"] - 2.0)
+        self.assertAlmostEqual(close["bodies"][0]["mean"], 114.4, delta=2.5)
+        # 40 mm apart the air between the plates is free air
+        far = solve([(plate, (0, 0, 0), 5.0, "Aluminium"), (plate, (0, 0, 43), 0.0, "Aluminium")],
+                    "thermal")
+        self.assertAlmostEqual(far["bodies"][0]["mean"], alone, delta=1.0)
+        self.assertFalse(any(message.startswith("Air gap of") for message in far["messages"]))
+        # 5 W in both plates, 10 mm apart: the upper one loses its underside to the gap and
+        # stands in the warm air of the lower one without its draught (Airflow with 200 000
+        # cells: 116.9 °C below, 132.4 °C above)
+        both = solve([(plate, (0, 0, 0), 5.0, "Aluminium"), (plate, (0, 0, 13), 5.0, "Aluminium")],
+                     "thermal")
+        lower, upper = (body["mean"] for body in both["bodies"])
+        self.assertAlmostEqual(lower, EXPECTED["fem_gap_both"][0], delta=1.5)
+        self.assertAlmostEqual(upper, EXPECTED["fem_gap_both"][1], delta=1.5)
+        self.assertAlmostEqual(lower, 116.9, delta=4.0)
+        self.assertAlmostEqual(upper, 132.4, delta=6.0)
+
+    def test_faces_of_narrow_gaps(self):
+        # two plates of 6 × 6 cells, 3 cells of air between them, and a third part far above
+        from scipy import ndimage
+        owner = np.full((10, 10, 40), -1)
+        owner[2:8, 2:8, 1] = 0
+        owner[2:8, 2:8, 5] = 1
+        owner[2:8, 2:8, 38] = 2
+
+        def faces(owner):
+            I, J, K = np.nonzero(owner >= 0)
+            cells, direction = [], []
+            for d, (axis, side) in enumerate(((0, -1), (0, 1), (1, -1), (1, 1), (2, -1), (2, 1))):
+                beside = np.stack([I, J, K], axis=1)
+                beside[:, axis] += side
+                inside = (beside[:, axis] >= 0) & (beside[:, axis] < owner.shape[axis])
+                exposed = np.ones(len(I), bool)
+                exposed[inside] = owner[tuple(beside[inside].T)] == -1
+                cells.append(np.stack([I, J, K], axis=1)[exposed])
+                direction.append(np.full(int(exposed.sum()), d))
+            cells, direction = np.concatenate(cells), np.concatenate(direction)
+            gap, _facing = sim._facing_gaps(owner, tuple(cells.T), direction, 0.002)
+            return tuple(cells.T), direction, gap
+
+        cells, direction, gap = faces(owner)
+        found = sim._level_gaps(owner, cells, direction, gap, np.ones(len(gap), bool), 0.002, ndimage)
+        self.assertEqual(len(found["lower"]), 36)                  # the 64 mm of air above count as free
+        self.assertTrue((direction[found["lower"]] == 5).all() and (direction[found["upper"]] == 4).all())
+        self.assertTrue((cells[2][found["lower"]] == 1).all() and (cells[2][found["upper"]] == 5).all())
+        self.assertTrue((cells[0][found["lower"]] == cells[0][found["upper"]]).all())
+        self.assertTrue(np.allclose(found["width"], 0.006))
+        self.assertTrue(np.allclose([found["area"][0], found["gap"][0], found["rim"][0]],
+                                    [36 * 4e-6, 0.006, 24 * 3 * 4e-6]))
+        # a wall along one side closes a quarter of the rim
+        owner[8, 2:8, 1:6] = 0
+        cells, direction, gap = faces(owner)
+        found = sim._level_gaps(owner, cells, direction, gap, np.ones(len(gap), bool), 0.002, ndimage)
+        self.assertAlmostEqual(found["rim"][0], 18 * 3 * 4e-6)
+        # faces that exchange no heat with the air (covered, insulated) form no gap
+        self.assertIsNone(sim._level_gaps(owner, cells, direction, gap, direction != 4, 0.002, ndimage))
+        # how much of the air is exchanged: nearly none in 2 mm between plates of 60 mm,
+        # a tenth to a quarter in 5 mm, most of it in 20 mm; more where it is warmer
+        area, film, mean_k = 0.0036, 6.0, 330.0
+        share = [float(sim._gap_share(np.array([60.0]), np.array([width]), np.array([area]),
+                                      np.array([0.24 * width]),
+                                      np.array([max(film, 2.0 * sim.AIR_CONDUCTIVITY / width)]),
+                                      np.array([mean_k]))[0]) for width in (0.002, 0.005, 0.01, 0.02)]
+        self.assertLess(share[0], 0.02)
+        self.assertTrue(0.1 < share[1] < 0.25)
+        self.assertGreater(share[3], 0.7)
+        self.assertEqual(share, sorted(share))
+        # air warm above cold stays still; heated from below it turns over above Ra = 1708
+        # (Hollands: Nu = 2.39 at Ra = 10 000)
+        self.assertEqual(float(sim._layer_nusselt(np.array([-30.0]), np.array([0.02]), 320.0)[0]), 1.0)
+        self.assertEqual(float(sim._layer_nusselt(np.array([40.0]), np.array([0.005]), 340.0)[0]), 1.0)
+        diffusivity = sim.AIR_CONDUCTIVITY / (sim.AIR_DENSITY * sim.AIR_HEAT_CAPACITY)
+        warmer = 1e4 * sim.AIR_VISCOSITY / sim.AIR_DENSITY * diffusivity * 320.0 / (sim.GRAVITY * 0.02 ** 3)
+        self.assertAlmostEqual(float(sim._layer_nusselt(np.array([warmer]), np.array([0.02]), 320.0)[0]),
+                               2.39, delta=0.01)
 
     def test_faces_in_rising_air(self):
         # a plate of 12 × 12 cells (body 0) and, 4 cells above it, a part of 4 × 4 × 2 cells in
@@ -1126,9 +1249,12 @@ EXPECTED = {            # °C of the hottest body (packages: of the junction)
     "fem_heat_sink_3mm": 97.0,
     "fem_heat_sink_black": 79.8,
     "fem_housing": 122.5,
-    "fem_housing_open": 114.8,
+    "fem_housing_open": 117.6,              # (114.8 before the gap under the board counted as one)
     "fem_housing_hole": 120.9,
-    "fem_rising_air": (115.7, 53.1),        # °C of the heated cube and of the one above it
+    "fem_rising_air": (115.7, 53.5),        # °C of the heated cube and of the one above it
+    "fem_gap_cover": (117.7, 70.5),         # °C of the heated plate and of the plate 5 mm above it
+    "fem_gap_under": (112.8, 55.6),         # °C of the heated plate and of the plate 5 mm below it
+    "fem_gap_both": (119.8, 128.2),         # °C of two heated plates 10 mm apart, lower and upper
     "fem_board": 111.1,
     "fem_cavity_side": 2.73,
     "fem_crossed_bars": 97.4,

@@ -87,6 +87,17 @@ def wall_with_slot(x, bottom, height, width):
 HOUSING = housing()
 
 
+def cup(sx, sy, sz, wall, power, material="Aluminium"):
+    """A box open at the top, centred on the origin: its floor and four walls, the power
+    spread over them by volume."""
+    parts = [((sx, sy, wall), (0, 0, (wall - sz) / 2.0))] + \
+        [((wall, sy, sz - wall), (sign * (sx - wall) / 2.0, 0, wall / 2.0)) for sign in (-1, 1)] + \
+        [((sx - 2 * wall, wall, sz - wall), (0, sign * (sy - wall) / 2.0, wall / 2.0)) for sign in (-1, 1)]
+    volume = sum(size[0] * size[1] * size[2] for size, _centre in parts)
+    return [(size, centre, power * size[0] * size[1] * size[2] / volume, material)
+            for size, centre in parts]
+
+
 def heat_sink(fins, pitch, material="Aluminium"):
     """50 × 50 mm aluminium heat sink, 10 W: vertical base 4 mm, vertical fins 1.5 × 20 mm."""
     start = -(fins - 1) * pitch / 2.0
@@ -351,19 +362,43 @@ class Conduction(unittest.TestCase):
                           cell_mm=1.0)
         self.assertTrue(any("openings" in message for message in hole["messages"]))
         # without the lid the air inside is free air: 7 K cooler than closed in Airflow
-        # (123.2 °C). The 6 mm of air between the board and the floor stay a narrow gap, whose
-        # air is exchanged slowly: 5 K cooler than closed here (122.9 °C with the own cell size)
+        # (120.9 °C with 150 000 cells). The 6 mm of air between the board and the floor stay
+        # a narrow gap, whose air is exchanged slowly, and the air comes in past the rim of
+        # the walls (see test_space_open_at_the_top): 4 K cooler than closed here (123.6 °C
+        # with the own cell size)
         without = self.check(housing(()), EXPECTED["fem_housing_open"], tolerance=1.5, cell_mm=1.0)
         self.assertFalse(any("enclosed" in message for message in without["messages"]))
-        # a hole of 16 mm above the chip: its warm air rises through the hole and takes 0.16 W
-        # of the 1.5 W along. (The Airflow solver finds the chip 2.9 K cooler than closed with
-        # a hole of 20 mm, Conduction 3.0 K with its own cell size; while such a hole counted
-        # as closed, the chip read 2.5 K warmer than closed instead.)
+        # a hole of 16 mm above the chip: its warm air rises through the hole and takes 0.05 W
+        # of the 1.5 W along, and the faces inside radiate 0.06 W through it. (The
+        # Airflow solver finds the chip 3.0 K cooler than closed with a hole of 20 mm,
+        # Conduction 2.5 K with its own cell size; while such a hole counted as closed, the
+        # chip read 2.5 K warmer than closed instead.)
         wide = self.check(housing(lid_with_hole(16.0)), EXPECTED["fem_housing_hole"], tolerance=1.0,
                           cell_mm=1.0)
         self.assertLess(hottest(wide), hottest(hole) - 0.7)
         self.assertTrue(any("rises" in message for message in wide["messages"]))
         self.assertTrue(any("openings in the top" in line for line in wide["summary"]))
+        self.assertTrue(any("from the faces behind them" in line for line in wide["summary"]))
+
+    def test_housing_without_floor(self):
+        # the housing open at the bottom: the warm air stays under the lid, but the faces
+        # inside radiate to the room through the opening (0.58 W of the 1.5 W here, most of it
+        # from the board). The Airflow solver finds the chip 7.3 K cooler than closed
+        # (120.8 °C with 150 000 cells), Conduction 3.8 K (4.4 K, 123.3 °C, with its own cell
+        # size). While the faces in enclosed air did not radiate through openings, it read
+        # 143 °C
+        hood = self.check(BOARD + [LID] + WALLS, EXPECTED["fem_housing_hood"], tolerance=1.0,
+                          cell_mm=1.0)
+        self.assertLess(hottest(hood), EXPECTED["fem_housing"] - 2.5)
+        self.assertTrue(any("radiate to the surroundings through the openings" in message
+                            for message in hood["messages"]))
+        through = [line for line in hood["summary"] if "from the faces behind them" in line]
+        self.assertEqual(len(through), 1)
+        self.assertAlmostEqual(float(through[0].split(": ")[1].split(" W")[0]), 0.58, delta=0.1)
+        self.assertLess(abs(hood["balance_error"]), 0.001)
+        # nothing leaves through an opening of the closed housing
+        closed = solve(HOUSING, "thermal", cell_mm=1.5)
+        self.assertFalse(any("from the faces behind them" in line for line in closed["summary"]))
 
     def test_housing_with_vent_slots(self):
         # slots of 10 × 60 mm, low in one wall and high in the opposite one: the outside air
@@ -382,7 +417,8 @@ class Conduction(unittest.TestCase):
         flow = float(note[0].split("): ")[1].split(" cm³/s")[0])
         self.assertAlmostEqual(flow, 18.7, delta=6.0)
         self.assertTrue(any("openings at different heights" in message for message in slots["messages"]))
-        self.assertTrue(any("openings of enclosed spaces" in line for line in slots["summary"]))
+        self.assertTrue(any(line.startswith("With the air that passes through the openings of enclosed "
+                                            "spaces") for line in slots["summary"]))
         self.assertLess(abs(slots["balance_error"]), 0.001)
         # slots of 4 × 40 mm gain 1.3 K in Airflow
         narrow = solve(housing(walls=wall_with_slot(-34, -15, 4, 40) + wall_with_slot(34, 11, 4, 40) +
@@ -414,7 +450,89 @@ class Conduction(unittest.TestCase):
         upright = solve([(size, tuple(sign * c for c in centre), 1.25, "Aluminium")
                          for size, centre in wall for sign in (-1, 1)], "thermal", cell_mm=1.5)
         self.assertFalse(any("enclosed" in message for message in upright["messages"]))
+        self.assertFalse(any("open at the top" in message for message in upright["messages"]))
         self.assertLess(hottest(upright), hottest(lying) - 5.0)
+
+    def test_spaces_open_at_the_top(self):
+        # a cup of 12 × 12 × 10 cells with walls of one cell: 10 × 10 × 9 cells of air inside
+        from scipy import ndimage
+        owner = np.full((16, 16, 14), -1)
+        owner[2:14, 2:14, 2:12] = 0
+        owner[3:13, 3:13, 3:12] = -1
+        found = sim._pits(owner, 1, ndimage)
+        self.assertEqual(found["area"].tolist(), [100])
+        self.assertAlmostEqual(found["width"][0], 10.0, delta=1.0)
+        self.assertAlmostEqual(found["depth"][0], 9.0)
+        self.assertEqual(found["top"].tolist(), [11])
+        self.assertEqual(int((found["cells"] == 0).sum()), 900)
+        self.assertEqual(int(found["cells"][owner != -1].max()), -1)
+        # under a lid with a hole of 6 × 6 cells the opening is the hole
+        lid = owner.copy()
+        lid[2:14, 2:14, 11] = 0
+        lid[5:11, 5:11, 11] = -1
+        found = sim._pits(lid, 1, ndimage)
+        self.assertEqual(found["area"].tolist(), [36])
+        self.assertAlmostEqual(found["width"][0], 6.0, delta=1.0)
+        self.assertAlmostEqual(found["depth"][0], 8.36)
+        # without its floor it is a chimney, lying it is open in its planes, upside down it
+        # is not open above: none of them
+        chimney = owner.copy()
+        chimney[3:13, 3:13, 2] = -1
+        self.assertIsNone(sim._pits(chimney, 1, ndimage))
+        self.assertIsNone(sim._pits(np.ascontiguousarray(owner.transpose(2, 1, 0)), 1, ndimage))
+        self.assertIsNone(sim._pits(np.ascontiguousarray(owner[:, :, ::-1]), 1, ndimage))
+        # nor is the air between fins on a base plate, which is open at their ends
+        fins = np.full((16, 16, 14), -1)
+        fins[2:14, 2:14, 2:4] = 0
+        fins[2:14:3, 2:14, 4:12] = 0
+        self.assertIsNone(sim._pits(fins, 1, ndimage))
+        # the enclosed air of a housing (owner 1) is no outside air
+        closed = lid.copy()
+        closed[5:11, 5:11, 11] = 0
+        closed[3:13, 3:13, 3:11] = 1
+        self.assertIsNone(sim._pits(closed, 1, ndimage))
+
+    def test_space_open_at_the_top(self):
+        # an aluminium cup of 40 mm with walls of 3 mm, 5 W: the air inside is exchanged
+        # through the opening only, and what comes in has passed the warm rim. The Airflow
+        # solver (150 000 cells) finds 85.6 °C, nearly as warm as a solid block of that size
+        # (87.0 °C): 12 cm³/s pass the opening at 70 °C and take 0.17 W along. Conduction
+        # took the inside for free air and read 67.5 °C
+        result = solve(cup(40, 40, 40, 3, 5.0), "thermal", cell_mm=1.5)
+        self.assertAlmostEqual(hottest(result), EXPECTED["fem_cup"], delta=1.0)
+        self.assertAlmostEqual(hottest(result), 85.6, delta=2.5)
+        note = [message for message in result["messages"] if message.startswith("Space open at the top")]
+        self.assertEqual(len(note), 1)
+        self.assertAlmostEqual(float(note[0].split("opening ")[1].split(" cm²")[0]), 11.6, delta=0.6)
+        self.assertAlmostEqual(float(note[0].split("counts as ")[1].split(" °C")[0]), 70.5, delta=5.0)
+        given = float(note[0].split("give off ")[1].split(" W")[0])
+        self.assertAlmostEqual(given, 0.17, delta=0.1)
+        self.assertTrue(any(f"open at the top: {given:.3g} W" in line for line in result["summary"]))
+        self.assertLess(abs(result["balance_error"]), 0.001)
+        # a tray of 80 × 80 × 20 mm: 64.1 °C in Airflow (55.1 °C here before)
+        tray = solve(cup(80, 80, 20, 3, 5.0), "thermal", cell_mm=1.5)
+        self.assertAlmostEqual(hottest(tray), EXPECTED["fem_tray"], delta=1.0)
+        self.assertAlmostEqual(hottest(tray), 64.1, delta=2.5)
+        # the lower the rim, the less it holds back: with a rim of 5 mm the Airflow solver
+        # (400 000 cells) reads 72.8 °C; taken for free air it read 67.2 °C here, held back
+        # like a deep space 79.2 °C
+        low = solve(cup(80, 80, 8, 3, 5.0), "thermal", cell_mm=1.5)
+        self.assertAlmostEqual(hottest(low), 72.8, delta=2.0)
+        # a plate of 40 × 40 × 3 mm with 5 W reads 158.3 °C alone in Airflow, 148.0 °C with a
+        # rim of 2 mm and 135.0 °C with one of 5 mm (taken for free air: 135.6 and 116.6 °C)
+        plate = solve([((40, 40, 3), (0, 0, 0), 5.0, "Aluminium")], "thermal", cell_mm=1.0)
+        rim = solve(cup(40, 40, 5, 3, 5.0), "thermal", cell_mm=1.0)
+        self.assertAlmostEqual(hottest(plate), 158.3, delta=3.5)
+        self.assertAlmostEqual(hottest(rim), 148.0, delta=2.5)
+        self.assertAlmostEqual(hottest(solve(cup(40, 40, 8, 3, 5.0), "thermal", cell_mm=1.0)), 135.0,
+                               delta=2.5)
+        self.assertLess(hottest(rim), hottest(plate) - 5.0)       # the rim adds faces
+        # a warm plate on the floor of a plastic cup: the walls stay cold, the air comes in
+        # nearly fresh and the plate is not held back (94.4 °C in Airflow, 94.8 °C here before)
+        plastic = solve(cup(40, 40, 40, 3, 0.0, "ABS") + [((30, 30, 3), (0, 0, -15.5), 2.0, "Aluminium")],
+                        "thermal", cell_mm=1.5)
+        self.assertAlmostEqual(hottest(plastic), 94.4, delta=3.0)
+        self.assertFalse(any("open at the top" in message for message in plastic["messages"]))
 
     def test_part_in_rising_air(self):
         # a passive aluminium cube 20 mm above one that gives off 5 W stands in its warm air:
@@ -559,26 +677,34 @@ class Conduction(unittest.TestCase):
         # the air inside 20 K warmer: what comes in below goes out above, at less than the flow
         # without friction, c_d · A · √(2 · g · ΔT / T · H) with 1 / A² = 1 / A₁² + 1 / A₂²
         mean_k = 308.0
-        (through, exchanged), flow = sim._vent_flow(np.array([20.0]), np.array([mean_k]), found)
+        through, exchanged, flow = sim._vent_flow(np.array([20.0]), np.array([mean_k]), found)
         ideal = sim.VENT_DISCHARGE * 48e-6 * np.sqrt(2.0 * sim.GRAVITY * 20.0 / mean_k * 0.009)
         self.assertTrue(0.6 * ideal < flow[0] < ideal)
         self.assertAlmostEqual(through[0], sim.AIR_DENSITY * sim.AIR_HEAT_CAPACITY * sim.VENT_THROUGH *
                                flow[0], delta=0.02 * through[0])
-        self.assertLess(exchanged[0], 0.02 * through[0])
+        self.assertEqual(exchanged.shape, (2,))                # per opening
+        self.assertLess(exchanged.sum(), 0.02 * through[0])
         free = dict(found, friction=np.zeros(2))
-        self.assertAlmostEqual(sim._vent_flow(np.array([20.0]), np.array([mean_k]), free)[1][0], ideal,
+        self.assertAlmostEqual(sim._vent_flow(np.array([20.0]), np.array([mean_k]), free)[2][0], ideal,
                                delta=0.03 * ideal)
         # more with warmer air, none with air as cold as outside
-        self.assertGreater(sim._vent_flow(np.array([40.0]), np.array([mean_k]), found)[1][0], 1.3 * flow[0])
-        self.assertEqual(float(sim._vent_flow(np.array([0.0]), np.array([mean_k]), found)[1][0]), 0.0)
+        self.assertGreater(sim._vent_flow(np.array([40.0]), np.array([mean_k]), found)[2][0], 1.3 * flow[0])
+        self.assertEqual(float(sim._vent_flow(np.array([0.0]), np.array([mean_k]), found)[2][0]), 0.0)
+        # every cell knows its nearest opening and how far it is: the cells in the slots are
+        # at it, the middle of the housing is 13 cells from either wall
+        self.assertEqual(float(found["distance"][2, 17, 6]), 0.0)
+        self.assertEqual(int(found["near"][5, 17, 6]), int(low))
+        self.assertEqual(int(found["near"][28, 17, 16]), int(high))
+        self.assertAlmostEqual(float(found["distance"][8, 17, 7]), 0.006)
         # one opening alone, 12 cells high: the air goes in through its lower half and out
-        # through the upper one, c_d / 3 · W · √(g · ΔT / T · H³), and takes less heat along
+        # through the upper one, c_d / 3 · W · √(g · ΔT / T · H³), and takes the heat of the
+        # air near the opening along
         single = housing_grid()
         single[30:32, 12:22, 6:18] = -1
         found = sim._vent_openings(enclose(single), 1, 0.001, ndimage)
         self.assertEqual(len(found["space"]), 1)
-        (through, exchanged), flow = sim._vent_flow(np.array([20.0]), np.array([mean_k]),
-                                                    dict(found, friction=np.zeros(1)))
+        through, exchanged, flow = sim._vent_flow(np.array([20.0]), np.array([mean_k]),
+                                                  dict(found, friction=np.zeros(1)))
         ideal = sim.VENT_DISCHARGE / 3.0 * 0.01 * np.sqrt(sim.GRAVITY * 20.0 / mean_k * 0.012 ** 3)
         self.assertAlmostEqual(flow[0], ideal, delta=0.05 * ideal)
         self.assertLess(through[0], 0.02 * exchanged[0])
@@ -588,8 +714,8 @@ class Conduction(unittest.TestCase):
         single = housing_grid()
         single[30:32, 12:22, 4:8] = -1
         found = sim._vent_openings(enclose(single), 1, 0.001, ndimage)
-        (through, exchanged), flow = sim._vent_flow(np.array([20.0]), np.array([mean_k]), found)
-        self.assertLess(exchanged[0], 0.05 * full * flow[0])
+        through, exchanged, flow = sim._vent_flow(np.array([20.0]), np.array([mean_k]), found)
+        self.assertLess(exchanged[0], 0.1 * full * flow[0])
         # a hole in the lid: an opening that looks up, at one height
         hole = housing_grid()
         hole[12:22, 12:22, 20:22] = -1
@@ -597,7 +723,7 @@ class Conduction(unittest.TestCase):
         self.assertEqual((int(found["axis"][0]), float(found["low"][0]), float(found["high"][0])),
                          (2, 0.022, 0.022))
         self.assertAlmostEqual(float(found["area"][0]), 100e-6)
-        self.assertEqual(float(sim._vent_flow(np.array([20.0]), np.array([mean_k]), found)[1][0]), 0.0)
+        self.assertEqual(float(sim._vent_flow(np.array([20.0]), np.array([mean_k]), found)[2][0]), 0.0)
 
     def test_faces_of_narrow_gaps(self):
         # two plates of 6 × 6 cells, 3 cells of air between them, and a third part far above
@@ -722,13 +848,13 @@ class Conduction(unittest.TestCase):
         # with a part above the hole it no longer opens to the top
         owner[6:16, 6:16, 15] = 0
         self.assertIsNone(sim._open_columns(owner, 1, ndimage))
-        # the flow through a round hole of 20 mm above deep, 30 K warmer air: 0.17 · √(g·D⁵·ΔT/T)
-        # (three times the exchange between two rooms of still air, Epstein 1988)
+        # the flow through a round hole of 20 mm above deep, 30 K warmer air: 0.04 · √(g·D⁵·ΔT/T)
+        # (near the exchange between two rooms of still air, 0.055, Epstein 1988)
         diameter, mean_k = 0.02, 308.0
         flow = sim._column_flow(30.0, math.pi * diameter ** 2 / 4.0, diameter, 0.05, mean_k) / \
             (sim.AIR_DENSITY * sim.AIR_HEAT_CAPACITY)
-        self.assertAlmostEqual(flow / math.sqrt(sim.GRAVITY * diameter ** 5 * 30.0 / mean_k), 0.167,
-                               delta=0.002)
+        self.assertAlmostEqual(flow / math.sqrt(sim.GRAVITY * diameter ** 5 * 30.0 / mean_k), 0.0417,
+                               delta=0.0005)
         # air only 5 mm deep drives less, colder air stays where it is
         self.assertAlmostEqual(sim._column_flow(30.0, 1e-4, diameter, 0.005, mean_k) /
                                sim._column_flow(30.0, 1e-4, diameter, 0.05, mean_k), math.sqrt(0.5))
@@ -1404,11 +1530,14 @@ EXPECTED = {            # °C of the hottest body (packages: of the junction)
     "fem_heat_sink_3mm": 97.0,
     "fem_heat_sink_black": 79.8,
     "fem_housing": 122.5,
-    "fem_housing_open": 117.6,              # (114.8 before the gap under the board counted as one)
-    "fem_housing_hole": 120.9,
-    "fem_housing_slots": 119.1,             # slots of 10 × 60 mm low and high in opposite walls
+    "fem_housing_open": 118.3,              # (114.8 before the gap under the board counted as one)
+    "fem_housing_hole": 121.1,
+    "fem_housing_slots": 118.8,             # slots of 10 × 60 mm low and high in opposite walls
     "fem_housing_side": 120.8,              # one opening of 20 × 60 mm in a wall
-    "fem_tube": 80.9,                       # a square tube that lies
+    "fem_housing_hood": 118.8,              # without its floor
+    "fem_tube": 79.4,                       # a square tube that lies
+    "fem_cup": 85.0,                        # an aluminium cup open at the top
+    "fem_tray": 64.5,
     "fem_rising_air": (115.7, 53.5),        # °C of the heated cube and of the one above it
     "fem_gap_cover": (117.7, 70.5),         # °C of the heated plate and of the plate 5 mm above it
     "fem_gap_under": (112.8, 55.6),         # °C of the heated plate and of the plate 5 mm below it

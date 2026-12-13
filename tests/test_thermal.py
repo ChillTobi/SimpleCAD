@@ -625,27 +625,42 @@ class Conduction(unittest.TestCase):
         self.assertAlmostEqual(hottest(deeper), 80.4, delta=2.5)
         self.assertLess(abs(hottest(near) - hottest(deeper)), 3.0)
         for result in (near, deeper):
-            self.assertGreater(np.mean([body["mean"] for body in result["bodies"][1:5]]), 38.0)
+            # (the mesh of 1.5 mm makes the gap of 2 mm one cell on two sides and two cells
+            # on the other two: the walls behind the narrow sides read as in Airflow, the
+            # other two 9 K cooler)
+            walls = [body["mean"] for body in result["bodies"][1:5]]
+            self.assertGreater(np.mean(walls), 41.0)
+            self.assertAlmostEqual(max(walls), 47.0, delta=2.0)
+            # the two gaps that pass the most are named, the other two counted in one line,
+            # and all four make up the line of the summary
             note = [message for message in result["messages"] if message.startswith("Upright air gap")]
             self.assertEqual(len(note), 2)
             self.assertTrue(all("between 'B5' and" in message and "from 'B5'" in message for message in note))
+            more = [message for message in result["messages"] if "more upright air gap" in message]
+            self.assertEqual(len(more), 1)
+            self.assertTrue(more[0].startswith("2 more upright air gaps pass "))
+            passed = sum(float(message.split("): ")[1].split(" W")[0]) for message in note) + \
+                float(more[0].split("pass ")[1].split(" W")[0])
             crossing = [line for line in result["summary"] if "narrow gaps" in line]
-            self.assertAlmostEqual(float(crossing[0].split(": ")[1].split(" W")[0]), 0.72, delta=0.25)
+            total = float(crossing[0].split(": ")[1].split(" W")[0])
+            self.assertAlmostEqual(passed, total, delta=0.005)
+            self.assertAlmostEqual(total, 0.72, delta=0.25)
             self.assertLess(abs(result["balance_error"]), 0.001)
 
     def test_upright_air_gap(self):
         # two upright aluminium plates of 100 × 100 × 3 mm, 2 mm apart, 5 W in one of them: the
         # air between them hardly moves, and the heat crosses it by conduction. Airflow with
-        # 150 000 cells: 60.9 °C and 47.2 °C. Conduction only took the convection of the two
-        # faces away and read 75.4 °C and 28.4 °C
+        # 150 000 cells, one cell across the gap: 60.9 °C and 47.2 °C; with two cells across
+        # it (610 000 cells): 62.9 °C and 49.3 °C. Conduction only took the convection of the
+        # two faces away and read 75.4 °C and 28.4 °C
         plate = (100, 3, 100)
         close = solve([(plate, (0, 0, 0), 5.0, "Aluminium"), (plate, (0, 5, 0), 0.0, "Aluminium")],
                       "thermal")
         heated, passive = (body["mean"] for body in close["bodies"])
         self.assertAlmostEqual(heated, EXPECTED["fem_upright_gap"][0], delta=1.0)
         self.assertAlmostEqual(passive, EXPECTED["fem_upright_gap"][1], delta=1.5)
-        self.assertAlmostEqual(heated, 60.9, delta=3.5)
-        self.assertAlmostEqual(passive, 47.2, delta=3.0)
+        self.assertAlmostEqual(heated, 62.9, delta=2.0)
+        self.assertAlmostEqual(passive, 49.3, delta=2.5)
         note = [message for message in close["messages"] if message.startswith("Upright air gap")]
         self.assertEqual(len(note), 1)
         self.assertIn("between 'B0' and 'B1'", note[0])
@@ -661,6 +676,159 @@ class Conduction(unittest.TestCase):
         self.assertAlmostEqual(far["bodies"][0]["mean"], EXPECTED["fem_plate_vertical"], delta=1.0)
         self.assertLess(far["bodies"][1]["mean"], 27.0)
         self.assertFalse(any(message.startswith("Upright air gap") for message in far["messages"]))
+
+    def test_upright_gap_with_conditions(self):
+        # the two plates of test_upright_air_gap, with a face condition on the face of the
+        # passive plate that looks into the gap: the condition says what happens at that
+        # face, so nothing crosses the gap to it and no gap is reported
+        plate = (100, 3, 100)
+        blocks = [(plate, (0, 0, 0), 5.0, "Aluminium"), (plate, (0, 5, 0), 0.0, "Aluminium")]
+        inner = [(1, 2)]
+
+        def run(conditions=(), **settings):
+            result = solve(blocks, "thermal", cell_mm=2.5, conditions=conditions, **settings)
+            self.assertLess(abs(result["balance_error"]), 0.001)
+            return [body["mean"] for body in result["bodies"]], \
+                [message for message in result["messages"] if message.startswith("Upright air gap")], \
+                [line for line in result["summary"] if "narrow gaps" in line]
+
+        (heated, passive), note, line = run()
+        self.assertAlmostEqual(heated, 63.8, delta=1.0)
+        self.assertAlmostEqual(passive, 47.1, delta=1.5)
+        self.assertEqual((len(note), len(line)), (1, 1))
+        plain = heated
+        # insulated: the passive plate stays at the temperature of the room
+        (heated, passive), note, line = run([("insulated", inner, {})])
+        self.assertGreater(heated, plain + 9.0)
+        self.assertAlmostEqual(passive, AMBIENT, delta=0.05)
+        self.assertEqual(note + line, [])
+        # a coefficient of its own (towards the room), a temperature held by something
+        # that is not the air
+        (heated, passive), note, line = run([("convection", inner, {"h": 10.0})])
+        self.assertGreater(heated, plain + 8.0)
+        self.assertLess(passive, 27.0)
+        self.assertEqual(note + line, [])
+        (heated, passive), note, line = run([("fixed", inner, {"temperature_c": 30.0})])
+        self.assertGreater(heated, plain + 9.0)
+        self.assertAlmostEqual(passive, 30.0, delta=0.1)
+        self.assertEqual(note + line, [])
+        # one coefficient for all faces: no estimate of the air between the parts at all
+        (heated, passive), note, line = run(convection="fixed", h=8.0)
+        self.assertLess(passive, 26.0)
+        self.assertEqual(note + line, [])
+
+    def test_several_upright_gaps(self):
+        # five upright plates 2 mm apart, 5 W in the middle one: the two gaps that pass the
+        # most are named, the others counted in one line (once only two were mentioned and
+        # the summary gave more than their sum)
+        plate = (100, 3, 100)
+        result = solve([(plate, (0, 5 * index, 0), 5.0 if index == 2 else 0.0, "Aluminium")
+                        for index in range(5)], "thermal", cell_mm=2.5)
+        means = [body["mean"] for body in result["bodies"]]
+        self.assertAlmostEqual(means[1], means[3], delta=0.05)
+        self.assertAlmostEqual(means[0], means[4], delta=0.05)
+        self.assertGreater(means[2], means[1] + 10.0)
+        self.assertGreater(means[1], means[0] + 5.0)
+        note = [message for message in result["messages"] if message.startswith("Upright air gap")]
+        self.assertEqual(len(note), 2)
+        self.assertTrue(all("between 'B2' and" in message and "from 'B2'" in message for message in note))
+        more = [message for message in result["messages"] if "more upright air gap" in message]
+        self.assertEqual(len(more), 1)
+        self.assertTrue(more[0].startswith("2 more upright air gaps pass "))
+        passed = sum(float(message.split("): ")[1].split(" W")[0]) for message in note) + \
+            float(more[0].split("pass ")[1].split(" W")[0])
+        total = float([line for line in result["summary"] if "narrow gaps" in line][0]
+                      .split(": ")[1].split(" W")[0])
+        self.assertAlmostEqual(passed, total, delta=0.02)
+        self.assertLess(abs(result["balance_error"]), 0.001)
+
+    def test_gaps_without_a_source(self):
+        # a heat sink whose base is held at 80 °C, no source: its fins are at one temperature
+        # and nothing worth a word crosses the gaps between them. (What is worth a message
+        # was measured by the power of the sources, zero here, so two gaps were named with
+        # a millionth of a watt each.)
+        blocks = [(size, centre, 0.0, material) for size, centre, _power, material in heat_sink(7, 4.5)]
+        result = solve(blocks, "thermal", cell_mm=1.5,
+                       conditions=[("fixed", [(0, 2)], {"temperature_c": 80.0})])
+        self.assertGreater(-result["conditions"][0]["heat"], 4.0)
+        self.assertFalse(any("air gap" in message.lower() for message in result["messages"]))
+        self.assertFalse(any("narrow gaps" in line for line in result["summary"]))
+        self.assertLess(abs(result["balance_error"]), 0.001)
+
+    def test_parts_colder_than_the_room(self):
+        # an upright plate of 100 × 100 × 3 mm with one face held 20 K below the room takes up
+        # what it gives off held 20 K above it (the radiation is a little less at the lower
+        # temperature). With the coefficient of a face at the temperature of the room for
+        # every colder face it took up 0.74 W, against 2.56 W given off
+        plate = (100, 3, 100)
+
+        def held(temperature, blocks, face, **settings):
+            result = solve(blocks, "thermal", **settings,
+                           conditions=[("fixed", [face], {"temperature_c": temperature, "in_air": True})])
+            self.assertLess(abs(result["balance_error"]), 0.001)
+            return result
+
+        cold, warm = (held(temperature, [(plate, (0, 0, 0), 0.0, "Aluminium")], (0, 2), cell_mm=2.5)
+                      for temperature in (5.0, 45.0))
+        taken, given = cold["conditions"][0]["heat"], -warm["conditions"][0]["heat"]
+        self.assertAlmostEqual(given, 2.56, delta=0.1)
+        self.assertAlmostEqual(taken, given, delta=0.1)
+        # a passive plate 15 mm beside it has its own air either way. (A part colder than
+        # the room made every gap of up to 40 mm beside it conduct like still air: the
+        # passive plate read 17.1 °C; Airflow with 150 000 cells: 24.1 °C.)
+        pair = [(plate, (0, 0, 0), 0.0, "Aluminium"), (plate, (0, 18, 0), 0.0, "Aluminium")]
+        cold, warm = (held(temperature, pair, (0, 2), cell_mm=2.5) for temperature in (5.0, 45.0))
+        self.assertAlmostEqual(cold["bodies"][1]["mean"], 24.1, delta=0.7)
+        self.assertAlmostEqual(warm["bodies"][1]["mean"] - AMBIENT, AMBIENT - cold["bodies"][1]["mean"],
+                               delta=0.3)
+        for result in (cold, warm):
+            self.assertFalse(any(message.startswith("Upright air gap") for message in result["messages"]))
+        # the aluminium cup of 40 mm with its underside held: Airflow with 150 000 cells
+        # takes up 1.20 W at 5 °C and gives off 1.24 W at 45 °C. The cold air stays in the
+        # cup; with its inside taken for free air it took up 2.0 W
+        cold, warm = (held(temperature, cup(40, 40, 40, 3, 0.0), (0, 4), cell_mm=2.0)
+                      for temperature in (5.0, 45.0))
+        self.assertAlmostEqual(cold["conditions"][0]["heat"], 1.20, delta=0.15)
+        self.assertAlmostEqual(-warm["conditions"][0]["heat"], 1.24, delta=0.1)
+        note = [message for message in cold["messages"] if message.startswith("Space open at the top")]
+        self.assertEqual(len(note), 1)
+        self.assertIn("colder than the surroundings", note[0])
+        note = [message for message in warm["messages"] if message.startswith("Space open at the top")]
+        self.assertEqual(len(note), 1)
+        self.assertIn("give off", note[0])
+        # two plates lying 5 mm above each other, the lower one held: the gap is found for
+        # the cold one as for the warm one
+        flat = [((60, 60, 3), (0, 0, 0), 0.0, "Aluminium"), ((60, 60, 3), (0, 0, 8), 0.0, "Aluminium")]
+        for temperature in (5.0, 45.0):
+            result = held(temperature, flat, (0, 4), cell_mm=2.5)
+            note = [message for message in result["messages"] if message.startswith("Air gap of 5 mm")]
+            self.assertEqual(len(note), 1)
+            self.assertIn("cross it through the air", note[0])
+            self.assertGreater(abs(result["bodies"][1]["mean"] - AMBIENT), 8.0)
+
+    def test_faces_in_planes_of_cell_centres(self):
+        # a box whose faces lie in planes of cell centres (vertices in cell units, the centre
+        # of cell n at n): every cell belongs to it or not by one point, a little off its
+        # centre. (The ray across such a face settled it one way and the two rays along it
+        # the other way: the box lost the 7 cells along three of its edges.)
+        import manifold3d as m3
+        for low in ((1.0, 1.0, 1.0), (1.5, 1.0, 1.0), (1.5, 1.5, 1.0), (1.5, 1.5, 1.5)):
+            mesh = m3.Manifold.cube([3.0, 3.0, 3.0]).translate(list(low)).to_mesh()
+            triangles = np.asarray(mesh.vert_properties)[:, :3].astype(float)[np.asarray(mesh.tri_verts)]
+            self.assertEqual(int(sim.voxelize(triangles, (6, 6, 6)).sum()), 27)
+        # two blocks that touch 3 mm above the lowest face, at cells of 1.2 mm: the plane
+        # where they meet is one of cell centres, and the layer of cells there belonged to
+        # neither (158 °C, with "Air gap of 1.2 mm between 'B0' and 'B1'")
+        blocks = [((40, 40, 3), (0, 0, 1.5), 0.0, "Aluminium"), ((20, 20, 3), (0, 0, 4.5), 2.0, "Aluminium")]
+        fine, tied = (solve(blocks, "thermal", cell_mm=cell) for cell in (1.0, 1.2))
+        self.assertAlmostEqual(hottest(tied), hottest(fine), delta=1.5)
+        self.assertFalse(any("gap" in message.lower() for message in tied["messages"]))
+        self.assertLess(tied["bodies"][1]["mean"] - tied["bodies"][0]["mean"], 0.5)
+        # the cup with walls of 3 mm at cells of 2 mm: its corners stayed open, so it was no
+        # space open at the top and read 67.2 °C
+        tied = solve(cup(40, 40, 40, 3, 5.0), "thermal", cell_mm=2.0)
+        self.assertAlmostEqual(hottest(tied), EXPECTED["fem_cup"], delta=1.5)
+        self.assertTrue(any(message.startswith("Space open at the top") for message in tied["messages"]))
 
     def test_upright_gap_in_one_part(self):
         # a slot of 4 mm between the two walls of one plastic profile, a 1 W heater on the
@@ -690,28 +858,88 @@ class Conduction(unittest.TestCase):
     def test_bath_below_the_rim(self):
         # water in the aluminium cup of 40 mm with 5 W, up to 20 mm below its rim: the air
         # above the water is a space open at the top, and its dry faces are held back as in the
-        # empty cup. The vapour leaves to the room all the same, so the evaporation acts
-        # against the room air and not against the warmed air of the space. (Taken against
-        # that air, a third of the reported evaporation was applied: 79.6 °C, and the bath was
-        # said to give off "-1.07 W by convection".)
+        # empty cup. The vapour leaves with the air that the opening exchanges; that air comes
+        # in as dry as the room's and the vapour makes it lighter, so the evaporation is held
+        # back far less than the convection. Airflow with 150 000 cells: the water at 55.0 °C
+        # with 2.68 W of evaporation (it takes the surface for a free one). (With the
+        # coefficient of the face, which is low because the air has been warmed on its way,
+        # the water read 73.6 °C with 1.05 W, and 65.1 °C with the cup filled to the rim.)
         result = solve(cup(40, 40, 40, 3, 5.0), "thermal", cell_mm=1.5,
                        conditions=[("bath", (TOP,), {"fill_auto": False, "fill_z": 0.0, "evaporation": True})])
         bath = result["liquids"][0]
         self.assertAlmostEqual(bath["t_liquid"], EXPECTED["fem_cup_bath"], delta=1.0)
-        self.assertGreater(bath["evaporation"], 0.8)
+        self.assertAlmostEqual(bath["t_liquid"], 55.0, delta=3.5)
+        self.assertAlmostEqual(bath["evaporation"], 2.68, delta=0.25)
         self.assertGreater(bath["convection"], 0.0)
         self.assertLess(bath["convection"], 0.1 * bath["evaporation"])
         self.assertAlmostEqual(bath["heat"], bath["convection"] + bath["evaporation"] + bath["radiation"],
                                delta=0.01)
         self.assertTrue(any(f"includes evaporation {bath['evaporation']:.4g} W" in line
                             for line in result["summary"]))
-        self.assertTrue(any(message.startswith("Space open at the top") for message in result["messages"]))
+        # the message of the space gives the heat of its dry faces and the evaporation apart
+        note = [message for message in result["messages"] if message.startswith("Space open at the top")]
+        self.assertEqual(len(note), 1)
+        self.assertIn(f"gives off {bath['evaporation']:.3g} W by evaporation", note[0])
+        share = float(note[0].split("by evaporation, ")[1].split("%")[0])
+        self.assertGreater(share, 70.0)
+        self.assertLess(share, 95.0)
+        self.assertLess(float(note[0].split("faces give off ")[1].split(" W")[0]), 0.2)
         self.assertLess(abs(result["balance_error"]), 0.001)
+        # filled to the rim it is a free surface: Airflow 54.8 °C with 2.65 W
+        full = solve(cup(40, 40, 40, 3, 5.0), "thermal", cell_mm=1.5,
+                     conditions=[("bath", (TOP,), {"fill_auto": False, "fill_z": 20.0, "evaporation": True})])
+        self.assertAlmostEqual(full["liquids"][0]["t_liquid"], 54.8, delta=1.0)
+        self.assertAlmostEqual(full["liquids"][0]["evaporation"], 2.65, delta=0.15)
+        self.assertFalse(any(message.startswith("Space open at the top") for message in full["messages"]))
         # without evaporation it is nearly the empty cup
         dry = solve(cup(40, 40, 40, 3, 5.0), "thermal", cell_mm=1.5,
                     conditions=[("bath", (TOP,), {"fill_auto": False, "fill_z": 0.0, "evaporation": False})])
         self.assertAlmostEqual(hottest(dry), EXPECTED["fem_cup"], delta=2.0)
-        self.assertGreater(hottest(dry), hottest(result) + 5.0)
+        self.assertGreater(hottest(dry), hottest(result) + 20.0)
+
+    def test_bath_under_a_lid(self):
+        # the same cup with the water 10 mm below its rim, under a plastic lid with a hole: the
+        # vapour leaves with what the hole exchanges. From the open cup to the closed one:
+        # 58.0 °C (2.50 W of evaporation), a hole of 20 mm 63.4 °C (1.76 W), of 10 mm 73.0 °C
+        # (0.85 W), closed 81.2 °C (none). (The air under a lid with a hole counted as free
+        # air because of the liquid in it: 1.7 W left through the hole of 10 mm.)
+        def lid(hole):
+            if not hole:
+                return [((40, 40, 3), (0, 0, 21.5), 0.0, "ABS")]
+            side = (40 - hole) / 2.0
+            return [((40, side, 3), (0, sign * (hole + side) / 2.0, 21.5), 0.0, "ABS") for sign in (-1, 1)] + \
+                [((side, hole, 3), (sign * (hole + side) / 2.0, 0, 21.5), 0.0, "ABS") for sign in (-1, 1)]
+
+        def run(extra):
+            result = solve(cup(40, 40, 40, 3, 5.0) + extra, "thermal", cell_mm=1.5,
+                           conditions=[("bath", (TOP,), {"fill_auto": False, "fill_z": 10.0, "evaporation": True})])
+            self.assertLess(abs(result["balance_error"]), 0.001)
+            return result, result["liquids"][0]
+
+        (_open, free), (wide, large), (narrow, small), (_closed, none) = (
+            run(extra) for extra in ([], lid(20.0), lid(10.0), lid(0.0)))
+        self.assertAlmostEqual(free["evaporation"], 2.50, delta=0.2)
+        self.assertAlmostEqual(large["evaporation"], 1.76, delta=0.3)
+        self.assertAlmostEqual(small["evaporation"], 0.85, delta=0.2)
+        self.assertEqual(none["evaporation"], 0.0)
+        self.assertLess(free["t_liquid"] + 3.0, large["t_liquid"])
+        self.assertLess(large["t_liquid"] + 6.0, small["t_liquid"])
+        self.assertLess(small["t_liquid"] + 5.0, none["t_liquid"])
+        self.assertAlmostEqual(none["t_liquid"], 81.2, delta=1.5)
+        for result, bath in ((wide, large), (narrow, small)):
+            note = [message for message in result["messages"] if message.startswith("Space open at the top")]
+            self.assertEqual(len(note), 1)
+            self.assertIn(f"gives off {bath['evaporation']:.3g} W by evaporation", note[0])
+        # a plate 3 mm above the cup filled to the rim: the air of the gap is exchanged
+        # slowly, and the vapour with it (the vapour that condenses on the plate and hands
+        # it its heat is not followed, so the water reads too warm here)
+        covered = solve(cup(40, 40, 40, 3, 5.0) + [((60, 60, 3), (0, 0, 24.5), 0.0, "ABS")], "thermal",
+                        cell_mm=1.5,
+                        conditions=[("bath", (TOP,), {"fill_auto": False, "fill_z": 20.0, "evaporation": True})])
+        self.assertLess(covered["liquids"][0]["evaporation"], 0.25 * 2.65)
+        self.assertGreater(covered["liquids"][0]["t_liquid"], 70.0)
+        self.assertTrue(any(message.startswith("Air gap of 3 mm between 'C0 (Water)' and 'B5'")
+                            for message in covered["messages"]))
 
     def test_spaces_with_conditions(self):
         # a plastic cup whose walls are insulated, its aluminium floor gives off 2 W: no face
@@ -1210,6 +1438,29 @@ class Airflow(unittest.TestCase):
         self.assertAlmostEqual(hottest(result), EXPECTED["fem_coolant_passage"], delta=1.5)
         # the heat the coolant takes stands with its face condition
         self.assertAlmostEqual(result["conditions"][0]["heat"], 19.8, delta=0.3)
+
+    def test_bath_in_a_cup(self):
+        # water in the aluminium cup of 40 mm with 5 W. Filled to the rim it is a free surface:
+        # 54.7 °C with 2.62 W of evaporation (Conduction 54.8 °C with 2.65 W). Under a closed
+        # lid 10 mm above the water no vapour leaves, and none evaporates: 81.5 °C (Conduction
+        # 81.2 °C). (The solver took the surface for a free one there as well: 54.9 °C with
+        # 2.66 W of evaporation.)
+        def run(extra, fill):
+            result = solve(cup(40, 40, 40, 3, 5.0) + extra, "airflow", flow_max_cells=60000,
+                           conditions=[("bath", (TOP,), {"fill_auto": False, "fill_z": fill,
+                                                         "evaporation": True})])
+            self.assertTrue(result["converged"], result["messages"])
+            return result, result["liquids"][0]
+
+        result, bath = run([], 20.0)
+        self.assertAlmostEqual(bath["t_liquid"], 54.7, delta=1.0)
+        self.assertAlmostEqual(bath["evaporation"], 2.62, delta=0.15)
+        self.assertFalse(any("closed container" in line for line in result["summary"]))
+        result, bath = run([((40, 40, 3), (0, 0, 21.5), 0.0, "ABS")], 10.0)
+        self.assertEqual(bath["evaporation"], 0.0)
+        self.assertAlmostEqual(bath["t_liquid"], 81.5, delta=1.5)
+        self.assertTrue(any("evaporation 0 W (none: no vapour leaves a closed container)" in line
+                            for line in result["summary"]))
 
     def test_plate_in_air_stream(self):
         # flat plate in laminar flow, 5 m/s over 100 mm: h = 27.4 W/m²K, 8.9 K above ambient.
@@ -1760,7 +2011,7 @@ EXPECTED = {            # °C of the hottest body (packages: of the junction)
     "fem_housing_hood": 118.8,              # without its floor
     "fem_tube": 79.4,                       # a square tube that lies
     "fem_cup": 85.0,                        # an aluminium cup open at the top
-    "fem_cup_bath": 73.1,                   # °C of the water in it, 20 mm below its rim
+    "fem_cup_bath": 57.1,                   # °C of the water in it, 20 mm below its rim
     "fem_tray": 64.5,
     "fem_upright_gap": (63.4, 48.1),        # °C of a heated upright plate and of the plate 2 mm beside it
     "fem_board_on_posts": 157.6,            # chip on a board on standoffs above a base plate

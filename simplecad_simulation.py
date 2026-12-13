@@ -4926,8 +4926,10 @@ def _walled_air(air, ndi):
     """Air that is walled in all around on a plane through it, across at least one of the
     three axes (the cross-section of a housing, of a tube, of a slot through a wall), as a
     boolean grid, and per axis (the labels of the air on the planes across it, their sizes in
-    cells). `air` marks the cells without a body; beyond the grid lies open air. The air
-    between fins or under a table is open on every plane."""
+    cells). `air` marks the cells without a body; the faces of the grid are open air. The air
+    between fins or under a table is open on every plane. Air that such air surrounds counts
+    with it: in a housing with slots in two walls next to each other, the air that lies in
+    line with both is open on every plane, and inside all the same."""
     walled, planes = np.zeros(air.shape, bool), []
     for axis in range(3):
         structure = ndi.generate_binary_structure(3, 1)
@@ -4942,6 +4944,12 @@ def _walled_air(air, ndi):
                     open_plane[np.unique(labels[(slice(None),) * other + (end,)])] = True
         walled |= ~open_plane[labels]
         planes.append((labels, np.bincount(labels.ravel(), minlength=count + 1)))
+    labels, count = ndi.label(air & ~walled)
+    outside = np.zeros(count + 1, bool)
+    for axis in range(3):
+        for end in (0, -1):
+            outside[np.unique(labels[(slice(None),) * axis + (end,)])] = True
+    walled |= (labels > 0) & ~outside[labels]
     return walled, planes
 
 
@@ -5065,7 +5073,7 @@ def _column_flow(rise, area, width, depth, mean_k):
 # _vent_openings and _vent_flow. Fitted to the Airflow solver with a housing of 70 mm and
 # 1.5 or 3 W inside, 34 or 60 mm high, with slots of 4 × 40 to 20 × 60 mm low and high in
 # opposite walls or in one wall, with single slots of 10 to 30 mm at three heights, without
-# its floor or one wall, and with a tube of 40 mm that lies (15 to 150 mm long). Not fitted,
+# one wall, and with a tube of 40 mm that lies (15 to 150 mm long). Not fitted,
 # and within 2 K of the Airflow solver: a ring and a covered channel that lie; 6 K too warm:
 # the channels of fins under a cover
 VENT_DISCHARGE = 0.45         # discharge coefficient of the openings, with the way through the housing
@@ -5289,14 +5297,19 @@ PIT_SHALLOW = 0.25            # both count less in a space shallower than this s
 #                               opening: by √(depth / (PIT_SHALLOW · width))
 
 
-def _pits(owner, air_index, ndi):
+def _pits(owner, air_index, ndi, opened=None):
     """The spaces of outside air with walls all around that are open at the top and closed
     at the bottom: None without any, or {"cells": the number of its space for every cell
-    (int grid, -1 elsewhere), "area": of the opening in cells, "width": of the opening in
-    cells (of the largest circle that fits in it), "depth": mean depth in cells, "top": the
-    topmost layer of cells of every space}. Such air is walled in on the horizontal plane
-    through it; a space is what hangs together of it. A chimney (open at the bottom under
-    more than half of it) is none, nor is the air between fins (open at their ends)."""
+    (int grid, -1 elsewhere), "island": the number of the space for the cells of a part that
+    stands in it (the cells next to the space that it surrounds on their horizontal plane;
+    -1 elsewhere), "area": of the opening in cells, "width": of the opening in cells (of the
+    largest circle that fits in it), "depth": mean depth in cells, "top": the topmost layer
+    of cells of every space, "rest": whether it lies beside enclosed air on a horizontal
+    plane (the corners that are left of a space of enclosed air, no space of its own)}.
+    Such air is walled in on the horizontal plane through it; a space is what hangs together
+    of it. A chimney (open at the bottom under more than half of it) is none, nor is the air
+    between fins (open at their ends), nor the cells `opened` (bool grid): air under a roof
+    that counts as outside air only because of a face condition."""
     air = np.pad(owner == -1, 1, constant_values=True)
     structure = ndi.generate_binary_structure(3, 1)
     structure[:, :, 0] = structure[:, :, 2] = False                 # within the horizontal planes
@@ -5307,12 +5320,16 @@ def _pits(owner, air_index, ndi):
         open_plane[np.unique(face)] = True
     walled = ~open_plane[labels]
     del labels
+    if opened is not None:
+        walled &= ~np.pad(opened, 1)
     if not walled.any():
         return None
     solid = np.pad((owner >= 0) & (owner != air_index), 1)
+    enclosed = np.pad(owner == air_index, 1)
     spaces, _count = ndi.label(walled)
     cells = np.full(owner.shape, -1)
-    area, width, depth, top = [], [], [], []
+    island = np.full(owner.shape, -1)
+    area, width, depth, top, rest = [], [], [], [], []
     for number, box in enumerate(ndi.find_objects(spaces), start=1):
         if box is None:
             continue
@@ -5329,14 +5346,22 @@ def _pits(owner, air_index, ndi):
         mouth[i[open_above], j[open_above]] = True
         inner = tuple(slice(b.start - 1, b.stop - 1) for b in box)      # without the padding
         cells[inner][mine] = len(area)
+        island[inner][ndi.binary_fill_holes(mine, structure=structure) & ~mine &
+                      ndi.binary_dilation(mine, structure=structure)] = len(area)
         area.append(int(open_above.sum()))
-        width.append(max(1.0, 2.0 * float(ndi.distance_transform_edt(np.pad(mouth, 1)).max()) - 1.0))
+        # (the circle around a cell centre, or around a cell corner: an opening an even
+        # number of cells wide)
+        width.append(max(1.0, 2.0 * float(ndi.distance_transform_edt(np.pad(mouth, 1)).max()) - 1.0,
+                         float(ndi.distance_transform_edt(np.pad(np.kron(mouth, np.ones((2, 2), bool)), 1)).max())))
         depth.append(float(mine.sum()) / len(i))
         top.append(box[2].stop - 2)
+        around = (slice(box[0].start - 1, box[0].stop + 1), slice(box[1].start - 1, box[1].stop + 1), box[2])
+        rest.append(bool((ndi.binary_dilation(spaces[around] == number, structure=structure) &
+                          enclosed[around]).any()))
     if not area:
         return None
-    return {"cells": cells, "area": np.array(area), "width": np.array(width),
-            "depth": np.array(depth), "top": np.array(top)}
+    return {"cells": cells, "island": island, "area": np.array(area), "width": np.array(width),
+            "depth": np.array(depth), "top": np.array(top), "rest": np.array(rest)}
 
 
 # Conduction: a part in the warm air that rises from another part below it (see _rising_air).
@@ -5502,6 +5527,33 @@ def _level_gaps(owner, cells, direction, gap, usable, h, ndi):
     return {"lower": lower, "upper": upper, "width": layers * h, "region": region, "area": area,
             "gap": np.bincount(region, layers, count) * h ** 3 / area,
             "rim": np.bincount(labels[air] - 1, sides[air], count) * h * h}
+
+
+def _upright_gaps(cells, direction, gap, usable, h, shape):
+    """The exposed faces that look at each other across an upright air gap of at most
+    GAP_LIMIT (a part beside a wall, the two walls of a channel), for the Conduction solver:
+    (first, second, width) with the indices of the two faces of every pair (the first one
+    looks along +x or +y) and the gap between them in m; empty without any.
+    `cells`: (I, J, K) of the solid cell of every exposed face, `direction`: 2 · axis + (1 for
+    the + side), `gap`: the air in front of every face in m (see _facing_gaps), `usable`: the
+    faces that exchange heat with the air, `h`: cell size in m, `shape`: of the cell grid."""
+    _nx, ny, nz = shape
+    first, second, width = [np.zeros(0, np.int64)], [np.zeros(0, np.int64)], [np.zeros(0)]
+    flat = (cells[0].astype(np.int64) * ny + cells[1]) * nz + cells[2]
+    for axis, stride in ((0, ny * nz), (1, nz)):
+        ahead = np.nonzero((direction == 2 * axis + 1) & usable & (gap > 0.5 * h) & (gap < GAP_LIMIT + 0.5 * h))[0]
+        back = np.nonzero((direction == 2 * axis) & usable)[0]
+        if not len(ahead) or not len(back):
+            continue
+        layers = np.rint(gap[ahead] / h).astype(np.int64)
+        order = np.argsort(flat[back])
+        wanted = flat[ahead] + (layers + 1) * stride
+        at = np.minimum(np.searchsorted(flat[back][order], wanted), len(order) - 1)
+        found = flat[back][order[at]] == wanted
+        first.append(ahead[found])
+        second.append(back[order[at[found]]])
+        width.append(layers[found] * h)
+    return np.concatenate(first), np.concatenate(second), np.concatenate(width)
 
 
 def _gap_share(rise, gap, area, rim, film, mean_k):
@@ -5983,6 +6035,8 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
     h = h_mm / 1000.0
     # a space behind a narrow opening whose faces carry a face condition stays outside air:
     # the condition says what happens at these faces, as enclosed air it would hide them
+    # (free air, as before it was told from the outside: `uncovered` keeps it out of _pits)
+    uncovered = None
     if sheltered is not None and any(c["targets"] for c in conditions):
         grid_faces = [origin[a] + np.arange(shape[a] + 1) * h_mm for a in range(3)]
         labels, _count = ndi.label(sheltered)
@@ -5995,6 +6049,7 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
         if opened:
             opened = np.isin(labels, sorted(opened))
             owner[opened] = -1
+            uncovered = opened
             sheltered &= ~opened
             cavity_cells = int((owner == air_index).sum())
         del labels
@@ -6015,7 +6070,9 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                                            0.5 * h_mm)
                 opened |= set(np.unique(labels[seeds]).tolist()) - {0}
             if opened:
-                owner[np.isin(labels, sorted(opened))] = -1
+                opened = np.isin(labels, sorted(opened))
+                owner[opened] = -1
+                uncovered = opened if uncovered is None else uncovered | opened
                 sheltered_cells = min(sheltered_cells, int((owner == air_index).sum()))
                 cavity_cells = int((owner == air_index).sum())
             del labels
@@ -6908,12 +6965,25 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
     # that face each other, c: their conductance)
     gaps = None
     if settings["convection"] != "fixed":
+        usable = in_air & ~own_convection & (face_body != air_index)
         gaps = _level_gaps(owner, (I[face_element], J[face_element], K[face_element]), face_dir,
-                           level_gap, in_air & ~own_convection & (face_body != air_index), h, ndi)
+                           level_gap, usable, h, ndi)
+        # … and so does the heat that crosses an upright gap (see face_coefficients): its pairs
+        # of faces come after those of the horizontal gaps
+        upright = _upright_gaps((I[face_element], J[face_element], K[face_element]), face_dir,
+                                face_gap, usable, h, shape)
+        if gaps is None and len(upright[0]):
+            gaps = {"lower": upright[0][:0], "upper": upright[0][:0], "width": np.zeros(0),
+                    "region": upright[0][:0], "area": np.zeros(0), "gap": np.zeros(0), "rim": np.zeros(0)}
+        if gaps is not None:
+            gaps["first"], gaps["second"], gaps["across"] = upright
+            gaps["side_area"] = 0.5 * (face_area[upright[0]] + face_area[upright[1]])
+        del usable, upright
     if gaps is not None:
-        n_pairs = len(gaps["lower"])
+        n_pairs = len(gaps["lower"]) + len(gaps["first"])
         rows = np.repeat(np.arange(4 * n_pairs), 2)
-        columns = np.stack([face_nodes[gaps["lower"]].ravel(), face_nodes[gaps["upper"]].ravel()], 1).ravel()
+        columns = np.stack([face_nodes[np.r_[gaps["lower"], gaps["first"]]].ravel(),
+                            face_nodes[np.r_[gaps["upper"], gaps["second"]]].ravel()], 1).ravel()
         signs = np.tile([1.0, -1.0], 4 * n_pairs)
         gaps["all"] = sp.csr_matrix((signs, (rows, columns)), shape=(4 * n_pairs, n_nodes))
         signs[np.isin(columns, fixed_nodes)] = 0.0             # held nodes take no part
@@ -6924,7 +6994,7 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
         gaps["fade"] = np.clip(2.0 * (1.0 - gaps["width"] / np.minimum(GAP_REACH * depth, GAP_LIMIT)[gaps["region"]]),
                                0.0, 1.0)
         gaps.update(c=np.zeros(4 * n_pairs), new=np.zeros(4 * n_pairs), nodal=np.zeros(n_nodes),
-                    share=np.ones(len(gaps["area"])), coarse=None)
+                    level=np.zeros(4 * len(gaps["lower"])), share=np.ones(len(gaps["area"])), coarse=None)
     del level_gap
 
     # the air that passes through the openings of a housing takes heat from its air: a
@@ -6956,9 +7026,15 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
         vents["beside"] = sp.csr_matrix((np.repeat(fade, 8), (np.repeat(nearest, 8),
                                                               conn[vents["elements"][mine]].ravel())),
                                         shape=(len(vents["space"]), n_nodes))
+        # (an opening that is the nearest one for no cell of its space: the mean of the space)
+        lone = np.nonzero(np.bincount(nearest, minlength=len(vents["space"])) == 0)[0]
+        if len(lone):
+            vents["beside"] = (vents["beside"] + sp.csr_matrix(
+                (np.ones(len(lone)), (lone, vents["space"][lone])),
+                shape=(len(vents["space"]), vents["spaces"])) @ vents["mean"]).tocsr()
         vents.update(through=np.zeros(vents["spaces"]), exchange=np.zeros(len(vents["space"])),
                      new=None, flow=np.zeros(vents["spaces"]), nodal=np.zeros(n_nodes))
-        del of_space, per_corner, at_nodes, lowest, highest, level, mean_level, nearest, mine, fade
+        del of_space, per_corner, at_nodes, lowest, highest, level, mean_level, nearest, mine, fade, lone
         del vents["elements"], vents["element_space"], vents["element_height"], vents["span"]
         del vents["element_near"], vents["element_distance"]
 
@@ -7002,26 +7078,38 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
         del element_at, plume_cells, gives_heat
 
     # the faces in spaces that are open at the top: see _pits
-    pits = _pits(owner, air_index, ndi) if settings["convection"] != "fixed" else None
+    pits = _pits(owner, air_index, ndi, uncovered) if settings["convection"] != "fixed" else None
+    del uncovered
     if pits is not None:
         beside = [np.clip(c[face_element] + np.where(face_dir // 2 == axis, 2 * (face_dir % 2) - 1, 0),
                           0, shape[axis] - 1) for axis, c in enumerate((I, J, K))]
         inside = pits["cells"][tuple(beside)]
+        # the rim: the faces of the walls along the topmost layers of the space (a sixth of
+        # its depth). Not the faces of a part that stands in the space, whose air this is,
+        # nor faces that look up or down (the underside of a lid with a hole). Where such a
+        # face gives the air no heat (insulated, held, with a coefficient of its own) the air
+        # passes it without being warmed: `rim_area` counts it, `rim` does not
+        layers = np.maximum(1, np.round(pits["depth"] / 6.0)).astype(int)
+        at_rim = np.nonzero((inside >= 0) & (face_dir < 4) & (face_body != air_index))[0]
+        at_rim = at_rim[(beside[2][at_rim] > (pits["top"] - layers)[inside[at_rim]]) &
+                        (pits["island"][I[face_element[at_rim]], J[face_element[at_rim]],
+                                        K[face_element[at_rim]]] != inside[at_rim])]
+        rim_area = np.bincount(inside[at_rim], face_area[at_rim], len(pits["area"]))
+        along = (at_rim, inside[at_rim])
         inside[~in_air | own_convection | (face_body == air_index)] = -1
         chosen = np.nonzero(inside >= 0)[0]
         if not len(chosen):
             pits = None
         else:
-            # the rim: the faces along the topmost layers of the space (a sixth of its depth)
-            layers = np.maximum(1, np.round(pits["depth"] / 6.0)).astype(int)
-            at_rim = beside[2][chosen] > (pits["top"] - layers)[inside[chosen]]
-            pits.update(faces=chosen, of=inside[chosen], rim=chosen[at_rim], rim_of=inside[chosen][at_rim],
+            at_rim = at_rim[inside[at_rim] >= 0]
+            pits.update(faces=chosen, of=inside[chosen], rim=at_rim, rim_of=inside[at_rim], rim_area=rim_area,
+                        along=along[0], along_of=along[1],
                         height=h * np.minimum(pits["depth"], 0.5 * pits["width"]),
                         opening=h * h * pits["area"], share=np.ones(len(pits["area"])),
                         inflow=np.full(len(pits["area"]), float(ambient)),
                         full=np.sqrt(np.clip(pits["depth"] / (PIT_SHALLOW * pits["width"]), 0.0, 1.0)))
-            del pits["cells"]
-        del beside, inside, chosen
+            del pits["cells"], pits["island"]
+        del beside, inside, chosen, layers, at_rim, rim_area, along
 
     def face_coefficients(T):
         """(convection h, radiation h) per exposed face for the nodal temperatures T."""
@@ -7033,12 +7121,14 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                 np.maximum(exposed_area, 1e-30)
             convection = _natural_h(mean[face_body] - ambient, air_length, orientation) * \
                 top_share(face_t)
+            kept = np.ones(len(face_t))            # of the convection of a free face
             if in_channel.any():
                 rise = np.maximum(mean - ambient, 0.05)
                 rise[air_index] = 0.0
-                convection[in_channel] *= _channel_factor(
+                kept[in_channel] = _channel_factor(
                     rise[face_body[in_channel]], face_gap[in_channel], air_length[in_channel],
                     rise[face_facing[in_channel]] / rise[face_body[in_channel]])
+                convection[in_channel] *= kept[in_channel]
             if pits is not None:
                 face_ambient[pits["faces"]] = ambient
             if len(plume_faces):
@@ -7062,7 +7152,7 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                 own = np.maximum(np.maximum(face_t[plume_faces] - ambient, below), 1e-9)
                 draught = 1.0 - (1.0 - draught) * (below / own) ** PLUME_OWN
                 convection[plume_faces] /= 1.0 - draught * warmer / own
-            if gaps is not None:
+            if gaps is not None and len(gaps["lower"]):
                 # the faces of a narrow horizontal gap: of their free-air convection the share
                 # stays by which the air in the gap is exchanged (see _gap_share); the rest of
                 # the heat crosses the gap to the face on the other side
@@ -7083,16 +7173,16 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                 # reaches the faces on top either: see top_share)
                 free_area[lower] = face_area[lower] * (1.0 - still)
                 free_area[upper] = face_area[upper] * (1.0 - still)
-                gaps["new"] = np.repeat(still * layer[region] / gaps["width"] * weight / 4.0, 4)
+                gaps["level"] = np.repeat(still * layer[region] / gaps["width"] * weight / 4.0, 4)
             if pits is not None:
                 # the faces in a space that is open at the top: the air that reaches them has
                 # come in past the rim (PIT_WARM), and together they give off no more than
                 # the exchange through the opening carries (PIT_FLOW, PIT_TAKE); both less in
                 # a shallow space (PIT_SHALLOW)
                 faces, of, count = pits["faces"], pits["of"], len(pits["opening"])
-                rim = np.bincount(pits["rim_of"], face_t[pits["rim"]] * face_area[pits["rim"]], count) / \
-                    np.maximum(np.bincount(pits["rim_of"], face_area[pits["rim"]], count), 1e-30)
-                inflow = ambient + pits["full"] * PIT_WARM * np.maximum(rim - ambient, 0.0)
+                rim = np.bincount(pits["rim_of"], (face_t[pits["rim"]] - ambient) * face_area[pits["rim"]],
+                                  count) / np.maximum(pits["rim_area"], 1e-30)
+                inflow = ambient + pits["full"] * PIT_WARM * np.maximum(rim, 0.0)
                 air_at = np.maximum(face_ambient[faces], inflow[of])
                 gives = np.maximum(convection[faces] * face_area[faces] * (face_t[faces] - air_at), 0.0)
                 supply = np.bincount(of, gives, count)
@@ -7104,7 +7194,19 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                     1.0 - 1.0 / np.sqrt(1.0 + (supply / np.maximum(carried, 1e-30)) ** 2))
                 pits["inflow"] = inflow
                 convection[faces] *= pits["share"][of]
+                kept[faces] *= pits["share"][of]
                 face_ambient[faces] = air_at
+            if gaps is not None:
+                # the two faces of an upright gap: what they lose in convection against free
+                # faces (between the walls of a channel, in a space open at the top) crosses
+                # the gap by conduction through its air instead, from the warmer face to the
+                # colder one. In the Airflow solver a block of 80 °C that stands 2 mm from the
+                # walls of a plastic cup passes them 0.73 of its 2 W that way, at 12 W/m²K
+                # (conductivity over gap: 13); with a free supply of air on both faces
+                # nothing crosses
+                still = 1.0 - np.maximum(kept[gaps["first"]], kept[gaps["second"]])
+                gaps["new"] = np.r_[gaps["level"], np.repeat(
+                    still * AIR_CONDUCTIVITY / gaps["across"] * gaps["side_area"] / 4.0, 4)]
         if len(column_faces):              # the air below an opening in the top of a housing
             warmer = np.bincount(column_of, face_t[column_faces] - ambient, len(column_cells)) / column_cells
             convection[column_faces] = (
@@ -7124,6 +7226,12 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
             extra[evaporating] = face_evaporation[evaporating] * _evaporation_h(
                 face_t[evaporating], ambient, convection[evaporating], 1.0)
             evaporation_h[:] = extra
+            # the vapour leaves into the air of the room, whatever the air at the surface
+            # counts as (a bath in a space open at the top, in rising air): both together
+            # are one coefficient towards a temperature between the two
+            warmed = np.nonzero(evaporating & (face_ambient != ambient))[0]
+            face_ambient[warmed] = (convection[warmed] * face_ambient[warmed] + extra[warmed] * ambient) / \
+                np.maximum(convection[warmed] + extra[warmed], 1e-30)
             convection = convection + extra
         if conditions:
             convection = np.where(own_convection, own_h, convection)
@@ -7343,10 +7451,15 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                         exchange["coarse"] = (exchange["free"] @ prolongation).tocsr()
                     coarse_matrix = coarse_matrix + exchange["coarse"].T @ \
                         sp.diags(exchange["diagonal"]) @ exchange["coarse"]
-                if gaps is not None:
+                if gaps is not None and len(gaps["lower"]):
+                    # the coarse blocks take the heat across the horizontal gaps. That across
+                    # the upright ones stays with the Jacobi part: it would join the blocks
+                    # of two walls over their whole height (a heat sink with 11 fins took a
+                    # third longer), and the solver needs no more steps without it
+                    n_level = 4 * len(gaps["lower"])
                     if gaps["coarse"] is None:
-                        gaps["coarse"] = (gaps["free"] @ prolongation).tocsr()
-                    coarse_matrix = coarse_matrix + gaps["coarse"].T @ sp.diags(gaps["c"]) @ gaps["coarse"]
+                        gaps["coarse"] = (gaps["free"][:n_level] @ prolongation).tocsr()
+                    coarse_matrix = coarse_matrix + gaps["coarse"].T @ sp.diags(gaps["c"][:n_level]) @ gaps["coarse"]
                 coarse["lu"] = spla.splu(coarse_matrix.tocsc())
             lu = coarse["lu"]
 
@@ -7665,16 +7778,21 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
     q_pits = 0.0
     if pits is not None:
         # the spaces open at the top whose faces are held back, the largest openings first
-        # (not the small ones, a screw hole: less than 2 % of the faces in the air)
+        # (unless all of them together are small, screw holes: less than 2 % of the faces in
+        # the air; and not the corners that are left of a space of enclosed air, which its
+        # message covers); a space is named after the part that forms its rim
         count = len(pits["opening"])
         given = np.bincount(pits["of"], convection_flow[pits["faces"]], count)
-        faces_of = np.bincount(pits["of"], face_area[pits["faces"]], count)
-        held = [int(n) for n in np.argsort(-pits["opening"])
-                if (pits["share"][n] < 0.9 or pits["inflow"][n] > ambient + 2.0)
-                and faces_of[n] > 0.02 * face_area[in_air].sum()]
+        held = [int(n) for n in np.argsort(-pits["opening"], kind="stable")
+                if (pits["share"][n] < 0.9 or pits["inflow"][n] > ambient + 2.0) and given[n] > 0.0
+                and not pits["rest"][n]]
+        if np.bincount(pits["of"], face_area[pits["faces"]], count)[held].sum() <= 0.02 * face_area[in_air].sum():
+            held = []
         q_pits = float(given[held].sum())
         for n in held[:2]:
-            mine = pits["faces"][pits["of"] == n]
+            mine = pits["along"][pits["along_of"] == n]
+            if not len(mine):
+                mine = pits["faces"][pits["of"] == n]
             name = bodies[int(np.bincount(face_body[mine]).argmax())]["name"]
             messages.append(
                 f"Space open at the top in '{name}' (opening {pits['opening'][n] * 1e4:.3g} cm², "
@@ -7687,8 +7805,8 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                             "top are treated the same way.")
     if vents is not None:
         # the spaces whose openings carry most
-        carried = vents["through"] * (vents["inlet"] @ T - ambient) + np.bincount(
-            vents["space"], vents["exchange"] * (vents["beside"] @ T - ambient), vents["spaces"])
+        carried = vents["through"] * (vents["inlet"] @ (T - ambient)) + np.bincount(
+            vents["space"], vents["exchange"] * (vents["beside"] @ (T - ambient)), vents["spaces"])
         openings = np.bincount(vents["space"], minlength=vents["spaces"])
         vent_area = np.bincount(vents["space"], vents["area"], vents["spaces"])
         busy = [int(space) for space in np.argsort(-carried)
@@ -7709,11 +7827,20 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
     if gaps is not None:
         # the gaps whose air is exchanged slowly, the widest areas first
         count = len(gaps["area"])
-        across = np.bincount(gaps["region"], (gaps["c"] * (gaps["all"] @ T)).reshape(-1, 4).sum(1), count)
+        crossing = (gaps["c"] * (gaps["all"] @ T)).reshape(-1, 4).sum(1)        # W per pair of faces
+        across = np.bincount(gaps["region"], crossing[:len(gaps["lower"])], count)
         per_gap = np.bincount(gaps["region"], gaps["pair_area"], count)
         free_share = 1.0 - (1.0 - gaps["share"]) * np.bincount(
-            gaps["region"], gaps["fade"] * gaps["pair_area"], count) / per_gap
-        q_gaps = float(np.abs(across).sum())
+            gaps["region"], gaps["fade"] * gaps["pair_area"], count) / np.maximum(per_gap, 1e-30)
+        # the upright gaps: per pair of parts what goes from the one with the lower number to
+        # the other; between two walls of one part, what crosses from wall to wall
+        body_a, body_b = face_body[gaps["first"]], face_body[gaps["second"]]
+        beside, sides = np.unique(np.minimum(body_a, body_b) * (air_index + 1) + np.maximum(body_a, body_b),
+                                  return_inverse=True)
+        upright = crossing[len(gaps["lower"]):]
+        upright = np.bincount(sides, np.where(body_a > body_b, -upright, np.where(
+            body_a == body_b, np.abs(upright), upright)), len(beside))
+        q_gaps = float(np.abs(across).sum() + np.abs(upright).sum())
         still_gaps = [int(r) for r in np.argsort(-gaps["area"]) if free_share[r] < 0.7]
         for r in still_gaps[:3]:
             members = np.nonzero(gaps["region"] == r)[0]
@@ -7730,6 +7857,20 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
         if len(still_gaps) > 3:
             more = len(still_gaps) - 3
             messages.append(f"{more} more narrow air gap{' is' if more == 1 else 's are'} treated the same way.")
+        for n in [int(n) for n in np.argsort(-np.abs(upright))
+                  if abs(upright[n]) > 0.02 * max(total_in, 1e-12)][:2]:
+            members = np.nonzero(sides == n)[0]
+            weight = gaps["side_area"][members] * gaps["c"][4 * (len(gaps["lower"]) + members)]
+            warm, cold = divmod(int(beside[n]), air_index + 1)
+            if upright[n] < 0.0:
+                warm, cold = cold, warm
+            where, source = (f"in '{bodies[warm]['name']}'", "from wall to wall") if warm == cold else (
+                f"between '{bodies[warm]['name']}' and '{bodies[cold]['name']}'", f"from '{bodies[warm]['name']}'")
+            messages.append(
+                f"Upright air gap {where} "
+                f"({np.average(gaps['across'][members], weights=np.maximum(weight, 1e-30)) * 1000.0:.3g} mm): "
+                f"{abs(upright[n]):.3g} W cross it through its air, {source} (an estimate; the "
+                "Airflow solver solves this air).")
     if abs(balance_error) > (0.05 if transient else 0.02):
         messages.append(f"⚠ Heat balance off by {balance_error:+.1%}; the result is not converged"
                         + (" (use more time steps)." if transient else "."))
@@ -7943,7 +8084,7 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
     if q_between > 0.005 * max(total_in, 1e-12):
         summary.append(f"Radiation from part to part: {q_between:.3g} W")
     if q_gaps > 0.005 * max(total_in, 1e-12):
-        summary.append(f"Through the air of narrow gaps, from part to part: {q_gaps:.3g} W")
+        summary.append(f"Through the air of narrow gaps, from face to face: {q_gaps:.3g} W")
     q_openings = float(convection_flow[column_faces].sum())
     if abs(q_openings) > 0.005 * max(total_in, 1e-12):
         summary.append(f"With the air that rises through openings in the top: {q_openings:.3g} W "

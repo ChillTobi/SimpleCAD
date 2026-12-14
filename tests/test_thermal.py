@@ -910,20 +910,26 @@ class Conduction(unittest.TestCase):
         # surface to the air; filled to the rim 54.1 °C with 8.12 W. (With the exchange through
         # the opening as the only limit and the surface held back like the dry faces: 56.1 °C,
         # and 0.08 W from the surface to the air.)
-        def run(level):
-            result = solve(cup(80, 80, 40, 3, 14.0), "thermal", cell_mm=2.0, conditions=[
+        def run(level, blocks=cup(80, 80, 40, 3, 14.0)):
+            result = solve(blocks, "thermal", cell_mm=2.0, conditions=[
                 ("bath", (TOP,), {"fill_auto": False, "fill_z": level, "evaporation": True})])
             self.assertLess(abs(result["balance_error"]), 0.001)
             return result, result["liquids"][0]
+
+        def share(result):
+            note = [message for message in result["messages"] if message.startswith("Space open at the top")]
+            self.assertEqual(len(note), 1)
+            return float(note[0].split("by evaporation, ")[1].split("%")[0])
 
         low, bath = run(-10.0)
         self.assertAlmostEqual(bath["t_liquid"], 52.8, delta=2.5)
         self.assertAlmostEqual(bath["evaporation"], 7.96, delta=0.4)
         self.assertGreater(bath["convection"], 0.3)
-        # nearly a free surface: named for its dry faces, with the share of the vapour
-        note = [message for message in low["messages"] if message.startswith("Space open at the top")]
-        self.assertEqual(len(note), 1)
-        self.assertGreater(float(note[0].split("by evaporation, ")[1].split("%")[0]), 90.0)
+        # nearly a free surface: named for its dry faces, with the share of the vapour (97 %;
+        # the cup of 40 mm with the water 10 mm below its rim 56 %)
+        self.assertGreater(share(low), 94.0)
+        narrow, _small = run(10.0, cup(40, 40, 40, 3, 5.0))
+        self.assertLess(share(narrow), 70.0)
         _full, free = run(20.0)
         self.assertAlmostEqual(free["t_liquid"], 54.1, delta=1.0)
         self.assertAlmostEqual(free["evaporation"], 8.12, delta=0.3)
@@ -932,7 +938,7 @@ class Conduction(unittest.TestCase):
     def test_bath_under_a_lid(self):
         # the same cup with the water 10 mm below its rim, under a plastic lid with a hole: the
         # vapour leaves with what the hole exchanges. From the open cup to the closed one:
-        # 62.7 °C (2.00 W of evaporation), a hole of 20 mm 63.7 °C (1.69 W), of 10 mm 73.1 °C
+        # 62.9 °C (2.02 W of evaporation), a hole of 20 mm 63.7 °C (1.69 W), of 10 mm 73.1 °C
         # (0.83 W), closed 81.2 °C (none). The Airflow solver, with 60 000 / 150 000 cells:
         # 63.6 / 63.1 °C, 62.2 / 64.4 °C (1.81 / 1.70 W), 72.2 / 73.6 °C (0.91 / 0.87 W),
         # 81.5 / 82.4 °C: a lid with a hole of 20 mm holds back little more than the rim does.
@@ -981,6 +987,53 @@ class Conduction(unittest.TestCase):
         self.assertAlmostEqual(covered["liquids"][0]["t_liquid"], 72.6, delta=1.5)
         self.assertTrue(any(message.startswith("Air gap of 3 mm between 'C0 (Water)' and 'B5'")
                             for message in covered["messages"]))
+
+    def test_baths_in_two_cups(self):
+        # two cups of 40 mm side by side with the water 10 mm below their rims, under one bath
+        # condition or one each: the rim holds back the vapour of each surface by its own size.
+        # 63.4 °C under one condition, 62.9 °C under one each. (The size was taken from all the
+        # liquid of the condition: under one condition 58.3 °C, the rim held back 1 % of the
+        # vapour instead of 40 %.)
+        def shifted(dx):
+            return [(size, (at[0] + dx, at[1], at[2]), power, material)
+                    for size, at, power, material in cup(40, 40, 40, 3, 5.0)]
+
+        def bath(*faces):
+            return ("bath", faces, {"fill_auto": False, "fill_z": 10.0, "evaporation": True})
+
+        blocks = shifted(-40.0) + shifted(40.0)
+        one = solve(blocks, "thermal", cell_mm=1.5, conditions=[bath((0, TOP), (5, TOP))])
+        each = solve(blocks, "thermal", cell_mm=1.5, conditions=[bath((0, TOP)), bath((5, TOP))])
+        for result in (one, each):
+            self.assertLess(abs(result["balance_error"]), 0.001)
+        apart = one["liquids"][0]["t_liquid"]
+        self.assertAlmostEqual(apart, 62.9, delta=1.0)
+        for bath_each in each["liquids"]:
+            self.assertAlmostEqual(bath_each["t_liquid"], apart, delta=1.0)
+
+    def test_bath_in_a_cup_on_a_plate(self):
+        # the cup on a large plastic plate: its space is small against the faces of the plate,
+        # but the vapour that its rim holds back is the liquid's largest heat path, so the space
+        # is still named. (Spaces under 2 % of the faces in the air were left out as screw holes.)
+        blocks = [(size, (at[0], at[1], at[2] + 1.5), power, material)
+                  for size, at, power, material in cup(40, 40, 40, 3, 5.0)] + \
+            [((300, 300, 3), (0, 0, -20), 0.0, "ABS")]
+        result = solve(blocks, "thermal", cell_mm=2.5, conditions=[
+            ("bath", (TOP,), {"fill_auto": False, "fill_z": 11.5, "evaporation": True})])
+        note = [message for message in result["messages"] if message.startswith("Space open at the top")]
+        self.assertEqual(len(note), 1, result["messages"])
+        self.assertIn("by evaporation", note[0])
+        self.assertTrue(any(line.startswith("From the faces in spaces open at the top") for line in result["summary"]))
+
+    def test_bath_in_a_narrow_cup(self):
+        # a cup of 20 mm (14 mm inside) with the water 10 mm below the rim takes the rim hold of
+        # the narrowest surface fitted, 34 mm: 65.3 °C, Airflow (60 000 cells) 63.5 °C with
+        # 0.38 W of evaporation. (Run on to it, the hold read 67.9 °C with 0.27 W.)
+        result = solve(cup(20, 20, 40, 3, 1.75), "thermal", cell_mm=1.5, conditions=[
+            ("bath", (TOP,), {"fill_auto": False, "fill_z": 10.0, "evaporation": True})])
+        bath = result["liquids"][0]
+        self.assertAlmostEqual(bath["t_liquid"], 63.5, delta=2.5)
+        self.assertAlmostEqual(bath["evaporation"], 0.38, delta=0.06)
 
     def test_spaces_with_conditions(self):
         # a plastic cup whose walls are insulated, its aluminium floor gives off 2 W: no face
@@ -1487,7 +1540,7 @@ class Airflow(unittest.TestCase):
         # a hole of 10 mm, 0.91 W leave through the hole and the water reads 72.2 °C. Under
         # a closed lid no vapour leaves, and none evaporates: 81.5 °C. (The solver took the
         # evaporation of a free plate of the size of the surface, whatever stood around the
-        # water: 2.62 W and 54.7 °C to the rim, 2.66 W and 54.9 °C under either lid.)
+        # water: 2.62 W and 54.7 °C to the rim, 2.66 W and 54.9 °C under the lid with the hole.)
         def lid(hole):
             if not hole:
                 return [((40, 40, 3), (0, 0, 21.5), 0.0, "ABS")]
@@ -1510,6 +1563,10 @@ class Airflow(unittest.TestCase):
         self.assertAlmostEqual(bath["evaporation"], 2.38, delta=0.15)
         self.assertFalse(any("closed container" in line for line in result["summary"]))
         self.assertTrue(any(f"evaporation {bath['evaporation']:.4g} W" in line for line in result["summary"]))
+        # what the water takes from its walls leaves by convection, evaporation and radiation
+        self.assertGreater(bath["radiation"], 0.1)
+        self.assertAlmostEqual(bath["heat"], bath["to_air"] + bath["evaporation"] + bath["radiation"], delta=1e-6)
+        self.assertTrue(any(f"radiation {bath['radiation']:.4g} W" in line for line in result["summary"]))
         result, bath = run(lid(10.0), 10.0)
         self.assertAlmostEqual(bath["t_liquid"], 72.2, delta=1.5)
         self.assertAlmostEqual(bath["evaporation"], 0.91, delta=0.12)
@@ -1553,6 +1610,36 @@ class Airflow(unittest.TestCase):
         self.assertAlmostEqual(bath["stored"], 1.40, delta=0.25)
         self.assertLess(abs(result["balance_error"]), 0.005)
         self.assertTrue(any("still warming it" in line for line in result["summary"]))
+
+    def test_bath_in_a_sealed_box(self):
+        # no side of the air box is open: the vapour has nowhere to go, so nothing evaporates,
+        # as in a closed container. (The vapour was solved in the sealed air: with two sides of
+        # symmetry the run stopped with an error, with walls all round it did not settle.)
+        sides = {"-X": "symmetry", "-Y": "symmetry", "+X": "wall_fixed", "+Y": "wall_fixed",
+                 "-Z": "wall_fixed", "+Z": "wall"}
+        result = solve(cup(40, 40, 40, 3, 5.0), "airflow", flow_max_cells=20000, flow_sides=sides,
+                       flow_space=30.0, flow_below=20.0, flow_above=40.0,
+                       conditions=[("bath", (TOP,), {"fill_auto": False, "fill_z": 10.0,
+                                                     "evaporation": True})])
+        self.assertTrue(result["converged"], result["messages"])
+        self.assertEqual(result["liquids"][0]["evaporation"], 0.0)
+        self.assertFalse(any("does not come to rest" in message for message in result["messages"]))
+        self.assertTrue(any("(none: no vapour leaves a closed container)" in line for line in result["summary"]))
+
+    def test_liquid_flow_over_time(self):
+        # the water in the cup over 30 minutes, once well mixed and once with its flow solved:
+        # both store the heat of water and read 55.0 °C. (The solved liquid took the heat
+        # capacity of air for its cp and read 76.6 °C.)
+        def run(**model):
+            result = solve(cup(40, 40, 40, 3, 5.0), "airflow", flow_max_cells=20000, radiation=False,
+                           analysis="transient", duration_s=1800.0, time_steps=6,
+                           conditions=[("bath", (TOP,), dict({"fill_auto": False, "fill_z": 20.0,
+                                                              "evaporation": False}, **model))])
+            return result["liquids"][0]
+
+        mixed, solved = run(), run(liquid_model="flow")
+        self.assertAlmostEqual(mixed["t_liquid"], 55.0, delta=1.5)
+        self.assertAlmostEqual(solved["t_liquid"], mixed["t_liquid"], delta=1.5)
 
     def test_plate_in_air_stream(self):
         # flat plate in laminar flow, 5 m/s over 100 mm: h = 27.4 W/m²K, 8.9 K above ambient.

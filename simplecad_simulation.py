@@ -5345,27 +5345,32 @@ PIT_TAKE = 0.8                # ΔT at most this share of the rise of the faces 
 PIT_SHALLOW = 0.25            # both count less in a space shallower than this share of the width of its
 #                               opening: by √(depth / (PIT_SHALLOW · width))
 # A liquid that stands below the rim of its container. The exchange through the opening (PIT_FLOW)
-# holds its vapour back only where the opening is smaller than the surface, a lid with a hole:
-# the air comes in as dry as the room's, the walls add no vapour to it, and the vapour makes it
-# lighter. But the rim keeps the air off the surface that would sweep in from the sides. That
-# counts at a small surface (PIT_RIM_SIZE), and most with the rim about 10 mm above the liquid
-# (PIT_RIM_DEPTH): over a lower rim the air still sweeps in, and above a deeper level the air in
-# the container turns over by itself. Airflow solver (60 000 cells), aluminium cups 40 mm tall
-# with the water 5 / 10 / 20 / 30 mm below the rim, as a share of what it evaporates at the rim
-# at the same temperature: 34 mm inside with 5 W 0.71 / 0.58 / 0.57 … 0.78 / 0.71 … 0.76 (the
-# ranges: 60 000 to 300 000 cells), 54 mm with 9 W 0.90 / 0.71 / 0.87 / 0.93, 74 mm with 14 W
-# 0.86 / 0.99 / 1.00 / 1.07. The flow above the deeper levels does not settle. The air above the
-# water of the cup of 34 mm, 20 mm below the rim, settles in one of two patterns: 60.2 or 63.3 °C
-# on 150 000 cells, depending only on the start of the solver, 61.0 °C on 60 000 and 62.2 °C on
-# 300 000. Conduction follows within 1.8 K apart from that case (2.3 K against 63.3 °C).
-# Not used for the fit: a plastic cup of 34 mm
-# with the water 10 and 30 mm below the rim (0.7 K and 0.6 … 2.3 K too warm here) and an
-# aluminium trough of 74 x 24 mm with the water 10 mm below it (0.3 K).
+# holds its vapour back most where the opening is smaller than the surface, a lid with a hole, and
+# in a space only a few millimetres deep, where little air turns over (15 % of the vapour 1 mm
+# below an open rim, 6 % at 8 mm): the air comes in as dry as the room's, the walls add no vapour
+# to it, and the vapour makes it lighter. But the rim keeps the air off the surface that would
+# sweep in from the sides. That counts at a small surface (PIT_RIM_SIZE), and most with the rim
+# about 10 mm above the liquid (PIT_RIM_DEPTH): over a lower rim the air still sweeps in, and
+# above a deeper level the air in the container turns over by itself. Airflow solver (60 000
+# cells), aluminium cups 40 mm tall with the water 5 / 10 / 20 / 30 mm below the rim, as a share
+# of what it evaporates at the rim at the same temperature: 34 mm inside with 5 W 0.71 / 0.58 /
+# 0.57 … 0.78 / 0.71 … 0.76 (the ranges: 60 000 to 300 000 cells), 54 mm with 9 W 0.90 / 0.71 /
+# 0.87 / 0.93, 74 mm with 14 W 0.86 / 0.99 / 1.00 / 1.07. The flow above the deeper levels does
+# not settle. The air above the water of the cup of 34 mm, 20 mm below the rim, settles in one of
+# two patterns: 60.2 or 63.3 °C on 150 000 cells, depending only on the start of the solver,
+# 61.0 °C on 60 000 and 62.2 °C on 300 000. Conduction follows within 1.8 K apart from that case
+# (2.3 K against 63.3 °C). Not used for the fit: a plastic cup of 34 mm with the water 10 and 30 mm below
+# the rim (0.7 K and 0.6 … 2.3 K too warm here) and an aluminium trough of 74 x 24 mm with the
+# water 10 mm below it (0.3 K).
 PIT_RIM_HOLD = 0.66           # the share of the vapour that the rim around a very narrow surface holds back;
 PIT_RIM_SIZE = 0.039          #   half of it at this length of the surface (its longer side, m), falling
 #                               with the 4th power of the length;
 PIT_RIM_DEPTH = 0.010         #   most with the rim this high above the liquid (m): less with a lower rim
 #                               (by the height) and with a higher one (by 1 / √height)
+PIT_RIM_FITTED = 0.034        # a narrower surface takes the hold of this length (m), the narrowest fitted:
+#                               cups of 30 and 20 mm (24 and 14 mm inside, water 10 mm below the rim)
+#                               then read 0.1 … 0.3 K and 1.4 … 1.8 K warmer than the Airflow solver
+#                               (2.6 … 2.9 K and 4.2 … 4.4 K with the hold run on to them)
 
 
 def _pits(owner, air_index, ndi, opened=None):
@@ -7210,6 +7215,16 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
             # the open surfaces of liquids in these spaces (positions in `wet`)
             pits["wet"] = np.nonzero(inside[wet] >= 0)[0]
             pits["wet_of"] = inside[wet[pits["wet"]]]
+            if len(pits["wet"]):       # the longer side of the liquid's extent in each space
+                spans = []
+                for c in (I, J):
+                    at = c[face_element[wet[pits["wet"]]]]
+                    low = np.full(len(pits["area"]), np.iinfo(np.int64).max)
+                    high = np.full(len(pits["area"]), np.iinfo(np.int64).min)
+                    np.minimum.at(low, pits["wet_of"], at)
+                    np.maximum.at(high, pits["wet_of"], at)
+                    spans.append((high - low + 1)[pits["wet_of"]] * h)
+                wet_span[pits["wet"]] = np.maximum(spans[0], spans[1])
             pits["vapour"] = np.ones(len(pits["area"]))        # of the evaporation: left by the space,
             pits["left"] = np.ones(len(pits["area"]))          # and by the space and a cover together
             pits["cold"] = np.zeros(len(pits["area"]))
@@ -7397,7 +7412,7 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                 carried = AIR_DENSITY * EVAPORATION_HEAT * PIT_FLOW * pits["opening"] * take * np.sqrt(
                     GRAVITY * pits["height"] * (pits["lift"] + VAPOUR_LIFT * take))
                 size = np.bincount(of, wet_span[pits["wet"]] * face_area[faces], count) / area
-                narrow = 1.0 / (1.0 + (size / PIT_RIM_SIZE) ** 4)
+                narrow = 1.0 / (1.0 + (np.maximum(size, PIT_RIM_FITTED) / PIT_RIM_SIZE) ** 4)
                 above = np.maximum(h * pits["depth"], 1e-9) / PIT_RIM_DEPTH
                 hold = PIT_RIM_HOLD * narrow * np.minimum(
                     pits["opening"], np.bincount(of, face_area[faces] * bare, count)) / area * np.minimum(
@@ -7994,7 +8009,7 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
         held = [int(n) for n in np.argsort(-pits["opening"], kind="stable")
                 if (dry[n] or (vapour[n] > 0.0 and pits["left"][n] < 0.9)) and not pits["rest"][n]]
         if np.bincount(pits["of"], face_area[pits["faces"]], count)[held].sum() <= 0.02 * face_area[in_air].sum():
-            held = []
+            held = [n for n in held if vapour[n] > 0.0 and pits["left"][n] < 0.9]   # a liquid's still counts
         q_pits = float(given[[n for n in held if dry[n]]].sum())
         for n in held[:2]:
             mine = pits["along"][pits["along_of"] == n]
@@ -9337,8 +9352,9 @@ def _face_heat(G, T, source, target):
 
 def _airflow_liquid_results(T, owner, solid, bodies, bath_bodies, regions, region_cells,
                             face_liquids, face_channels, evaporation, G, p, velocity, face_area,
-                            volume, shape, transient, unsteady, capacity, messages):
-    """Result entries and summary lines of the liquids of an airflow run."""
+                            volume, shape, transient, unsteady, capacity, messages, radiated=None):
+    """Result entries and summary lines of the liquids of an airflow run (`radiated`: W that
+    every cell gives off by radiation, flat)."""
     entries, lines = [], []
     flat_T = T.ravel()
     air = ~solid
@@ -9384,7 +9400,8 @@ def _airflow_liquid_results(T, owner, solid, bodies, bath_bodies, regions, regio
         to_air = _face_heat(G, T, mask, air) if G is not None else 0.0
         evap = sum(float(item.get("heat", 0.0))
                    for item in evaporation if item.get("owner") == ("body", b))
-        heat_in = to_air + evap + stored(mask)
+        rad = float(radiated[mask.ravel()].sum()) if radiated is not None else 0.0
+        heat_in = to_air + evap + rad + stored(mask)
         near = np.zeros(shape, bool)                  # solid cells the liquid wets
         for a in range(3):
             near[_slab(a, 0, -1)] |= mask[_slab(a, 1, None)]
@@ -9393,7 +9410,7 @@ def _airflow_liquid_results(T, owner, solid, bodies, bath_bodies, regions, regio
         entry = {"name": c["name"], "kind": "bath", "mode": "container", "fluid": c["fluid"],
                  "t_liquid": t_mean, "volume_l": float(weights.sum()) * 1000.0,
                  "fill_z": body["fill_z"], "heat": heat_in, "to_air": to_air, "evaporation": evap,
-                 "stored": stored(mask), "solved": False,
+                 "radiation": rad, "stored": stored(mask), "solved": False,
                  "wall_max": float(T[near].max()) if near.any() else None}
         entries.append(entry)
         gained, given = _face_heat_split(G, T, solid & ~mask, mask) if G is not None else (0.0, 0.0)
@@ -9401,7 +9418,7 @@ def _airflow_liquid_results(T, owner, solid, bodies, bath_bodies, regions, regio
         lines.append(f"Liquid bath '{c['name']}' ({c['fluid']}, {entry['volume_l']:.3g} L up to Z = "
                      f"{body['fill_z']:.4g} mm, well mixed): {t_mean:.2f} °C; {gained:.4g} W from warmer "
                      f"wetted faces, {given:.4g} W into cooler ones; to the air above {to_air:.4g} W, " +
-                     vapour_text(("body", b), evap) +
+                     f"radiation {rad:.4g} W, " + vapour_text(("body", b), evap) +
                      (f", {entry['stored']:.4g} W still warming it" if transient else ""))
     for r, region in enumerate(regions):
         c = region["condition"]
@@ -10320,7 +10337,7 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
         evaporation.append({"cells": cells, "area": area, "share": share, "length": length,
                             "owner": key, "ambient": ambient,
                             "name": (item["condition"] if key[0] == "region" else item["bath"])["name"],
-                            "closed": bool(outer_air.any() and not (above & outer_air).any()),
+                            "closed": not bool((above & outer_air).any()),
                             "above": cells + 1, "face": np.unravel_index(cells, shape),
                             "rate": None, "back": None, "sums": [np.zeros(2)], "scale": np.ones(2)})
     # the water vapour in the air, as its mass fraction above that of the air of the room: solved
@@ -11237,7 +11254,9 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
     capacity = (np.array([body["props"]["density"] * body["props"]["cp"] for body in bodies] +
                          [rho * cp])[owner_index] * np.broadcast_to(np.where(fluid, flow_volume, volume), shape))   # J/K per cell
     for r, region in enumerate(regions):
-        capacity[region_cells[r]] = (rho_cell * cp_cell * np.broadcast_to(flow_volume, shape))[region_cells[r]]
+        # (cp_cell still holds the cp of the air here: update_liquid_properties runs in iterate)
+        cp_liquid = float(fluid_props(region["fluid"], region["t_ref"])["cp"])
+        capacity[region_cells[r]] = (rho_cell * cp_liquid * np.broadcast_to(flow_volume, shape))[region_cells[r]]
 
     def energy(refresh):
         G = conductances()
@@ -12302,10 +12321,17 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
                air_text]
     if q_between > 0.005 * max(total_in, 1e-12):
         summary.append(f"Radiation from part to part: {q_between:.3g} W")
+    radiated = np.zeros(T.size)
+    if settings["radiation"] and "radiation" in energy_parts:
+        radiated += (energy_parts["radiation"] * (T - ambient)).ravel()
+    if exchange is not None and "between" in energy_parts:
+        cell_a, cell_b, _g = exchange
+        pair_flow = energy_parts["between"] * (flat_T[cell_a] - flat_T[cell_b])
+        radiated += np.bincount(cell_a, pair_flow, T.size) - np.bincount(cell_b, pair_flow, T.size)
     liquid_results, liquid_lines = _airflow_liquid_results(
         T, owner, solid, bodies, bath_bodies, regions, region_cells, face_liquids, face_channels,
         evaporation, energy_parts.get("G"), p, velocity, face_area, volume, shape, transient,
-        unsteady, capacity, messages)
+        unsteady, capacity, messages, radiated)
     for entry in condition_results:
         if entry["kind"] in LIQUID_KINDS:              # reported in their own lines; W they take
             entry["heat"] = float(sum(liquid["heat"] for liquid in liquid_results

@@ -66,7 +66,9 @@ with Excellon drill files, optionally a Gerber job). The outline is extruded to 
 copper layer is rasterised, and each cell's conductivity follows the layer stack (FR-4 or an
 aluminium-core IMS board), the copper share there and the plated holes. Power components are
 placed as package blocks with a two-resistor junction model (θ to the package top, θ to the
-board); the results give their junction temperatures.
+board); the results give their junction temperatures. The packages belong to their board: each
+is a part of its own (selected, moved, edited and removed by itself) and goes with the board
+when the board is moved or turned.
 
 Results: temperature map, section view (movable plane; cut faces in temperature colours, in
 airflow results the air temperature or speed with velocity arrows), probes, streamlines, and
@@ -971,7 +973,7 @@ def contact_text(contact):
 
 _COMPONENT_KEYS = ("name", "kind", "visible", "position", "rotation", "pivot", "source",
                    "source_name", "signature", "path", "file_stamp", "file_root", "shape", "zone",
-                   "flow", "pcb", "package", "rotor_disc_of", "wing_of")
+                   "flow", "pcb", "package", "board", "rotor_disc_of", "wing_of")
 
 
 def study_new(name=THERMAL_DEFAULT_NAME):
@@ -1565,9 +1567,15 @@ def rename_component_refs(study, old, new):
         for side in ("a", "b"):
             if contact[side][0] == old:
                 contact[side][0] = new
+    for component in study.get("components", []):
+        if component.get("board") == old:         # the parts on a renamed board
+            component["board"] = new
 
 
 def drop_component_refs(study, name):
+    for component in study.get("components", []):
+        if component.get("board") == name:        # parts left behind by their board
+            component["board"] = None
     for condition in study.get("conditions", []):
         condition["faces"] = [ref for ref in condition["faces"] if ref["component"] != name]
     study["probes"] = [probe for probe in study.get("probes", []) if probe["component"] != name]
@@ -2049,7 +2057,19 @@ def study_from_data(data):
             component["pcb"] = unpack_arrays(item["pcb"])
         if isinstance(item.get("package"), dict):
             component["package"] = package_settings(item["package"])
+            if "board" in item:
+                component["board"] = None if item["board"] is None else str(item["board"])
         study["components"].append(component)
+    boards = {c["name"] for c in study["components"] if c.get("pcb") is not None}
+    for component in study["components"]:
+        if component.get("package") is None:
+            continue
+        if "board" not in component:
+            # a study from before the parts belonged to their board: the board it sits on
+            board = board_under(study, component)
+            component["board"] = None if board is None else board["name"]
+        elif component["board"] not in boards:
+            component["board"] = None
     study["conditions"] = [condition_settings(item) for item in data.get("conditions", [])]
     study["probes"] = [probe_settings(item) for item in data.get("probes", [])]
     study["contacts"] = [contact_settings(item) for item in data.get("contacts", [])]
@@ -4720,6 +4740,89 @@ def pcb_local(frame, points):
 def pcb_flipped(frame):
     """True when the board's top looks down (placed upside down)."""
     return float(np.asarray(frame["axes"], float)[2][2]) < 0
+
+
+# The component packages of a board belong to it (component["board"]: the board's name). Each is
+# a part of its own - selected, moved, edited and removed by itself - and goes with the board
+# when the board is moved or turned.
+BOARD_TOUCH_MM = 0.05          # a part this close to a board side sits on it
+
+
+def board_parts(study, board):
+    """The parts (component packages) on a board."""
+    if board is None or board.get("pcb") is None:
+        return []
+    return [c for c in study["components"] if c is not board and c.get("board") == board["name"]]
+
+
+def board_of(study, component):
+    """The board a part belongs to, or None."""
+    name = component.get("board") if component is not None else None
+    if name is None:
+        return None
+    return next((c for c in study["components"] if c["name"] == name and c.get("pcb") is not None
+                 and c is not component), None)
+
+
+def board_under(study, component):
+    """The board a part sits on (on its top or its bottom side, its middle within the board's
+    outline box), or None."""
+    filled = [cad.assembly_world_vertices(component, body["vertices"]) for body in component["bodies"]
+              if len(body["vertices"])]
+    if not filled:
+        return None
+    world = np.vstack(filled)
+    for board in study["components"]:
+        pcb = board.get("pcb")
+        if pcb is None or board is component:
+            continue
+        local = pcb_local(pcb_frame_of(board), world)
+        low, high = local.min(0), local.max(0)
+        middle = (low[:2] + high[:2]) / 2.0
+        outline = np.asarray(pcb["outline"], float).reshape(-1, 2)
+        if (abs(low[2] - pcb["thickness_mm"]) <= BOARD_TOUCH_MM or abs(high[2]) <= BOARD_TOUCH_MM) and \
+                len(outline) and np.all(middle >= outline.min(0) - BOARD_TOUCH_MM) and \
+                np.all(middle <= outline.max(0) + BOARD_TOUCH_MM):
+            return board
+    return None
+
+
+def with_board_parts(study, components):
+    """The components and, for every board among them, the parts on it (each once)."""
+    out = list(components)
+    for component in components:
+        out += [part for part in board_parts(study, component) if not any(part is c for c in out)]
+    return out
+
+
+def placement_base(study, component):
+    """What a change of a component's placement starts from: its matrix and, of a board, the
+    placements of the parts on it (see follow_placement)."""
+    return {"matrix": cad._assembly_matrix(component),
+            "parts": [(part, list(part["position"]), list(part["rotation"]))
+                      for part in board_parts(study, component)]}
+
+
+def follow_placement(component, base):
+    """The parts on a board go with it: after the board's placement changed from that of `base`
+    (placement_base), they are moved and turned from their placements there by the same step.
+    Returns the parts moved."""
+    if not base["parts"]:
+        return []
+    step = cad._assembly_matrix(component) @ cad._rigid_inverse(base["matrix"])
+    turn, shift = step[:3, :3], step[:3, 3]
+    turned = not np.allclose(turn, np.eye(3), atol=1e-12)
+    for part, position, rotation in base["parts"]:
+        pivot = np.asarray(part["pivot"], float)
+        if turned:
+            angles = cad._import_euler_angles(turn @ cad._import_rotation_matrix(rotation))
+            part["rotation"] = [round(float(a), 9) + 0.0 for a in angles]
+            moved = turn @ (pivot + np.asarray(position, float)) + shift - pivot
+        else:                                     # only shifted: the angles stay as entered
+            part["rotation"] = list(rotation)
+            moved = np.asarray(position, float) + shift
+        part["position"] = [round(float(x), 9) + 0.0 for x in moved]
+    return [part for part, _position, _rotation in base["parts"]]
 
 
 def _column_layers(i, j, k, flipped=False):
@@ -12658,7 +12761,9 @@ def sweep_apply(study, sweep, value):
             body["thermostat"]["setpoint_c"] = float(value)
     elif kind == "position":
         part = component(target)
+        base = placement_base(copy_, part)
         part["position"][int(sweep["axis"])] = float(value)
+        follow_placement(part, base)              # the parts on a swept board go with it
     elif kind == "fan_flow":
         part = component(target, ("fan",))
         part["flow"] = flow_settings(part.get("flow"), "fan")
@@ -16006,8 +16111,11 @@ def study_add_pcb(study, pcb, name="PCB", position=(0.0, 0.0, 0.0)):
 
 
 def study_add_package(study, package, name, x, y, board_top, board_bottom, power_w, size=None,
-                      angle=0.0):
-    """A component package (block with a junction, two-resistor model) on a board side."""
+                      angle=0.0, board=None):
+    """A component package (block with a junction, two-resistor model) on a board side. x, y,
+    board_top, board_bottom and the angle (about Z) are in the coordinates of `board` (the
+    board component the package belongs to and moves with, see board_parts); without a board
+    they are those of the study."""
     entry = PACKAGES.get(package["type"], PACKAGES["Custom block"])
     length, width, height = size or entry[:3]
     top_side = package.get("side", "top") != "bottom"
@@ -16017,6 +16125,13 @@ def study_add_package(study, package, name, x, y, board_top, board_bottom, power
     component["bodies"][0]["color"] = (0.22, 0.22, 0.25)
     component["package"] = dict(package)
     component["source"] = f"Package {package['type']}"
+    component["board"] = None
+    if board is not None and board.get("pcb") is not None:
+        # from the board's own coordinates to where the board is in the study
+        base = {"matrix": np.eye(4), "parts": [(component, list(component["position"]),
+                                                list(component["rotation"]))]}
+        component["board"] = board["name"]
+        follow_placement(board, base)
     return component
 
 
@@ -18242,6 +18357,7 @@ class ThermalDialog(QDialog):
             selected_item = None
             heat_icon = _icon("heat_source_extrusion.png")
             flow_icon = _icon("air_flow_on.png")
+            rows = []                            # (component, its row); placed after the loop
             for ci, component in enumerate(self.study["components"]):
                 bodies = component["bodies"]
                 single = len(bodies) == 1
@@ -18255,7 +18371,7 @@ class ThermalDialog(QDialog):
                     item.setData(0, Qt.UserRole + 1, -1)
                     item.setIcon(0, flow_icon)
                     item.setForeground(0, QColor.fromRgbF(*FLOW_COLOR))
-                    root_item.addChild(item)
+                    rows.append((component, item))
                     if component is self._selected and self._selected_condition is None and \
                             self._selected_probe is None and self._selected_contact is None:
                         selected_item = item
@@ -18268,6 +18384,9 @@ class ThermalDialog(QDialog):
                     text = f"{component['name']}   ({len(bodies)} bodies" + \
                         (f", {power:g} W" if power > 0 else "") + ")" + \
                         (f"   ⚠ {missing} without material" if missing else "")
+                on_board = len(board_parts(self.study, component))
+                if on_board:
+                    text += f"   ({on_board} part{'s' if on_board != 1 else ''})"
                 status = self._status.get(id(component), "ok")
                 text += {"ok": "", "outdated": "   (outdated)",
                          "missing": "   (source missing)"}[status]
@@ -18285,6 +18404,9 @@ class ThermalDialog(QDialog):
                     item.setIcon(0, heat_icon)
                 if component.get("zone"):
                     item.setToolTip(0, "Heat zone inside another body (in its material)")
+                if on_board:
+                    item.setToolTip(0, "The parts on this board are the rows below it: they move and "
+                                       "turn with the board, and each can be selected and moved by itself")
                 if not single:
                     for bi, body in enumerate(bodies):
                         child = QTreeWidgetItem([self._body_text(body)])
@@ -18297,11 +18419,16 @@ class ThermalDialog(QDialog):
                         item.addChild(child)
                         if component is self._selected and self._selected_body == bi:
                             selected_item = child
-                root_item.addChild(item)
+                rows.append((component, item))
                 if component is self._selected and (single or self._selected_body is None) and \
                         self._selected_condition is None and self._selected_probe is None and \
                         self._selected_contact is None:
                     selected_item = item
+            # the parts of a board are the rows below it
+            row_of = {id(component): item for component, item in rows}
+            for component, item in rows:
+                board = board_of(self.study, component)
+                (root_item if board is None else row_of[id(board)]).addChild(item)
             group_font = QFont(self.tree.font()); group_font.setItalic(True)
             if self.study["conditions"]:
                 group = QTreeWidgetItem(["Face conditions"])
@@ -18556,9 +18683,13 @@ class ThermalDialog(QDialog):
             self._delete_runs(run_ids)
             if not rows:
                 return
-        parts = [r[1] for r in rows if r[0] == "part"]
+        chosen = [r[1] for r in rows if r[0] == "part"]
+        parts = with_board_parts(self.study, chosen)          # a board takes its parts along
+        extra = len(parts) - len(chosen)
         if parts and QMessageBox.question(
-                self, "Remove", f"Remove {len(parts)} part(s) from the study?\nProject objects and files "
+                self, "Remove", f"Remove {len(chosen)} part(s)" +
+                (f" and the {extra} other part{'s' if extra != 1 else ''} on the selected boards"
+                 if extra else "") + " from the study?\nProject objects and files "
                 "are not changed. Their faces leave the face conditions and their probes are removed.",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
@@ -18583,7 +18714,7 @@ class ThermalDialog(QDialog):
         self._fill_probe_table()
         self._changed(results=True)
         self._update_plot()
-        self._set_status(f"Removed {len(rows)} items")
+        self._set_status(f"Removed {len(rows) + (len(parts) - len(chosen))} items")
 
     def _on_tree_rclick(self, pos):
         item = self.tree.itemAt(pos)
@@ -18649,12 +18780,22 @@ class ThermalDialog(QDialog):
         update = menu.addAction("Update") if component.get("kind") in SOURCE_KINDS else None
         power = menu.addAction("Set power") if self._body() is not None and \
             component.get("kind") not in FLOW_KINDS else None
+        boards = {}                              # menu action → the board it puts the part on
+        if component.get("package") is not None and self._worker is None:
+            own = board_of(self.study, component)
+            if own is not None:
+                boards[menu.addAction(f"Detach from {own['name']}")] = None
+            for board in self.study["components"]:
+                if board.get("pcb") is not None and board is not own:
+                    boards[menu.addAction(f"Attach to {board['name']}")] = board
         rename = menu.addAction("Rename")
         remove = menu.addAction("Remove")
         chosen = menu.exec_(self.tree.viewport().mapToGlobal(pos))
         if chosen is None:
             return
-        if chosen is update:
+        if chosen in boards:
+            self._set_board(component, boards[chosen])
+        elif chosen is update:
             self._update_components([component])
         elif chosen is power:
             self._focus_power()
@@ -18842,8 +18983,14 @@ class ThermalDialog(QDialog):
             package = component.get("package") if component is not None else None
             self.w_package.setVisible(package is not None)
             if package is not None:
+                board = board_of(self.study, component)
                 self.lbl_package.setText(package["type"] + ("  (under the board)"
-                                                            if package.get("side") == "bottom" else ""))
+                                                            if package.get("side") == "bottom" else "") +
+                                         (f"  — on {board['name']}" if board is not None else ""))
+                self.lbl_package.setToolTip("" if board is None else
+                                            f"This part belongs to {board['name']}: it moves and turns "
+                                            "with the board. Moved by itself, it keeps its new place "
+                                            "on the board.")
                 self.sp_theta_top.setValue(package["theta_top"])
                 self.sp_theta_board.setValue(package["theta_board"])
                 self.sp_tj_max.setValue(package["tj_max"])
@@ -18851,9 +18998,13 @@ class ThermalDialog(QDialog):
             pcb = component.get("pcb") if component is not None else None
             self.lbl_board.setVisible(pcb is not None)
             if pcb is not None:
+                count = len(board_parts(self.study, component))
                 self.lbl_board.setText("Board: " + pcb_summary(pcb) + ". Its conductivity follows the "
                                        "copper of every layer and the plated holes; the power is "
-                                       "the heat of the parts not placed.")
+                                       "the heat of the parts not placed." +
+                                       (f" The {count} part{'s' if count != 1 else ''} on it "
+                                        f"move{'' if count != 1 else 's'} and turn{'' if count != 1 else 's'} "
+                                        "with the board." if count else ""))
             own = body.get("emissivity") is not None
             self.chk_emissivity.setChecked(own)
             self.sp_emissivity.setEnabled(own)
@@ -18941,7 +19092,7 @@ class ThermalDialog(QDialog):
         added = [board]
         for reference, package, power, x, y, angle, size in parts:
             added.append(study_add_package(self.study, package, reference, x, y, top, bottom, power,
-                                           size, angle))
+                                           size, angle, board=board))
         self._added(added[:1], f"Imported the board {pcb_summary(pcb)}" +
                     (f" and {len(parts)} component{'s' if len(parts) != 1 else ''}" if parts else ""))
         self._after_components_changed(select=board)
@@ -18957,18 +19108,33 @@ class ThermalDialog(QDialog):
         if dialog.exec_() != QDialog.Accepted:
             return
         name, package, power = dialog.values()
+        # on the selected board, on the board of the selected part, else on the first board
         board = self._selected if self._selected is not None and self._selected.get("pcb") else \
+            board_of(self.study, self._selected) or \
             next((c for c in self.study["components"] if c.get("pcb") is not None), None)
-        if board is not None:
-            box = cad.assembly_bounds(board)
-            x, y = (box[0][0] + box[1][0]) / 2, (box[0][1] + box[1][1]) / 2
-            top, bottom = box[1][2], box[0][2]
+        if board is not None:                    # in the middle of the board, in its coordinates
+            outline = np.asarray(board["pcb"]["outline"], float).reshape(-1, 2)
+            x, y = ((outline.min(0) + outline.max(0)) / 2.0).tolist()
+            top, bottom = board["pcb"]["thickness_mm"], 0.0
         else:
             x = y = top = bottom = 0.0
-        component = study_add_package(self.study, package, name, x, y, top, bottom, power)
+        component = study_add_package(self.study, package, name, x, y, top, bottom, power, board=board)
         self._after_components_changed(select=component)
-        self._set_status(f"Placed {component['name']} ({package_text(package)}, {power:g} W) — move it "
-                         "with the arrows or the position fields")
+        self._set_status(f"Placed {component['name']} ({package_text(package)}, {power:g} W)" +
+                         (f" on {board['name']}: it goes with the board" if board is not None else "") +
+                         " — move it with the arrows or the position fields")
+
+    def _set_board(self, component, board):
+        """Put a component package on a board (it stays where it is and goes with the board from
+        now on), or take it off its board (board None)."""
+        component["board"] = None if board is None else board["name"]
+        self._rebuild_tree()
+        self._select(component)
+        self._show_properties()
+        self._changed(results=False)
+        self._set_status(f"{component['name']} is free: it stays when a board is moved" if board is None
+                         else f"{component['name']} belongs to {board['name']}: it moves and turns with "
+                              "the board")
 
     def _append_note(self, text):
         notes = self.txt_messages.toPlainText().strip()
@@ -18978,9 +19144,12 @@ class ThermalDialog(QDialog):
         component = self._selected
         if self._loading or component is None:
             return
+        base = placement_base(self.study, component)
         component["position"] = [spin.value() for spin in self.sp_pos]
         component["rotation"] = [spin.value() for spin in self.sp_rot]
         self._apply_transform(component)
+        for part in follow_placement(component, base):        # the parts on a board go with it
+            self._apply_transform(part)
         self.view.update()
         self._changed()
 
@@ -21506,17 +21675,26 @@ class ThermalDialog(QDialog):
         if component is None:
             self._set_status("Select a part, face condition or probe first")
             return
-        if QMessageBox.question(self, "Remove", f"Remove '{component['name']}' from the study?\n"
-                                "Project objects and files are not changed. Its faces leave the "
-                                "face conditions and its probes are removed.",
+        removed = with_board_parts(self.study, [component])   # a board takes its parts along
+        extra = len(removed) - 1
+        if QMessageBox.question(self, "Remove", f"Remove '{component['name']}'" +
+                                (f" and the {extra} part{'s' if extra != 1 else ''} on it" if extra else "") +
+                                " from the study?\n"
+                                "Project objects and files are not changed. " +
+                                ("Their faces leave the face conditions and their probes are removed."
+                                 if extra else
+                                 "Its faces leave the face conditions and its probes are removed."),
                                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
-        self.study["components"] = [c for c in self.study["components"] if c is not component]
-        drop_component_refs(self.study, component["name"])
+        self.study["components"] = [c for c in self.study["components"]
+                                    if not any(c is q for q in removed)]
+        for gone in removed:
+            drop_component_refs(self.study, gone["name"])
         self._selected, self._selected_body = None, None
         self._after_components_changed()
         self._fill_probe_table()
-        self._set_status(f"Removed {component['name']}")
+        self._set_status(f"Removed {component['name']}" +
+                         (f" and the {extra} part{'s' if extra != 1 else ''} on it" if extra else ""))
 
     def _rename(self, component):
         if component is None:
@@ -21588,21 +21766,26 @@ class ThermalDialog(QDialog):
         box = cad.assembly_bounds(component) if component is not None else None
         self._drag_base = None if box is None else {
             "component": component, "position": list(component["position"]),
-            "rotation": list(component["rotation"]), "centre": (box[0] + box[1]) / 2.0}
+            "rotation": list(component["rotation"]), "centre": (box[0] + box[1]) / 2.0,
+            "follow": placement_base(self.study, component)}
 
     def _on_gizmo_moved(self, kind, axis, value):
         base = self._drag_base
         if base is None or kind not in ("move", "rotate"):
             return
         component = base["component"]
+        count = len(base["follow"]["parts"])
+        along = f" with its {count} part{'s' if count != 1 else ''}" if count else ""
         if kind == "move":
             component["position"] = [base["position"][i] + (value if i == axis else 0.0)
                                      for i in range(3)]
-            self._set_status(f"Move {component['name']} along {'XYZ'[axis]}: {value:+.2f} mm")
+            self._set_status(f"Move {component['name']}{along} along {'XYZ'[axis]}: {value:+.2f} mm")
         else:
             cad.assembly_rotate_about(component, base, base["centre"], axis, value)
-            self._set_status(f"Rotate {component['name']} about {'XYZ'[axis]}: {value:+.1f}°")
+            self._set_status(f"Rotate {component['name']}{along} about {'XYZ'[axis]}: {value:+.1f}°")
         self._apply_transform(component)
+        for part in follow_placement(component, base["follow"]):   # the parts on a board go with it
+            self._apply_transform(part)
         self._show_properties()
         self.view.update()
 

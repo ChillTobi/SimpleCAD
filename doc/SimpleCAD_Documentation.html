@@ -799,7 +799,7 @@ python build.py --platform linux --venv</code></pre>
 <tr><td><b>Block</b></td><td>Name, size X / Y / Z (default 10 × 10 × 2 mm), centre, power (default 1 W), material. With a part selected, <i>On top of &lt;part&gt;</i> places it centred on the part's top.</td></tr>
 <tr><td><b>Cylinder</b></td><td>Diameter (default 8 mm), height (12 mm), axis Z / X / Y; otherwise as Block.</td></tr>
 <tr><td><b>Extrusion on a face</b></td><td>Click a face of a part, then choose a <i>rectangle</i> (U × V) or <i>circle</i> footprint, its offset from the face centre (U follows X where possible, else Y; V is at right angles), the height, power and material. <b>Out of the face</b> creates a component sitting on the face; <b>Into the body</b> creates a heat zone inside the body in the body's own material (e.g. a die area inside a package).</td></tr>
-<tr><td><b>Component package</b></td><td>An electronic package with a junction model (see <a href="#th-pcb">PCB import &amp; packages</a>). It is placed on the selected board, or at the origin.</td></tr>
+<tr><td><b>Component package</b></td><td>An electronic package with a junction model (see <a href="#th-pcb">PCB import &amp; packages</a>). It is placed on the selected board and moves with it, or at the origin.</td></tr>
 <tr><td><b>Power of a body</b></td><td>Any imported body can produce heat itself; no extra geometry needed.</td></tr>
 <tr><td><b>Heat from the coils</b></td><td><i>Face condition ▾ → Heat from the coils</i>: every coil made with the <a href="#f-magnet">Electromagnet tool</a> gets its loss I²R as its power, at the coil temperature of the last result (see there).</td></tr>
 </table></div>
@@ -938,10 +938,20 @@ python build.py --platform linux --venv</code></pre>
 </ul>
 <p>The parts are placed at their footprint positions and rotations, on the top or bottom side.</p>
 
+<h4>Board and parts move together</h4>
+<p>The placed packages <b>belong to their board</b>. In the Study explorer they are the rows below the board, which shows their number, e.g. "(12 parts)".</p>
+<ul>
+  <li><b>Moving or turning the board</b> (arrows, position and rotation fields, a Parameter sweep of its position) takes all its parts along: they keep their place on the board.</li>
+  <li><b>Each part is still a part of its own</b>: click it in the 3-D view or in the explorer to select it, change its power or its θ values, hide it, rename it or remove it. Moved by itself, it keeps its new place on the board and goes with the board from there.</li>
+  <li><b>Removing the board</b> removes its parts too (the question names their number).</li>
+  <li>Right-click a package: <b>Detach from …</b> makes it a free part that stays when the board moves; <b>Attach to …</b> puts it on a board again (it stays where it is and goes with that board from then on).</li>
+</ul>
+<div class="note">Studies saved with an earlier version open with every package attached to the board it sits on. A package that had been left behind by a moved board stays free: move it back and use <i>Attach to …</i>.</div>
+
 <h4>Junction model</h4>
 <p>Every package is a block of <i>Mould compound</i> (k = 0.8 W/m·K) with a <b>two-resistor model</b>: the power enters at the junction, which is connected to the package top by θ top (θJC top) and to the board by θ board (θJB, or θJC of an exposed pad or tab). The results give the <b>junction temperature</b> of every package, together with the package top and board temperatures. If a junction exceeds Tj max, the messages show a warning. Packages can be edited later in the properties (θ to top, θ to board, Tj max).</p>
 <p>Both solvers apply θ board from the junction to the face on the board and θ top to the top face of the package. Example: a TO-220 lying flat (θ board 1.5 K/W) with 5 W on an 80 × 80 × 3 mm aluminium plate reads a junction of 89.1 °C in Conduction and 88–90 °C in Airflow (coarse and fine grid). A contact item between the package and the board (thermal pad, insulator) adds its temperature step on top.</p>
-<p>A package can also be placed by hand with <b>Heat Source ▾ → Component package (junction model)</b> (name, package, power, θ values, Tj max, top or bottom side). It is placed on the selected board, or at the origin, and can be moved with the arrows.</p>
+<p>A package can also be placed by hand with <b>Heat Source ▾ → Component package (junction model)</b> (name, package, power, θ values, Tj max, top or bottom side). It is placed in the middle of the selected board (or of the board of the selected package, else of the first board; without a board at the origin), belongs to that board and can be moved with the arrows.</p>
 <div class="table-wrap"><table>
 <tr><th>Package</th><th>Size L × W × H (mm)</th><th>θ top (K/W)</th><th>θ board (K/W)</th><th>Tj max (°C)</th></tr>
 <tr><td>SOT-23</td><td>2.9 × 1.3 × 1.0</td><td>120</td><td>80</td><td>150</td></tr>

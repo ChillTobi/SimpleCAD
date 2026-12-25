@@ -39319,6 +39319,68 @@ def assembly_rotate_about(component, base, centre, axis, degrees):
                              turn @ (pivot + np.asarray(base["position"], float) - centre)
                              + centre - pivot]
 
+# ── a board and the parts on it ──
+# A board (component["pcb"]) carries the component packages that name it (component["board"]).
+# Each is a component of its own and goes with the board when the board moves. The same for the
+# components of an assembly and of a study of the Simulation add-on, which imports the boards.
+def assembly_board_parts(assembly, board):
+    """The parts (component packages) on a board."""
+    if board is None or board.get("pcb") is None:
+        return []
+    return [c for c in assembly["components"] if c is not board and c.get("board") == board["name"]]
+
+def assembly_board_of(assembly, component):
+    """The board a part belongs to, or None."""
+    name = component.get("board") if component is not None else None
+    if name is None:
+        return None
+    return next((c for c in assembly["components"] if c["name"] == name and
+                 c.get("pcb") is not None and c is not component), None)
+
+def assembly_following_parts(assembly, board):
+    """The parts that go with a board: those on it, but not a part that an alignment holds to
+    something else than this board and its parts, nor one the board itself is aligned to."""
+    parts = assembly_board_parts(assembly, board)
+    if not parts:
+        return []
+    own = {board["name"]} | {part["name"] for part in parts}
+    held = {c["moving"] for c in assembly.get("constraints", [])
+            if c.get("enabled", True) and c["target"] not in own} | \
+           {c["target"] for c in assembly.get("constraints", [])
+            if c.get("enabled", True) and c["moving"] == board["name"]}
+    return [part for part in parts if part["name"] not in held]
+
+def assembly_placement_base(component, parts):
+    """What a change of a component's placement starts from: its matrix and the placements of
+    the parts that go with it (see assembly_follow_placement)."""
+    return {"matrix": _assembly_matrix(component),
+            "parts": [(part, list(part["position"]), list(part["rotation"])) for part in parts]}
+
+def assembly_follow_placement(component, base):
+    """After the placement of a component changed from that of `base` (assembly_placement_base):
+    its parts are moved and turned from their placements there by the same step. Returns the
+    parts moved."""
+    if not base["parts"]:
+        return []
+    step = _assembly_matrix(component) @ _rigid_inverse(base["matrix"])
+    turn, shift = step[:3, :3], step[:3, 3]
+    turned = not np.allclose(turn, np.eye(3), atol=1e-12)
+    for part, position, rotation in base["parts"]:
+        pivot = np.asarray(part["pivot"], float)
+        if turned:
+            angles = _import_euler_angles(turn @ _import_rotation_matrix(rotation))
+            part["rotation"] = [round(float(a), 9) + 0.0 for a in angles]
+            moved = turn @ (pivot + np.asarray(position, float)) + shift - pivot
+        else:                                     # only shifted: the angles stay as entered
+            part["rotation"] = list(rotation)
+            moved = np.asarray(position, float) + shift
+        part["position"] = [round(float(x), 9) + 0.0 for x in moved]
+    return [part for part, _position, _rotation in base["parts"]]
+
+def assembly_from_pcb(component):
+    """True for a board and the parts placed by the PCB import: they have no Update."""
+    return component.get("pcb") is not None or component.get("package") is not None
+
 def assembly_add_component(assembly, name, kind, bodies, **fields):
     """Append a component, placed to the right of the existing ones so parts do not overlap."""
     names = {component["name"] for component in assembly["components"]}
@@ -39456,6 +39518,8 @@ def assembly_add_file_component(assembly, path, progress=None):
 def assembly_component_status(component, objects, assembly=None):
     """"ok", "outdated" (the source changed after the snapshot, or - with `assembly` - it was
     split and a split part has no component yet) or "missing" (source gone)."""
+    if assembly_from_pcb(component):
+        return "ok"
     if component["kind"] == "project":
         root = assembly_find_source(component.get("source_name"), objects)
         if root is None:
@@ -39690,6 +39754,7 @@ def assembly_enforce_constraint(assembly, constraint):
     if gap is None:
         return False
     moving = assembly_component(assembly, constraint["moving"])
+    base = assembly_placement_base(moving, assembly_following_parts(assembly, moving))
     moved = False
     if constraint["kind"] == "mate":
         current, wanted = _assembly_mate_normals(assembly, constraint)
@@ -39707,22 +39772,27 @@ def assembly_enforce_constraint(assembly, constraint):
     if float(np.linalg.norm(gap)) >= _ASSEMBLY_TOLERANCE:
         moving["position"] = [float(p + d) for p, d in zip(moving["position"], gap)]
         moved = True
+    if moved:
+        assembly_follow_placement(moving, base)      # the parts on a board go with it
     return moved
 
 def assembly_solve(assembly, changed=None):
     """Enforce enabled constraints and return the names of the parts that moved."""
     constraints = [c for c in assembly["constraints"] if c.get("enabled", True)]
     moved = set()
+    def with_parts(name):                         # a board and the parts that went with it
+        component = assembly_component(assembly, name)
+        return {name} | {part["name"] for part in assembly_following_parts(assembly, component)}
     if changed is None:
         for _ in range(len(constraints) + 1):
             progress = False
             for constraint in constraints:
                 if assembly_enforce_constraint(assembly, constraint):
-                    moved.add(constraint["moving"]); progress = True
+                    moved |= with_parts(constraint["moving"]); progress = True
             if not progress:
                 break
         return moved
-    frontier, done = set(changed), set()
+    frontier, done = set().union(*map(with_parts, changed)), set()
     while frontier:
         following = set()
         for index, constraint in enumerate(constraints):
@@ -39730,7 +39800,8 @@ def assembly_solve(assembly, changed=None):
                 continue
             done.add(index)
             if assembly_enforce_constraint(assembly, constraint):
-                moved.add(constraint["moving"]); following.add(constraint["moving"])
+                followed = with_parts(constraint["moving"])
+                moved |= followed; following |= followed
         frontier = following
     return moved
 
@@ -40385,7 +40456,8 @@ def assembly_to_data(assembly, keep_empty=False):
     for component in assembly["components"]:
         data = {key: component[key] for key in (
             "name", "kind", "visible", "position", "rotation", "pivot", "source_name", "path",
-            "signature", "file_stamp", "file_root", "source_piece", "file_piece", "cuts")
+            "signature", "file_stamp", "file_root", "source_piece", "file_piece", "cuts",
+            "pcb", "package", "board", "power_w")
             if key in component}
         data["bodies"] = [{
             "name": body["name"], "color": body["color"], "opacity": body["opacity"],
@@ -40456,7 +40528,7 @@ def assembly_from_data(data, reuse=None):
             "pivot": [float(x) for x in item.get("pivot", (0, 0, 0))],
             "bodies": [body_of(body) for body in item.get("bodies", [])]}
         for key in ("source_name", "path", "signature", "file_stamp", "file_root",
-                    "source_piece", "file_piece"):
+                    "source_piece", "file_piece", "pcb", "package", "board", "power_w"):
             if key in item:
                 component[key] = item[key]
         if item.get("cuts"):
@@ -41392,10 +41464,13 @@ class AssemblyDialog(QDialog):
         self.import_menu.addAction("OBJ file / SimpleCAD project", lambda: self._import_files("obj"))
         self.import_menu.addSeparator()
         self.import_menu.addAction("Parts of the open project", self._add_parts)
+        if load_addon("simplecad_simulation") is not None:      # it reads the board files
+            self.import_menu.addSeparator()
+            self.import_menu.addAction("PCB (KiCad board or Gerber files)", self._import_pcb)
         self.act_import = action(
             "import.png", "Import",
-            "Import — STEP, STL or OBJ files, a SimpleCAD project, or parts of the open project "
-            "(everything built on a part is included)", lambda: None)
+            "Import — STEP, STL or OBJ files, a SimpleCAD project, a PCB (KiCad or Gerber), or parts "
+            "of the open project (everything built on a part is included)", lambda: None)
         self.act_import.setMenu(self.import_menu)
         self.act_remove = action("delete_selected.png", "Remove",
                                  "Remove the selected component from the assembly",
@@ -41952,9 +42027,15 @@ class AssemblyDialog(QDialog):
             component, position=[float(x) for x in placement[0]],
             rotation=[float(x) for x in placement[1]])
         explosion = self._explosion_offsets.get(component["name"]) if placement is None else None
+        exploded = component
+        if explosion is None and placement is None and self._explosion_offsets:
+            board = assembly_board_of(self.assembly, component)      # a part goes with its board
+            if board is not None and any(component is part for part in
+                                         assembly_following_parts(self.assembly, board)):
+                explosion, exploded = self._explosion_offsets.get(board["name"]), board
         offset = np.zeros(3)
         if explosion is not None:
-            direction = assembly_explosion_direction(self.assembly, component)
+            direction = assembly_explosion_direction(self.assembly, exploded)
             if direction is not None:
                 explosion["direction"] = direction
             offset = np.asarray(explosion["direction"], float) * explosion["distance"]
@@ -42221,9 +42302,24 @@ class AssemblyDialog(QDialog):
                     axes_item.setData(0, Qt.UserRole + 1, "component_axes")
                     item.addChild(axes_item)
                 parent.addChild(item)
+                nonlocal selected_item           # the parts of a board are the rows below it
+                parts = assembly_board_parts(self.assembly, component)
+                for part in parts:
+                    part_index = component_indices[part["name"]]
+                    if part_index not in aligned_indices:
+                        row = add_component(part_index, item)
+                        if part is self._selected and self._selected_alignment is None:
+                            selected_item = row
+                if parts:
+                    item.setText(0, f"{label}   ({len(parts)} part{'s' if len(parts) != 1 else ''})")
+                    item.setToolTip(0, "The parts on this board are the rows below it: they move and "
+                                       "turn with the board, and each can be selected and moved by itself")
                 return item
 
-            aligned_indices = set()
+            aligned_indices = {component_indices[name] for constraint in self.assembly["constraints"]
+                               if constraint.get("enabled", True) and constraint["moving"] in component_indices
+                               and constraint["target"] in component_indices
+                               for name in (constraint["moving"], constraint["target"])}
             alignment_number = 0
             for constraint in self.assembly["constraints"]:
                 if not constraint.get("enabled", True):
@@ -42249,13 +42345,12 @@ class AssemblyDialog(QDialog):
                 if constraint is self._selected_alignment:
                     selected_item = group
                 for index in (moving_index, target_index):
-                    aligned_indices.add(index)
                     item = add_component(index, group)
                     if self.assembly["components"][index] is self._selected and \
                             self._selected_alignment is None:
                         selected_item = item
             for index, component in enumerate(self.assembly["components"]):
-                if index in aligned_indices:
+                if index in aligned_indices or assembly_board_of(self.assembly, component) is not None:
                     continue
                 item = add_component(index, root_item, show_axes_checkbox=True)
                 if component is self._selected:
@@ -42330,11 +42425,23 @@ class AssemblyDialog(QDialog):
             return
         self._select(component)
         menu = QMenu(self)
-        update = menu.addAction("Update")
+        update = menu.addAction("Update") if not assembly_from_pcb(component) else None
+        boards = {}                              # menu action → the board it puts the part on
+        if component.get("package") is not None:
+            own = assembly_board_of(self.assembly, component)
+            if own is not None:
+                boards[menu.addAction(f"Detach from {own['name']}")] = None
+            for board in self.assembly["components"]:
+                if board.get("pcb") is not None and board is not own:
+                    boards[menu.addAction(f"Attach to {board['name']}")] = board
         rename = menu.addAction("Rename")
         remove = menu.addAction("Remove")
         chosen = menu.exec_(self.tree.viewport().mapToGlobal(pos))
-        if chosen is update:
+        if chosen is None:
+            return
+        if chosen in boards:
+            self._set_board(component, boards[chosen])
+        elif chosen is update:
             self._update_components([component])
         elif chosen is rename:
             self._rename(component)
@@ -42424,6 +42531,10 @@ class AssemblyDialog(QDialog):
                 extra = len(component["bodies"]) - 1
                 self.lbl_source.setText(f"Project object {component.get('source_name')}" +
                                         (f" (+{extra} referenced)" if extra else ""))
+            elif component.get("package") is not None:
+                board = assembly_board_of(self.assembly, component)
+                self.lbl_source.setText(f"Package {component['package'].get('type', '')}" +
+                                        (f" on {board['name']}" if board is not None else ""))
             else:
                 self.lbl_source.setText(component.get("path") or "—")
             status = self._status.get(id(component), "ok")
@@ -42432,6 +42543,10 @@ class AssemblyDialog(QDialog):
                 "outdated": "<span style='color:#ffb454'>Source changed — use Update</span>",
                 "missing": "<span style='color:#ff6b6b'>Source missing — the last snapshot is kept</span>",
             }[status])
+            if assembly_from_pcb(component):
+                parts = len(assembly_board_parts(self.assembly, component))
+                self.lbl_state.setText("PCB import" + (
+                    f", {parts} part{'s' if parts != 1 else ''} on it" if parts else ""))
         finally:
             self._loading = False
 
@@ -42490,8 +42605,10 @@ class AssemblyDialog(QDialog):
         component = self._selected
         if self._loading or component is None:
             return
+        base = assembly_placement_base(component, assembly_following_parts(self.assembly, component))
         component["position"] = [spin.value() for spin in self.sp_pos]
         component["rotation"] = [spin.value() for spin in self.sp_rot]
+        assembly_follow_placement(component, base)
         self._apply_transform(component, live=True)
         self._after_placement_changed(component, live=True)
         self._changed()
@@ -42500,6 +42617,9 @@ class AssemblyDialog(QDialog):
         """Parts aligned to changed components follow; refresh everything that shows placements.
         `live`: as in _apply_transform (a step of a drag)."""
         components = list(component) if isinstance(component, (list, tuple, set)) else [component]
+        for board in components:                 # (they were moved with it)
+            for part in assembly_following_parts(self.assembly, board):
+                self._apply_transform(part, live=live)
         for name in assembly_solve(self.assembly, changed={part["name"] for part in components}):
             other = assembly_component(self.assembly, name)
             if other is not None:
@@ -42589,7 +42709,10 @@ class AssemblyDialog(QDialog):
                                          np.max([box[1] for box in boxes], axis=0)) / 2.0
         self._drag_base = None if not components or centre is None else {
             "components": [{"component": part, "position": list(part["position"]),
-                            "rotation": list(part["rotation"])} for part in components],
+                            "rotation": list(part["rotation"]),
+                            "follow": assembly_placement_base(
+                                part, assembly_following_parts(self.assembly, part))}
+                           for part in components],
             "centre": np.array(centre, float)}
         twist_drag = self.view._gizmo_drag is not None and \
             self.view._gizmo_drag["kind"] == "mate_rotate"
@@ -42621,6 +42744,7 @@ class AssemblyDialog(QDialog):
                 return
             assembly_rotate_about(moving, part_base, base["twist_centre"],
                                   base["twist_axis"], value)
+            assembly_follow_placement(moving, part_base["follow"])
             self._apply_transform(moving, live=True)
             self._set_status(f"Rotate {moving['name']} about alignment axis: {value:+.1f}°")
             self._after_placement_changed([moving], live=True)
@@ -42634,6 +42758,7 @@ class AssemblyDialog(QDialog):
                                          for i in range(3)]
             else:
                 assembly_rotate_about(component, part_base, base["centre"], axis, value)
+            assembly_follow_placement(component, part_base["follow"])
             self._apply_transform(component, live=True)
         if self._selected_alignment is not None:
             self._set_status(f"Move alignment along {'XYZ'[axis]}: {value:+.2f} mm" if kind == "move"
@@ -42690,7 +42815,8 @@ class AssemblyDialog(QDialog):
             explosion = self._explosion_offsets.get(aligned["name"])
             if explosion is not None:
                 explosion["distance"] = distance
-                self._apply_transform(aligned, live=True)
+                for part in [aligned] + assembly_following_parts(self.assembly, aligned):
+                    self._apply_transform(part, live=True)
         self._update_gizmo()
         self._set_status(f"Exploded parts: {distance:.1f} mm")
         self.view.update()
@@ -42719,7 +42845,8 @@ class AssemblyDialog(QDialog):
             if component is None or assembly_explosion_direction(self.assembly, component) is None:
                 self._explosion_offsets.pop(name, None)
                 if component is not None:
-                    self._apply_transform(component)
+                    for part in [component] + assembly_following_parts(self.assembly, component):
+                        self._apply_transform(part)
         self._update_gizmo()
         self.view.update()
 
@@ -42942,24 +43069,58 @@ class AssemblyDialog(QDialog):
         if added:
             self._set_status(f"Imported {', '.join(c['name'] for c in added)}")
 
+    def _import_pcb(self):
+        """Import a board with its components (the dialog of the Simulation add-on)."""
+        addon = load_addon("simplecad_simulation")
+        if addon is None:
+            return
+        project = getattr(self._window, "_file", None)
+        dialog = addon.PcbImportDialog(self, os.path.dirname(project) if project else "")
+        if dialog.exec_() != QDialog.Accepted:
+            return
+        pcb, parts, messages = dialog.values()
+        board, added = addon.assembly_add_pcb(self.assembly, pcb, parts, dialog.ed_path.text())
+        self._after_components_changed(select=board)
+        self.view.fit_all()
+        self._set_status(f"Imported the board {board['name']}" +
+                         (f" with {len(added)} part{'s' if len(added) != 1 else ''}: they move and turn "
+                          "with it" if added else "") + "".join(f" — {text}" for text in messages))
+
+    def _set_board(self, component, board):
+        """Attach a component package to a board (it stays where it is and goes with the board
+        from now on), or detach it (None)."""
+        component["board"] = None if board is None else board["name"]
+        self._rebuild_scene()                    # (an exploded board takes its parts along)
+        self._rebuild_tree()
+        self._select(component)
+        self._changed()
+        self._set_status(f"{component['name']} is free: it stays when a board is moved" if board is None
+                         else f"{component['name']} belongs to {board['name']}: it moves and turns with it")
+
     def _remove_selected(self):
         component = self._selected
         if component is None:
             self._set_status("Select a component first")
             return
-        if QMessageBox.question(self, "Remove", f"Remove '{component['name']}' from the assembly?\n"
+        parts = assembly_board_parts(self.assembly, component)      # a board takes its parts along
+        extra = f" and the {len(parts)} part{'s' if len(parts) != 1 else ''} on it" if parts else ""
+        removed = [component] + parts
+        names = {part["name"] for part in removed}
+        if QMessageBox.question(self, "Remove", f"Remove '{component['name']}'{extra} from the assembly?\n"
                                 "The project object itself is not changed.",
                                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
-        self.assembly["components"] = [c for c in self.assembly["components"] if c is not component]
+        self.assembly["components"] = [c for c in self.assembly["components"]
+                                       if not any(c is part for part in removed)]
         self.assembly["constraints"] = [c for c in self.assembly["constraints"]
-                                        if component["name"] not in (c["moving"], c["target"])]
+                                        if not names & {c["moving"], c["target"]}]
         if self._motion is not None:
-            self._motion.component_removed(component["name"])
+            for name in names:
+                self._motion.component_removed(name)
         self._selected = None
         self._selected_alignment = None
         self._after_components_changed()
-        self._set_status(f"Removed {component['name']}")
+        self._set_status(f"Removed {component['name']}{extra}")
 
     def _rename(self, component):
         name, ok = QInputDialog.getText(self, "Rename", "New name:", text=component["name"])
@@ -42969,6 +43130,8 @@ class AssemblyDialog(QDialog):
         if any(c["name"] == name for c in self.assembly["components"]):
             self._set_status(f"'{name}' is already used in this assembly")
             return
+        for part in assembly_board_parts(self.assembly, component):
+            part["board"] = name
         for constraint in self.assembly["constraints"]:
             for key in ("moving", "target"):
                 if constraint[key] == component["name"]:
@@ -42990,6 +43153,10 @@ class AssemblyDialog(QDialog):
     def _update_components(self, components):
         if not components:
             self._set_status("Select a component first")
+            return
+        components = [c for c in components if not assembly_from_pcb(c)]
+        if not components:
+            self._set_status("A PCB and its parts have no Update: remove the board and import it again")
             return
         objects = self._window.state["objects"]
         updated, failed = [], []
@@ -43384,7 +43551,8 @@ class AssemblyDialog(QDialog):
                 base = component["name"]
                 fields = {key: copy.deepcopy(component[key]) for key in (
                     "source_name", "path", "signature", "file_stamp", "file_root",
-                    "source_piece", "file_piece") if key in component}
+                    "source_piece", "file_piece", "pcb", "package", "board", "power_w")
+                    if key in component}
                 fields["cuts"] = previous + [other]
                 second = assembly_add_component(
                     self.assembly, f"{base} part 2", component["kind"],
@@ -43400,6 +43568,8 @@ class AssemblyDialog(QDialog):
                         for side in ("moving", "target"):
                             if constraint[side] == base:
                                 constraint[side] = first_name
+                    for part in assembly_board_parts(self.assembly, component):
+                        part["board"] = first_name
                     component["name"] = first_name
                 cut_names += [component["name"], second["name"]]
             else:

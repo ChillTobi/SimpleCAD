@@ -632,7 +632,7 @@ python build.py --platform linux --venv</code></pre>
 <h2><img src="../icons/assembly.png" alt="" width="28"> Assembly</h2>
 <p>The Assembly window has its own 3-D view, a component explorer and an <b>Alignments</b> panel.</p>
 <ul>
-  <li><b>Import</b>: STEP / STL / OBJ files (a SimpleCAD <code>.obj</code> project contributes each of its parent solids), or parts of the open project. Parts are snapshots. They cannot be edited here, only placed.</li>
+  <li><b>Import</b>: STEP / STL / OBJ files (a SimpleCAD <code>.obj</code> project contributes each of its parent solids), a <b>PCB</b> (see below), or parts of the open project. Parts are snapshots. They cannot be edited here, only placed.</li>
   <li><b>Placing</b>: arrows move along X / Y / Z, and rings rotate (snapping every 15°, hold <kbd>Ctrl</kbd> for free rotation, <kbd>Shift</kbd> for whole mm). The XYZ fields work too.</li>
   <li><b>Align</b> <img src="../icons/assembly_align.png" alt="" width="18">: click a surface, corner, edge midpoint or hole rim on the part to move, then the same on another part (<kbd>Alt</kbd>+click on a surface = object centre). Two surfaces become parallel and coplanar, two points coincide. Alignments follow the target. <i>Apply</i> re-establishes them, and unticking releases them.</li>
   <li><b>Update Selected / Update All</b> <img src="../icons/update_all.png" alt="" width="18">: re-reads parts whose source changed (marked <i>outdated</i>). Placement, colour and transparency are kept; bodies added to the source since (e.g. a new extrusion) take the colour and transparency set for the part.</li>
@@ -642,6 +642,15 @@ python build.py --platform linux --venv</code></pre>
   <li><b>Fasteners</b> placed in a hole follow their part: when both are added, screw, nut and washers are put in the hole and aligned to it.</li>
   <li><b>Export</b>: the ticked parts as one STEP or STL file.</li>
   <li><b>Saving</b>: assemblies of project parts are stored inside the project as an "Assembly N" entry. <i>Save As</i> writes a <code>.asby</code> file.</li>
+</ul>
+<h3 id="as-pcb">PCB import</h3>
+<p><b>Import ▾ → PCB (KiCad board or Gerber files)</b> reads a board with the same dialog as the <a href="#th-pcb">Thermal window</a>. The board and each ticked component are parts of their own.</p>
+<ul>
+  <li><b>Moving the board</b> (arrows, XYZ fields, an alignment, the exploded view or a joint in Motion) takes its parts along. They are the rows below the board in the explorer.</li>
+  <li><b>A single part</b> can be selected, moved, hidden and removed by itself. It keeps its new place on the board. A part aligned to something other than the board or its parts stays with that.</li>
+  <li><b>Right-click a part</b>: <i>Detach from</i> makes it a free part, <i>Attach to</i> puts it on a board. Removing the board removes its parts too.</li>
+  <li><b>In a simulation</b>, an imported assembly keeps the copper of the board and the package data and power of the parts. A board or part that was cut with a Cut Surface is a plain body there.</li>
+  <li>A PCB has no <i>Update</i>: remove the board and import it again after a change in KiCad.</li>
 </ul>
 
 <h3 id="motion">Motion (add-on)</h3>
@@ -792,6 +801,16 @@ python build.py --platform linux --venv</code></pre>
   <li><b>Own surface emissivity</b>: overrides the material value, e.g. ε = 0.8 for anodised or painted metal.</li>
 </ul>
 <p>The right-click menu in the explorer has Update, Set power, Rename and Remove; on face conditions also <i>Pick faces</i>.</p>
+
+<h4>Imported assemblies stay together</h4>
+<p>An imported assembly with two or more parts becomes <b>one row</b> in the Study explorer, e.g. "Case (assembly, 3 parts)", with its parts below it. It has the name of the assembly, or of its file if the assembly has no name.</p>
+<ul>
+  <li><b>Select the assembly row</b> to move or turn all parts together (arrows, position and rotation fields, a Parameter sweep of its position). It turns about the middle of its parts. Its check box shows or hides all of them; it is half ticked while only some are visible.</li>
+  <li><b>Each part is still a part of its own</b>: click it in the 3-D view or in the explorer to select, move, edit or remove it. Moved by itself, it keeps its new place in the assembly.</li>
+  <li>Right-click a part: <b>Detach from …</b> makes it a free part, <b>Attach to …</b> adds any part of the study to the assembly, e.g. a fan, a heat source or a <a href="#th-pcb">PCB</a> with the parts on it. The part stays where it is.</li>
+  <li><b>Removing the assembly row</b> removes all its parts from the study (the question names their number).</li>
+</ul>
+<div class="note">The constraints of the Assembly window (coincident, mate) are not used in the study: change how the parts fit together there. Assemblies imported with an earlier version stay separate parts; import them again to keep them together.</div>
 
 <h3 id="th-sources">Heat sources</h3>
 <div class="table-wrap"><table>
@@ -944,7 +963,7 @@ python build.py --platform linux --venv</code></pre>
   <li><b>Moving or turning the board</b> (arrows, position and rotation fields, a Parameter sweep of its position) takes all its parts along: they keep their place on the board.</li>
   <li><b>Each part is still a part of its own</b>: click it in the 3-D view or in the explorer to select it, change its power or its θ values, hide it, rename it or remove it. Moved by itself, it keeps its new place on the board and goes with the board from there.</li>
   <li><b>Removing the board</b> removes its parts too (the question names their number).</li>
-  <li>Right-click a package: <b>Detach from …</b> makes it a free part that stays when the board moves; <b>Attach to …</b> puts it on a board again (it stays where it is and goes with that board from then on).</li>
+  <li>Right-click a package: <b>Detach from …</b> makes it a free part that stays when the board moves; <b>Attach to …</b> puts it on a board (or in an imported assembly) again (it stays where it is and goes with that board from then on).</li>
 </ul>
 <div class="note">Studies saved with an earlier version open with every package attached to the board it sits on. A package that had been left behind by a moved board stays free: move it back and use <i>Attach to …</i>.</div>
 

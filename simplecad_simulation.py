@@ -973,7 +973,7 @@ def contact_text(contact):
 
 _COMPONENT_KEYS = ("name", "kind", "visible", "position", "rotation", "pivot", "source",
                    "source_name", "signature", "path", "file_stamp", "file_root", "shape", "zone",
-                   "flow", "pcb", "package", "board", "rotor_disc_of", "wing_of")
+                   "flow", "pcb", "package", "board", "grouping", "group", "rotor_disc_of", "wing_of")
 
 
 def study_new(name=THERMAL_DEFAULT_NAME):
@@ -1568,14 +1568,16 @@ def rename_component_refs(study, old, new):
             if contact[side][0] == old:
                 contact[side][0] = new
     for component in study.get("components", []):
-        if component.get("board") == old:         # the parts on a renamed board
-            component["board"] = new
+        for key in ("board", "group"):           # the parts of a renamed board or assembly
+            if component.get(key) == old:
+                component[key] = new
 
 
 def drop_component_refs(study, name):
     for component in study.get("components", []):
-        if component.get("board") == name:        # parts left behind by their board
-            component["board"] = None
+        for key in ("board", "group"):           # parts left behind by their board or assembly
+            if component.get(key) == name:
+                component[key] = None
     for condition in study.get("conditions", []):
         condition["faces"] = [ref for ref in condition["faces"] if ref["component"] != name]
     study["probes"] = [probe for probe in study.get("probes", []) if probe["component"] != name]
@@ -2053,6 +2055,10 @@ def study_from_data(data):
                     "shape", "zone", "flow"):
             if key in item:
                 component[key] = copy.deepcopy(item[key])
+        if item.get("grouping"):
+            component["grouping"] = True
+        elif item.get("group"):
+            component["group"] = str(item["group"])
         # what a part stands for: the actuator disk of a rotor, a wing in the wind tunnel
         if item.get("rotor_disc_of"):
             component["rotor_disc_of"] = str(item["rotor_disc_of"])
@@ -2065,8 +2071,11 @@ def study_from_data(data):
             if "board" in item:
                 component["board"] = None if item["board"] is None else str(item["board"])
         study["components"].append(component)
+    assemblies = {c["name"] for c in study["components"] if c.get("grouping")}
     boards = {c["name"] for c in study["components"] if c.get("pcb") is not None}
     for component in study["components"]:
+        if component.get("group") not in assemblies:
+            component.pop("group", None)
         if component.get("package") is None:
             continue
         if "board" not in component:
@@ -4810,24 +4819,107 @@ def board_under(study, component):
     return None
 
 
-def with_board_parts(study, components):
-    """The components and, for every board among them, the parts on it (each once)."""
+# An imported assembly is a component of its own without bodies ("grouping": True): the row its
+# parts stand below. Its parts name it (component["group"]) and go with it like the parts of a
+# board. A part belongs to one holder at most, a board or an assembly; a board can be a part of
+# an assembly, an assembly is not a part of anything.
+def assembly_parts(study, assembly):
+    """The parts that belong directly to an imported assembly."""
+    if assembly is None or not assembly.get("grouping"):
+        return []
+    return [c for c in study["components"] if c is not assembly and c.get("group") == assembly["name"]]
+
+
+def holder_of(study, component):
+    """The board or the imported assembly a part belongs to, or None."""
+    board = board_of(study, component)
+    if board is not None or component is None or not component.get("group"):
+        return board
+    return next((c for c in study["components"] if c.get("grouping") and c is not component and
+                 c["name"] == component["group"]), None)
+
+
+def possible_holders(study, component):
+    """What a part can be attached to: every imported assembly, a component package also to
+    every board."""
+    if component.get("grouping"):
+        return []
+    return [c for c in study["components"] if c is not component and
+            (c.get("grouping") or (c.get("pcb") is not None and component.get("package") is not None))]
+
+
+def set_holder(component, holder):
+    """Attach a part to a board or an imported assembly, or detach it (None). It stays in place."""
+    if component.get("package") is not None:
+        component["board"] = holder["name"] if holder is not None and holder.get("pcb") is not None else None
+    component.pop("group", None)
+    if holder is not None and holder.get("grouping"):
+        component["group"] = holder["name"]
+
+
+def attached_parts(study, component):
+    """Every part that goes with a component: those of a board; those of an assembly and of the
+    boards in it."""
+    parts = board_parts(study, component)
+    for part in assembly_parts(study, component):
+        parts += [part] + board_parts(study, part)
+    return parts
+
+
+def with_attached_parts(study, components):
+    """The components and everything attached to them (each once)."""
     out = list(components)
     for component in components:
-        out += [part for part in board_parts(study, component) if not any(part is c for c in out)]
+        out += [part for part in attached_parts(study, component) if not any(part is c for c in out)]
     return out
 
 
+def attached_bounds(study, component):
+    """The box of a component; of an imported assembly the box around its parts."""
+    if not component.get("grouping"):
+        return cad.assembly_bounds(component)
+    boxes = [box for box in map(cad.assembly_bounds, attached_parts(study, component)) if box is not None]
+    if not boxes:
+        return None
+    return np.min([box[0] for box in boxes], axis=0), np.max([box[1] for box in boxes], axis=0)
+
+
+def study_group_assembly(study, name, parts, source=""):
+    """Put parts of the study together as one assembly: a component without bodies that the
+    parts belong to and move with. It turns about the middle of the parts. Returns it."""
+    names = {c["name"] for c in study["components"]}
+    unique, number = name, 2
+    while unique in names:
+        unique = f"{name} ({number})"; number += 1
+    # (kind "assembly": a version without this grouping reads it as an empty part)
+    group = {"name": unique, "kind": "assembly", "grouping": True, "bodies": [], "source": source,
+             "visible": any(part.get("visible", True) for part in parts),
+             "position": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0], "pivot": [0.0, 0.0, 0.0]}
+    study["components"].append(group)
+    for part in parts:
+        set_holder(part, group)
+    box = attached_bounds(study, group)
+    if box is not None:
+        group["pivot"] = [float(x) for x in (box[0] + box[1]) / 2.0]
+    return group
+
+
+def drop_empty_assemblies(study):
+    """Remove imported assemblies that have no parts left."""
+    study["components"] = [c for c in study["components"]
+                           if not c.get("grouping") or assembly_parts(study, c)]
+
+
 def placement_base(study, component):
-    """What a change of a component's placement starts from: its matrix and, of a board, the
-    placements of the parts on it (see follow_placement)."""
+    """What a change of a component's placement starts from: its matrix and, of a board or
+    an imported assembly, the placements of its parts (see follow_placement)."""
     return {"matrix": cad._assembly_matrix(component),
             "parts": [(part, list(part["position"]), list(part["rotation"]))
-                      for part in board_parts(study, component)]}
+                      for part in attached_parts(study, component)]}
 
 
 def follow_placement(component, base):
-    """The parts on a board go with it: after the board's placement changed from that of `base`
+    """The parts of a board or an assembly go with it: after its placement changed from that of `base`
     (placement_base), they are moved and turned from their placements there by the same step.
     Returns the parts moved."""
     if not base["parts"]:
@@ -12786,7 +12878,7 @@ def sweep_apply(study, sweep, value):
         part = component(target)
         base = placement_base(copy_, part)
         part["position"][int(sweep["axis"])] = float(value)
-        follow_placement(part, base)              # the parts on a swept board go with it
+        follow_placement(part, base)              # the parts of a swept board or assembly go with it
     elif kind == "fan_flow":
         part = component(target, ("fan",))
         part["flow"] = flow_settings(part.get("flow"), "fan")
@@ -18328,7 +18420,8 @@ class ThermalDialog(QDialog):
             if body is not None:
                 entry = body.get("_render")
             else:
-                ids = {id(b["_render"]) for b in component["bodies"] if b.get("_render") is not None}
+                shown = attached_parts(self.study, component) if component.get("grouping") else [component]
+                ids = {id(b["_render"]) for c in shown for b in c["bodies"] if b.get("_render") is not None}
         self._view_state["selected"] = entry
         self._view_state["selected_entry_ids"] = ids
         self._update_gizmo()
@@ -18339,7 +18432,7 @@ class ThermalDialog(QDialog):
         if component is not None and component["visible"] and not self.view.result_mode and \
                 self._worker is None and self.view.pick_mode is None and \
                 not (hasattr(self, "chk_cut_show_plane") and self.section_editing()):
-            box = cad.assembly_bounds(component)
+            box = attached_bounds(self.study, component)
             if box is not None:
                 centre = (box[0] + box[1]) / 2.0
         self.view.gizmo_standard_handles = True
@@ -18399,7 +18492,10 @@ class ThermalDialog(QDialog):
                             self._selected_probe is None and self._selected_contact is None:
                         selected_item = item
                     continue
-                if single:
+                if component.get("grouping"):
+                    count = len(assembly_parts(self.study, component))
+                    text = f"{component['name']}   (assembly, {count} part{'s' if count != 1 else ''})"
+                elif single:
                     text = f"{component['name']}   " + self._body_text(bodies[0], with_name=False)
                 else:
                     missing = sum(1 for b in bodies if not b.get("material") and not b.get("fused"))
@@ -18427,6 +18523,9 @@ class ThermalDialog(QDialog):
                     item.setIcon(0, heat_icon)
                 if component.get("zone"):
                     item.setToolTip(0, "Heat zone inside another body (in its material)")
+                if component.get("grouping"):
+                    item.setToolTip(0, "The parts of this assembly are the rows below it: they move and "
+                                       "turn with it, and each can be selected and moved by itself")
                 if on_board:
                     item.setToolTip(0, "The parts on this board are the rows below it: they move and "
                                        "turn with the board, and each can be selected and moved by itself")
@@ -18447,11 +18546,12 @@ class ThermalDialog(QDialog):
                         self._selected_condition is None and self._selected_probe is None and \
                         self._selected_contact is None:
                     selected_item = item
-            # the parts of a board are the rows below it
+            # the parts of a board or an assembly are the rows below it
             row_of = {id(component): item for component, item in rows}
             for component, item in rows:
-                board = board_of(self.study, component)
-                (root_item if board is None else row_of[id(board)]).addChild(item)
+                holder = holder_of(self.study, component)
+                (root_item if holder is None else row_of[id(holder)]).addChild(item)
+            self._sync_check_boxes()
             group_font = QFont(self.tree.font()); group_font.setItalic(True)
             if self.study["conditions"]:
                 group = QTreeWidgetItem(["Face conditions"])
@@ -18672,13 +18772,41 @@ class ThermalDialog(QDialog):
         component, body_index = self._item_target(item)
         if component is None or body_index is not None:
             return
-        component["visible"] = item.checkState(0) == Qt.Checked
-        for body in component["bodies"]:
-            if body.get("_render") is not None:
-                body["_render"]["visible"] = component["visible"]
+        visible = item.checkState(0) == Qt.Checked
+        # the box of an assembly shows or hides all its parts
+        for part in [component] + (attached_parts(self.study, component) if component.get("grouping") else []):
+            part["visible"] = visible
+            for body in part["bodies"]:
+                if body.get("_render") is not None:
+                    body["_render"]["visible"] = visible
+        self._sync_check_boxes()
         self._update_gizmo()
         self.view.update()
         self._changed(results=False)
+
+    def _sync_check_boxes(self):
+        """The boxes of the part rows follow the study. An assembly is ticked while all its parts
+        are visible and half ticked while some are (a click then shows all)."""
+        partly = set()
+        for component in self.study["components"]:
+            parts = attached_parts(self.study, component) if component.get("grouping") else []
+            if parts:
+                component["visible"] = any(part["visible"] for part in parts)
+                if component["visible"] and not all(part["visible"] for part in parts):
+                    partly.add(id(component))
+        loading, self._loading = self._loading, True
+        try:
+            def walk(parent):
+                for row in range(parent.childCount()):
+                    item = parent.child(row)
+                    component, body_index = self._item_target(item)
+                    if component is not None and body_index is None:
+                        item.setCheckState(0, Qt.PartiallyChecked if id(component) in partly else
+                                           Qt.Checked if component["visible"] else Qt.Unchecked)
+                    walk(item)
+            walk(self.tree.invisibleRootItem())
+        finally:
+            self._loading = loading
 
     def _selected_items(self):
         """Selected tree rows as (kind, index) with kind condition / contact / probe / part."""
@@ -18707,11 +18835,11 @@ class ThermalDialog(QDialog):
             if not rows:
                 return
         chosen = [r[1] for r in rows if r[0] == "part"]
-        parts = with_board_parts(self.study, chosen)          # a board takes its parts along
+        parts = with_attached_parts(self.study, chosen)       # boards and assemblies take theirs along
         extra = len(parts) - len(chosen)
         if parts and QMessageBox.question(
                 self, "Remove", f"Remove {len(chosen)} part(s)" +
-                (f" and the {extra} other part{'s' if extra != 1 else ''} on the selected boards"
+                (f" and the {extra} other part{'s' if extra != 1 else ''} that belong{'' if extra != 1 else 's'} to them"
                  if extra else "") + " from the study?\nProject objects and files "
                 "are not changed. Their faces leave the face conditions and their probes are removed.",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
@@ -18728,6 +18856,7 @@ class ThermalDialog(QDialog):
                 drop_component_refs(self.study, component["name"])
             self.study["components"] = [c for c in self.study["components"]
                                         if not any(c is q for q in parts)]
+            drop_empty_assemblies(self.study)
             self._selected, self._selected_body = None, None
             self._after_components_changed()
         else:
@@ -18803,21 +18932,21 @@ class ThermalDialog(QDialog):
         update = menu.addAction("Update") if component.get("kind") in SOURCE_KINDS else None
         power = menu.addAction("Set power") if self._body() is not None and \
             component.get("kind") not in FLOW_KINDS else None
-        boards = {}                              # menu action → the board it puts the part on
-        if component.get("package") is not None and self._worker is None:
-            own = board_of(self.study, component)
+        holders = {}                             # menu action → the board / assembly it puts the part in
+        if self._worker is None:
+            own = holder_of(self.study, component)
             if own is not None:
-                boards[menu.addAction(f"Detach from {own['name']}")] = None
-            for board in self.study["components"]:
-                if board.get("pcb") is not None and board is not own:
-                    boards[menu.addAction(f"Attach to {board['name']}")] = board
+                holders[menu.addAction(f"Detach from {own['name']}")] = None
+            for holder in possible_holders(self.study, component):
+                if holder is not own:
+                    holders[menu.addAction(f"Attach to {holder['name']}")] = holder
         rename = menu.addAction("Rename")
         remove = menu.addAction("Remove")
         chosen = menu.exec_(self.tree.viewport().mapToGlobal(pos))
         if chosen is None:
             return
-        if chosen in boards:
-            self._set_board(component, boards[chosen])
+        if chosen in holders:
+            self._set_holder(component, holders[chosen])
         elif chosen is update:
             self._update_components([component])
         elif chosen is power:
@@ -18944,12 +19073,16 @@ class ThermalDialog(QDialog):
                     spin.setValue(value)
                 self.lbl_source.setText(component.get("source") or component.get("path") or
                                         component["kind"])
+                holder = holder_of(self.study, component)
                 self.lbl_state.setText(
+                    "An assembly: its parts move and turn with it" if component.get("grouping") else
                     "Placed in the study (no source)" if component.get("kind") not in SOURCE_KINDS
                     else {"ok": "Up to date",
                           "outdated": "<span style='color:#ffb454'>Source changed — use Update</span>",
                           "missing": "<span style='color:#ff6b6b'>Source missing — the last "
                                      "snapshot is kept</span>"}[self._status.get(id(component), "ok")])
+                if holder is not None and holder.get("grouping"):
+                    self.lbl_source.setText(self.lbl_source.text() + f"  — in {holder['name']}")
             primitive = component is not None and component["kind"] in PRIMITIVE_KINDS
             self.w_shape.setVisible(primitive)
             if primitive:
@@ -18968,7 +19101,8 @@ class ThermalDialog(QDialog):
             self.lbl_board.setVisible(False)
             self._show_print(body if not flow_item else None)
             if body is None or flow_item:
-                self.lbl_body.setText("Select a body of the part" if component is not None else "—")
+                self.lbl_body.setText("—" if component is None else "Select a part of the assembly"
+                                      if component.get("grouping") else "Select a body of the part")
                 self.cb_material.setCurrentIndex(0)
                 self.lbl_material.setText("")
                 self.sp_power.setValue(0.0)
@@ -19147,21 +19281,29 @@ class ThermalDialog(QDialog):
                          (f" on {board['name']}: it goes with the board" if board is not None else "") +
                          " — move it with the arrows or the position fields")
 
-    def _set_board(self, component, board):
-        """Put a component package on a board (it stays where it is and goes with the board from
-        now on), or take it off its board (board None)."""
-        component["board"] = None if board is None else board["name"]
+    def _set_holder(self, component, holder):
+        """Attach a part to a board or an imported assembly (it stays where it is and goes with
+        it from now on), or detach it (holder None)."""
+        old = holder_of(self.study, component)
+        set_holder(component, holder)
         self._rebuild_tree()
         self._select(component)
         self._show_properties()
         self._changed(results=False)
-        self._set_status(f"{component['name']} is free: it stays when a board is moved" if board is None
-                         else f"{component['name']} belongs to {board['name']}: it moves and turns with "
-                              "the board")
+        self._set_status(f"{component['name']} belongs to {holder['name']}: it moves and turns with it"
+                         if holder is not None else f"{component['name']} is free: it stays when " +
+                         (f"{old['name']} is moved" if old is not None else "others are moved"))
 
     def _append_note(self, text):
         notes = self.txt_messages.toPlainText().strip()
         self.txt_messages.setPlainText((notes + "\n" if notes else "") + text)
+
+    def _move_attached(self, component, base):
+        """The parts of a moved board or assembly go with it (see follow_placement)."""
+        for part in follow_placement(component, base):
+            self._apply_transform(part)
+        if component.get("grouping"):            # its arrows stand in the middle of its parts
+            self._update_gizmo()
 
     def _on_placement_edited(self, _value=None):
         component = self._selected
@@ -19171,8 +19313,7 @@ class ThermalDialog(QDialog):
         component["position"] = [spin.value() for spin in self.sp_pos]
         component["rotation"] = [spin.value() for spin in self.sp_rot]
         self._apply_transform(component)
-        for part in follow_placement(component, base):        # the parts on a board go with it
-            self._apply_transform(part)
+        self._move_attached(component, base)
         self.view.update()
         self._changed()
 
@@ -19369,7 +19510,7 @@ class ThermalDialog(QDialog):
     def _add_flow_item(self, kind):
         if self._worker is not None:
             return
-        anchor = cad.assembly_bounds(self._selected) if self._selected is not None and \
+        anchor = attached_bounds(self.study, self._selected) if self._selected is not None and \
             self._selected.get("kind") not in FLOW_KINDS else None
         dialog = FlowItemDialog(self, kind, anchor, self._selected["name"] if anchor else None)
         if dialog.exec_() != QDialog.Accepted:
@@ -21617,7 +21758,8 @@ class ThermalDialog(QDialog):
     def _import_assembly(self, assembly, label, objects=None, keep=False):
         """Every assembly component becomes a study part at its assembly placement, with the
         component's own source (project object or file). Bodies without a stored material take
-        it from the project object of the same name."""
+        it from the project object of the same name. The parts stay together: they belong to one
+        assembly row (study_group_assembly) and move with it."""
         sources = {o.get("name"): o for o in (objects or [])
                    if o.get("type") in ("extrusion", "imported")}
         names = {component["name"] for component in self.study["components"]}
@@ -21646,13 +21788,22 @@ class ThermalDialog(QDialog):
                     component[key] = copy.deepcopy(item[key])
             self.study["components"].append(component)
             added.append(component)
-        self._added(added, f"Imported {len(added)} assembly part{'s' if len(added) != 1 else ''}",
-                    keep=keep)
+        text = f"Imported {len(added)} assembly part{'s' if len(added) != 1 else ''}"
+        if len(added) > 1:                       # they stay together as one assembly
+            title = str(assembly.get("name") or "")
+            if title in ("", cad.ASSEMBLY_DEFAULT_NAME):       # not named: the name of its file
+                stem, extension = os.path.splitext(label)
+                title = stem if extension.lower() == cad.ASSEMBLY_EXTENSION else "Assembly"
+            group = study_group_assembly(self.study, title, added,
+                                         f"Assembly {label}")
+            added.append(group)
+            text += f" as {group['name']}: they move and turn together"
+        self._added(added, text, keep=keep)
 
     def _add_heat_source(self, kind):
         anchor = None
         if self._selected is not None:
-            box = cad.assembly_bounds(self._selected)
+            box = attached_bounds(self.study, self._selected)
             if box is not None:
                 anchor = (self._selected["name"], box)
         number = 1 + sum(1 for c in self.study["components"] if c["kind"] in PRIMITIVE_KINDS)
@@ -21698,10 +21849,11 @@ class ThermalDialog(QDialog):
         if component is None:
             self._set_status("Select a part, face condition or probe first")
             return
-        removed = with_board_parts(self.study, [component])   # a board takes its parts along
+        removed = with_attached_parts(self.study, [component])   # a board or assembly takes its parts along
         extra = len(removed) - 1
+        where = "in" if component.get("grouping") else "on"
         if QMessageBox.question(self, "Remove", f"Remove '{component['name']}'" +
-                                (f" and the {extra} part{'s' if extra != 1 else ''} on it" if extra else "") +
+                                (f" and the {extra} part{'s' if extra != 1 else ''} {where} it" if extra else "") +
                                 " from the study?\n"
                                 "Project objects and files are not changed. " +
                                 ("Their faces leave the face conditions and their probes are removed."
@@ -21713,11 +21865,12 @@ class ThermalDialog(QDialog):
                                     if not any(c is q for q in removed)]
         for gone in removed:
             drop_component_refs(self.study, gone["name"])
+        drop_empty_assemblies(self.study)
         self._selected, self._selected_body = None, None
         self._after_components_changed()
         self._fill_probe_table()
         self._set_status(f"Removed {component['name']}" +
-                         (f" and the {extra} part{'s' if extra != 1 else ''} on it" if extra else ""))
+                         (f" and the {extra} part{'s' if extra != 1 else ''} {where} it" if extra else ""))
 
     def _rename(self, component):
         if component is None:
@@ -21786,7 +21939,7 @@ class ThermalDialog(QDialog):
     # ── move / rotate arrows ──────────────────────────────────────────────────
     def _on_gizmo_started(self):
         component = self._selected
-        box = cad.assembly_bounds(component) if component is not None else None
+        box = attached_bounds(self.study, component) if component is not None else None
         self._drag_base = None if box is None else {
             "component": component, "position": list(component["position"]),
             "rotation": list(component["rotation"]), "centre": (box[0] + box[1]) / 2.0,
@@ -21807,8 +21960,7 @@ class ThermalDialog(QDialog):
             cad.assembly_rotate_about(component, base, base["centre"], axis, value)
             self._set_status(f"Rotate {component['name']}{along} about {'XYZ'[axis]}: {value:+.1f}°")
         self._apply_transform(component)
-        for part in follow_placement(component, base["follow"]):   # the parts on a board go with it
-            self._apply_transform(part)
+        self._move_attached(component, base["follow"])
         self._show_properties()
         self.view.update()
 

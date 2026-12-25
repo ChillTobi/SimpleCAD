@@ -793,6 +793,16 @@ python build.py --platform linux --venv</code></pre>
 </ul>
 <p>The right-click menu in the explorer has Update, Set power, Rename and Remove; on face conditions also <i>Pick faces</i>.</p>
 
+<h4>Imported assemblies stay together</h4>
+<p>An imported assembly with two or more parts becomes <b>one row</b> in the Study explorer, e.g. "Case (assembly, 3 parts)", with its parts below it. It has the name of the assembly, or of its file if the assembly has no name.</p>
+<ul>
+  <li><b>Select the assembly row</b> to move or turn all parts together (arrows, position and rotation fields, a Parameter sweep of its position). It turns about the middle of its parts. Its check box shows or hides all of them; it is half ticked while only some are visible.</li>
+  <li><b>Each part is still a part of its own</b>: click it in the 3-D view or in the explorer to select, move, edit or remove it. Moved by itself, it keeps its new place in the assembly.</li>
+  <li>Right-click a part: <b>Detach from …</b> makes it a free part, <b>Attach to …</b> adds any part of the study to the assembly, e.g. a fan, a heat source or a <a href="#th-pcb">PCB</a> with the parts on it. The part stays where it is.</li>
+  <li><b>Removing the assembly row</b> removes all its parts from the study (the question names their number).</li>
+</ul>
+<div class="note">The constraints of the Assembly window (coincident, mate) are not used in the study: change how the parts fit together there. Assemblies imported with an earlier version stay separate parts; import them again to keep them together.</div>
+
 <h3 id="th-sources">Heat sources</h3>
 <div class="table-wrap"><table>
 <tr><th>Type</th><th>Settings</th></tr>
@@ -944,7 +954,7 @@ python build.py --platform linux --venv</code></pre>
   <li><b>Moving or turning the board</b> (arrows, position and rotation fields, a Parameter sweep of its position) takes all its parts along: they keep their place on the board.</li>
   <li><b>Each part is still a part of its own</b>: click it in the 3-D view or in the explorer to select it, change its power or its θ values, hide it, rename it or remove it. Moved by itself, it keeps its new place on the board and goes with the board from there.</li>
   <li><b>Removing the board</b> removes its parts too (the question names their number).</li>
-  <li>Right-click a package: <b>Detach from …</b> makes it a free part that stays when the board moves; <b>Attach to …</b> puts it on a board again (it stays where it is and goes with that board from then on).</li>
+  <li>Right-click a package: <b>Detach from …</b> makes it a free part that stays when the board moves; <b>Attach to …</b> puts it on a board (or in an imported assembly) again (it stays where it is and goes with that board from then on).</li>
 </ul>
 <div class="note">Studies saved with an earlier version open with every package attached to the board it sits on. A package that had been left behind by a moved board stays free: move it back and use <i>Attach to …</i>.</div>
 

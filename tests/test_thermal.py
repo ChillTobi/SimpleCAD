@@ -2329,7 +2329,7 @@ class Boards(unittest.TestCase):
         sim.rename_component_refs(study, "Board", "Controller")
         board["name"] = "Controller"
         self.assertEqual(sim.board_parts(study, board), parts)
-        self.assertEqual(sim.with_board_parts(study, [parts[0], board]), [parts[0], board, parts[1]])
+        self.assertEqual(sim.with_attached_parts(study, [parts[0], board]), [parts[0], board, parts[1]])
         study["components"].remove(board)
         sim.drop_component_refs(study, "Controller")
         self.assertEqual([part["board"] for part in parts], [None, None])
@@ -2346,6 +2346,75 @@ class Boards(unittest.TestCase):
             part = sim.cad.assembly_component(swept, name)
             self.assertLess(np.abs(on_board(moved, part) - was).max(), 1e-9)
         self.assertEqual(board["position"][2], 0.0)                 # the study itself is untouched
+
+
+class Assemblies(unittest.TestCase):
+    """The parts of an imported assembly stay together: they belong to one assembly row."""
+
+    def grouped(self):
+        """A board with its two parts and a block in an assembly, a second block outside."""
+        study, board, parts = board_with_parts()
+        block = sim.cad.assembly_component(study, "Block")
+        sim.study_add_primitive(study, "block", {"size": [5, 5, 5]}, "Free", (0, 90, 0), 0.0, "Aluminium")
+        group = sim.study_group_assembly(study, "Case", [board, block])
+        return study, group, board, parts, block
+
+    def corners(self, component):
+        return sim.cad.assembly_world_vertices(component, component["bodies"][0]["vertices"])
+
+    def test_parts_follow_the_assembly(self):
+        study, group, board, parts, block = self.grouped()
+        free = sim.cad.assembly_component(study, "Free")
+        members = [board] + parts + [block]              # with the parts on the board in it
+        self.assertEqual([c["name"] for c in sim.attached_parts(study, group)],
+                         ["Board", "Q1", "U1", "Block"])
+        low, high = sim.attached_bounds(study, group)
+        np.testing.assert_allclose(group["pivot"], (low + high) / 2.0)
+        before, free_was = [self.corners(c) for c in members], self.corners(free)
+        base = sim.placement_base(study, group)
+        group["position"], group["rotation"] = [10.0, -20.0, 30.0], [25.0, -40.0, 110.0]
+        sim.follow_placement(group, base)
+        for component, was in zip(members, before):
+            expected = sim.cad.assembly_world_vertices(group, was)
+            self.assertLess(np.abs(self.corners(component) - expected).max(), 1e-6)
+        np.testing.assert_array_equal(self.corners(free), free_was)
+        # one part moved by itself: the others stay
+        base, was = sim.placement_base(study, block), self.corners(board)
+        block["position"][0] += 5.0
+        self.assertEqual(sim.follow_placement(block, base), [])
+        np.testing.assert_array_equal(self.corners(board), was)
+
+    def test_solver_sees_the_parts_only(self):
+        study, _group, _board, _parts, _block = self.grouped()
+        names = [job["name"] for job in sim.study_jobs(study)]
+        self.assertEqual(sorted(names), ["Block", "Board", "Free", "Q1", "U1"])
+
+    def test_assembly_is_kept(self):
+        study, group, board, parts, block = self.grouped()
+        links = lambda s: {c["name"]: (c.get("group"), c.get("board"), bool(c.get("grouping")))   # noqa: E731
+                           for c in s["components"]}
+        expected = {"Board": ("Case", None, False), "Q1": (None, "Board", False),
+                    "U1": (None, "Board", False), "Block": ("Case", None, False),
+                    "Free": (None, None, False), "Case": (None, None, True)}
+        data = json.loads(json.dumps(sim.study_to_data(study), default=sim.cad._json_default))
+        self.assertEqual(links(sim.study_from_data(data)), expected)
+        self.assertEqual(links(sim.study_from_state(sim.study_state(study))), expected)
+        sim.rename_component_refs(study, "Case", "Housing")
+        group["name"] = "Housing"
+        self.assertEqual(sim.assembly_parts(study, group), [board, block])
+        # a package goes from the board to the assembly and off again
+        sim.set_holder(parts[0], group)
+        self.assertIs(sim.holder_of(study, parts[0]), group)
+        self.assertEqual(sim.board_parts(study, board), [parts[1]])
+        sim.set_holder(parts[0], None)
+        self.assertIsNone(sim.holder_of(study, parts[0]))
+        # an assembly goes when its last part has gone
+        for part in (board, block):
+            sim.drop_empty_assemblies(study)
+            self.assertIn(group, study["components"])
+            study["components"].remove(part)
+        sim.drop_empty_assemblies(study)
+        self.assertNotIn(group, study["components"])
 
 
 if __name__ == "__main__":

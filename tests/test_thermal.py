@@ -8,9 +8,11 @@ are those of the solvers at the time the test was written, where possible next t
 value: a change of more than the tolerance means the physics of a solver has changed — check
 that this is intended before adjusting the number.
 """
+import json
 import math
 import os
 import sys
+import tempfile
 import types
 import unittest
 from unittest import mock
@@ -2222,6 +2224,129 @@ EXPECTED = {            # °C of the hottest body (packages: of the junction)
     "cfd_block_fan": 42.8,
     "cfd_block_fan_curve": 39.8,     # 9e: the fan jump adds the dynamic pressure through the fan, more flow
 }
+
+KICAD_BOARD = """(kicad_pcb (version 20221018) (generator pcbnew)
+  (general (thickness 1.6))
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
+  (net 0 "") (net 1 "GND")
+  (gr_rect (start 100 100) (end 150 130) (layer "Edge.Cuts") (width 0.1))
+  (via (at 120 115) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu") (net 1))
+  (zone (net 1) (net_name "GND") (layer "F.Cu") (hatch edge 0.5)
+    (polygon (pts (xy 100 100) (xy 150 100) (xy 150 130) (xy 100 130)))
+    (filled_polygon (layer "F.Cu") (pts (xy 100 100) (xy 150 100) (xy 150 130) (xy 100 130))))
+)
+"""
+
+
+def board_with_parts():
+    """(study, board, [parts]) of a 50 × 30 mm board with a DPAK on top, a SOIC-8 below (turned
+    45°) and, next to the board, a block that does not belong to it."""
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "board.kicad_pcb")
+        with open(path, "w", encoding="utf-8") as stream:
+            stream.write(KICAD_BOARD)
+        pcb, _place, _messages = sim.pcb_from_description(sim.read_board_file(path))
+    study = sim.study_new()
+    board = sim.study_add_pcb(study, pcb, "Board")
+    top, bottom = pcb["thickness_mm"], 0.0
+    below = dict(sim.package_new("SOIC-8"), side="bottom")
+    parts = [sim.study_add_package(study, sim.package_new("DPAK (TO-252)"), "Q1", 10.0, 10.0, top, bottom,
+                                   1.5, board=board),
+             sim.study_add_package(study, below, "U1", 40.0, 5.0, top, bottom, 0.5, angle=45.0, board=board)]
+    sim.study_add_primitive(study, "block", {"size": [10, 10, 10]}, "Block", (80, 0, 0), 0.0, "Aluminium")
+    return study, board, parts
+
+
+def on_board(board, part):
+    """The corners of a part in the coordinates of a board."""
+    return sim.pcb_local(sim.pcb_frame_of(board),
+                         sim.cad.assembly_world_vertices(part, part["bodies"][0]["vertices"]))
+
+
+class Boards(unittest.TestCase):
+    """The component packages of a board belong to it: they go with the board, and each is still
+    a part of its own."""
+
+    def move_board(self, study, board, position, rotation):
+        base = sim.placement_base(study, board)
+        board["position"], board["rotation"] = list(position), list(rotation)
+        return sim.follow_placement(board, base)
+
+    def test_parts_follow_the_board(self):
+        study, board, parts = board_with_parts()
+        block = sim.cad.assembly_component(study, "Block")
+        self.assertEqual([part["board"] for part in parts], ["Board", "Board"])
+        self.assertEqual(sim.board_parts(study, board), parts)
+        self.assertIsNone(block.get("board"))
+        before = [on_board(board, part) for part in parts]
+        # Q1 lies on the top side, U1 hangs below the board
+        self.assertAlmostEqual(before[0][:, 2].min(), board["pcb"]["thickness_mm"], places=9)
+        self.assertAlmostEqual(before[1][:, 2].max(), 0.0, places=9)
+        block_was = (list(block["position"]), list(block["rotation"]))
+        # shifted only: the parts keep their angles as they were entered
+        self.assertEqual(self.move_board(study, board, (12.0, -5.0, 30.0), (0.0, 0.0, 0.0)), parts)
+        self.assertEqual(parts[1]["rotation"], [0.0, 0.0, 45.0])
+        self.assertEqual(parts[0]["position"], [22.0, 5.0, 30.0 + before[0][:, 2].mean()])
+        # turned and shifted, twice: the parts stay where they are on the board
+        for position, rotation in (((40.0, 10.0, -20.0), (30.0, -50.0, 140.0)),
+                                   ((-7.0, 3.0, 2.0), (-170.0, 20.0, 90.0))):
+            self.move_board(study, board, position, rotation)
+            for part, was in zip(parts, before):
+                self.assertLess(np.abs(on_board(board, part) - was).max(), 1e-6)
+        self.assertEqual((block["position"], block["rotation"]), block_was)
+        # a part moved by itself keeps its new place on the board
+        parts[0]["position"][0] += 3.0
+        before[0] = on_board(board, parts[0])
+        self.move_board(study, board, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+        for part, was in zip(parts, before):
+            self.assertLess(np.abs(on_board(board, part) - was).max(), 1e-6)
+
+    def test_package_placed_on_a_turned_board(self):
+        study, board, _parts = board_with_parts()
+        self.move_board(study, board, (40.0, 10.0, -20.0), (30.0, -50.0, 140.0))
+        part = sim.study_add_package(study, sim.package_new("SOIC-8"), "U2", 25.0, 15.0,
+                                     board["pcb"]["thickness_mm"], 0.0, 0.3, board=board)
+        local = on_board(board, part)
+        self.assertLess(np.abs(local.mean(0)[:2] - (25.0, 15.0)).max(), 1e-6)
+        self.assertAlmostEqual(local[:, 2].min(), board["pcb"]["thickness_mm"], places=6)
+        self.assertIs(sim.board_under(study, part), board)
+
+    def test_board_of_the_parts_is_kept(self):
+        study, board, parts = board_with_parts()
+        self.move_board(study, board, (40.0, 10.0, -20.0), (30.0, -50.0, 140.0))
+        data = json.loads(json.dumps(sim.study_to_data(study), default=sim.cad._json_default))
+        names = lambda s: {c["name"]: c.get("board") for c in s["components"]}      # noqa: E731
+        expected = {"Board": None, "Q1": "Board", "U1": "Board", "Block": None}
+        self.assertEqual(names(sim.study_from_data(data)), expected)
+        self.assertEqual(names(sim.study_from_state(sim.study_state(study))), expected)     # undo steps
+        # a study saved before the parts belonged to their board: each joins the board it sits on,
+        # a part that sits on none stays free
+        for item in data["components"]:
+            item.pop("board", None)
+        data["components"][2]["position"][2] += 25.0
+        self.assertEqual(names(sim.study_from_data(data)), dict(expected, U1=None))
+        # the name of the board changes, the board goes
+        sim.rename_component_refs(study, "Board", "Controller")
+        board["name"] = "Controller"
+        self.assertEqual(sim.board_parts(study, board), parts)
+        self.assertEqual(sim.with_board_parts(study, [parts[0], board]), [parts[0], board, parts[1]])
+        study["components"].remove(board)
+        sim.drop_component_refs(study, "Controller")
+        self.assertEqual([part["board"] for part in parts], [None, None])
+
+    def test_sweep_of_a_board_position(self):
+        study, board, parts = board_with_parts()
+        before = [on_board(board, part) for part in parts]
+        sweep = sim.sweep_settings({"parameter": "position", "target": "Board", "axis": 2,
+                                    "start": 0.0, "stop": 40.0, "count": 2})
+        swept = sim.sweep_apply(study, sweep, 40.0)
+        moved = sim.cad.assembly_component(swept, "Board")
+        self.assertEqual(moved["position"][2], 40.0)
+        for name, was in zip(("Q1", "U1"), before):
+            part = sim.cad.assembly_component(swept, name)
+            self.assertLess(np.abs(on_board(moved, part) - was).max(), 1e-9)
+        self.assertEqual(board["position"][2], 0.0)                 # the study itself is untouched
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

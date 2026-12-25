@@ -2348,6 +2348,89 @@ class Boards(unittest.TestCase):
         self.assertEqual(board["position"][2], 0.0)                 # the study itself is untouched
 
 
+class AssemblyBoards(unittest.TestCase):
+    """A board imported in the Assembly window: its packages go with it as in a study."""
+
+    def assembly(self):
+        study, board, parts = board_with_parts()
+        rows = [(c["name"], c["package"], c["bodies"][0]["power_w"], x, y, angle, c["shape"]["size"])
+                for c, x, y, angle in zip(parts, (10.0, 40.0), (10.0, 5.0), (0.0, 45.0))]
+        assembly = sim.cad.assembly_new()
+        vertices, triangles, faces = sim.primitive_mesh("block", {"size": [20, 20, 20]})
+        block = sim.cad.assembly_add_component(assembly, "Housing", "file", [
+            sim.cad.assembly_body("Housing", vertices, triangles, faces)])
+        board, parts = sim.assembly_add_pcb(assembly, board["pcb"], rows, "board.kicad_pcb")
+        return assembly, block, board, parts
+
+    def check_rigid(self, board, parts, before):
+        for part, was in zip(parts, before):
+            np.testing.assert_allclose(on_board(board, part), was, atol=1e-6)
+
+    def test_parts_follow_the_board(self):
+        cad = sim.cad
+        assembly, block, board, parts = self.assembly()
+        self.assertGreater(cad.assembly_bounds(board)[0][0], cad.assembly_bounds(block)[1][0])
+        before = [on_board(board, part) for part in parts]
+        self.assertAlmostEqual(before[0][:, 2].min(), 1.6)               # on top
+        self.assertAlmostEqual(before[1][:, 2].max(), 0.0)               # below
+        base = cad.assembly_placement_base(board, cad.assembly_following_parts(assembly, board))
+        board["position"], board["rotation"] = [5.0, 60.0, -7.0], [30.0, 20.0, 100.0]
+        self.assertEqual(cad.assembly_follow_placement(board, base), parts)
+        self.check_rigid(board, parts, before)
+        # an alignment that moves the board takes the parts along, and what is aligned to them
+        cad.assembly_add_mate(assembly, board, block, cad.assembly_world_point(board, [25, 15, 0]),
+                              cad.assembly_world_direction(board, [0, 0, -1]), [0, 0, 10], [0, 0, 1])
+        self.assertEqual(cad.assembly_solve(assembly), {"board", "Q1", "U1"})
+        self.check_rigid(board, parts, before)
+        block["position"][2] += 12.0
+        self.assertEqual(cad.assembly_solve(assembly, changed={"Housing"}), {"board", "Q1", "U1"})
+        self.check_rigid(board, parts, before)
+        # a part aligned to something else stays with that
+        cad.assembly_add_constraint(assembly, parts[0], block, [0, 0, 0], "point", [0, 0, 0], "point")
+        self.assertEqual(cad.assembly_following_parts(assembly, board), parts[1:])
+
+    def test_parts_follow_a_board_in_motion(self):
+        import simplecad_motion as mo
+        assembly, _block, board, parts = self.assembly()
+        ref = {"origin": [0, 0, 0], "axis": [0, 0, 1], "perp": [1, 0, 0], "label": ""}
+        study = mo.study_new()
+        study["joints"].append({"name": "Hinge", "kind": "revolute", "enabled": True, "base": mo.WORLD,
+                                "moving": "board", "base_ref": dict(ref), "moving_ref": dict(ref),
+                                "angle_limits": None, "slide_limits": None})
+        study["drivers"].append({"name": "Motor", "kind": "speed", "enabled": True, "joint": "Hinge",
+                                 "coord": "angle", "speed": 45.0, "amplitude": 0, "period": 1, "table": []})
+        study = mo.study_settings(study)
+        study.update(steps=10, interference=False)
+        before = [on_board(board, part) for part in parts]
+        result = mo.run_study(assembly, study)
+        for component in [board] + parts:
+            j = result["movers"].index(component["name"])
+            component["position"], component["rotation"] = mo.pose_placement(
+                component, result["R"][-1, j], result["t"][-1, j])
+        self.assertGreater(abs(board["rotation"][2]), 1.0)
+        for part, was in zip(parts, before):
+            np.testing.assert_allclose(on_board(board, part), was, atol=1e-4)
+
+    def test_saved_and_taken_into_a_study(self):
+        cad = sim.cad
+        assembly, _block, board, parts = self.assembly()
+        text = json.dumps(cad.assembly_to_data(assembly))
+        loaded = cad.assembly_from_data(json.loads(text))
+        board = cad.assembly_component(loaded, "board")
+        self.assertEqual([c["name"] for c in cad.assembly_board_parts(loaded, board)], ["Q1", "U1"])
+        self.assertEqual({cad.assembly_component_status(c, []) for c in loaded["components"][1:]}, {"ok"})
+        for item in loaded["components"][1:]:
+            component = {"bodies": [sim.thermal_body_from_assembly(b) for b in item["bodies"]]}
+            sim.study_component_from_pcb(component, item)
+            if item is board:
+                self.assertEqual(component["kind"], "pcb")
+                self.assertEqual(component["pcb"]["thickness_mm"], 1.6)
+            else:
+                self.assertEqual(component["kind"], "block")
+                self.assertEqual(component["package"]["type"], item["package"]["type"])
+                self.assertEqual(component["bodies"][0]["power_w"], {"Q1": 1.5, "U1": 0.5}[item["name"]])
+
+
 class Assemblies(unittest.TestCase):
     """The parts of an imported assembly stay together: they belong to one assembly row."""
 

@@ -4780,20 +4780,8 @@ def pcb_flipped(frame):
 BOARD_TOUCH_MM = 0.05          # a part this close to a board side sits on it
 
 
-def board_parts(study, board):
-    """The parts (component packages) on a board."""
-    if board is None or board.get("pcb") is None:
-        return []
-    return [c for c in study["components"] if c is not board and c.get("board") == board["name"]]
-
-
-def board_of(study, component):
-    """The board a part belongs to, or None."""
-    name = component.get("board") if component is not None else None
-    if name is None:
-        return None
-    return next((c for c in study["components"] if c["name"] == name and c.get("pcb") is not None
-                 and c is not component), None)
+board_parts = cad.assembly_board_parts            # (study, board): the parts on a board
+board_of = cad.assembly_board_of                  # (study, component): its board, or None
 
 
 def board_under(study, component):
@@ -4913,31 +4901,11 @@ def drop_empty_assemblies(study):
 def placement_base(study, component):
     """What a change of a component's placement starts from: its matrix and, of a board or
     an imported assembly, the placements of its parts (see follow_placement)."""
-    return {"matrix": cad._assembly_matrix(component),
-            "parts": [(part, list(part["position"]), list(part["rotation"]))
-                      for part in attached_parts(study, component)]}
+    return cad.assembly_placement_base(component, attached_parts(study, component))
 
 
-def follow_placement(component, base):
-    """The parts of a board or an assembly go with it: after its placement changed from that of `base`
-    (placement_base), they are moved and turned from their placements there by the same step.
-    Returns the parts moved."""
-    if not base["parts"]:
-        return []
-    step = cad._assembly_matrix(component) @ cad._rigid_inverse(base["matrix"])
-    turn, shift = step[:3, :3], step[:3, 3]
-    turned = not np.allclose(turn, np.eye(3), atol=1e-12)
-    for part, position, rotation in base["parts"]:
-        pivot = np.asarray(part["pivot"], float)
-        if turned:
-            angles = cad._import_euler_angles(turn @ cad._import_rotation_matrix(rotation))
-            part["rotation"] = [round(float(a), 9) + 0.0 for a in angles]
-            moved = turn @ (pivot + np.asarray(position, float)) + shift - pivot
-        else:                                     # only shifted: the angles stay as entered
-            part["rotation"] = list(rotation)
-            moved = np.asarray(position, float) + shift
-        part["position"] = [round(float(x), 9) + 0.0 for x in moved]
-    return [part for part, _position, _rotation in base["parts"]]
+# (component, base): the parts of a board or an assembly go with it after it was moved
+follow_placement = cad.assembly_follow_placement
 
 
 def _column_layers(i, j, k, flipped=False):
@@ -16250,6 +16218,58 @@ def study_add_package(study, package, name, x, y, board_top, board_bottom, power
     return component
 
 
+def assembly_add_pcb(assembly, pcb, parts, path=""):
+    """A board with its component packages in an assembly (Assembly window → Import → PCB): the
+    board and every package are components of their own, the packages belong to the board. The
+    data a simulation needs (copper, junction model, power) stays with them, see
+    study_component_from_pcb. Returns (board, [packages])."""
+    study = study_new()
+    name = os.path.splitext(pcb.get("source") or "PCB")[0] or "PCB"
+    made = [study_add_pcb(study, pcb, name)]
+    for reference, package, power, x, y, angle, size in parts:
+        made.append(study_add_package(study, package, reference, x, y, pcb["thickness_mm"], 0.0, power,
+                                      size, angle, board=made[0]))
+    added, shift = [], None
+    for part in made:
+        body = part["bodies"][0]
+        component = cad.assembly_add_component(assembly, part["name"], "file", [cad.assembly_body(
+            part["name"], body["vertices"], body["triangles"], body["faces"], body["color"],
+            material=body["material"])])
+        component["bodies"][0]["name"] = component["name"]
+        if shift is None:                        # the board stands beside the other components
+            shift = list(component["position"])
+            component["pcb"], component["path"] = pack_arrays(pcb), path
+        else:
+            component["position"] = [p + d for p, d in zip(part["position"], shift)]
+            component["rotation"] = list(part["rotation"])
+            component["package"] = copy.deepcopy(part["package"])
+            component["power_w"] = float(body["power_w"])
+            component["board"] = added[0]["name"]
+        added.append(component)
+    return added[0], added[1:]
+
+
+def study_component_from_pcb(component, item):
+    """Give a study component made from the assembly component `item` what the PCB import left
+    with that: a board its copper and stack, a package its junction and power. A board or package
+    cut in the Assembly window is a plain body here."""
+    if item.get("cuts"):
+        if cad.assembly_from_pcb(item):
+            component["kind"] = "assembly"        # no source to update from
+        return
+    if isinstance(item.get("pcb"), dict):
+        component["kind"], component["pcb"] = "pcb", unpack_arrays(item["pcb"])
+        component["bodies"][0]["power_w"] = float(component["pcb"].get("background_w", 0.0))
+    elif isinstance(item.get("package"), dict):
+        body = component["bodies"][0]
+        size = np.ptp(np.asarray(body["vertices"], float), axis=0)
+        component["kind"], component["shape"] = "block", {"size": [round(float(x), 9) for x in size]}
+        component["package"] = package_settings(item["package"])
+        component["board"] = None
+        body["material"], body["material_auto"] = PACKAGE_MATERIAL, False
+        body["power_w"] = float(item.get("power_w", 0.0))
+
+
 class PcbImportDialog(QDialog):
     """Import a printed circuit board: KiCad board or Gerber files, board set-up, and the power
     components to place (KiCad footprints)."""
@@ -21763,7 +21783,7 @@ class ThermalDialog(QDialog):
         sources = {o.get("name"): o for o in (objects or [])
                    if o.get("type") in ("extrusion", "imported")}
         names = {component["name"] for component in self.study["components"]}
-        added = []
+        added, renamed = [], {}
         for item in assembly["components"]:
             bodies = []
             for body in item["bodies"]:
@@ -21786,15 +21806,22 @@ class ThermalDialog(QDialog):
             for key in ("source_name", "signature", "path", "file_stamp", "file_root"):
                 if key in item:
                     component[key] = copy.deepcopy(item[key])
+            study_component_from_pcb(component, item)
+            renamed[item["name"]] = name
             self.study["components"].append(component)
             added.append(component)
+        for item, component in zip(assembly["components"], added):       # packages on their boards
+            if component.get("package") is not None:
+                component["board"] = renamed.get(item.get("board"))
         text = f"Imported {len(added)} assembly part{'s' if len(added) != 1 else ''}"
-        if len(added) > 1:                       # they stay together as one assembly
+        # they stay together as one assembly; packages belong to their board, which is in it
+        own = [component for component in added if board_of(self.study, component) is None]
+        if len(own) > 1:
             title = str(assembly.get("name") or "")
             if title in ("", cad.ASSEMBLY_DEFAULT_NAME):       # not named: the name of its file
                 stem, extension = os.path.splitext(label)
                 title = stem if extension.lower() == cad.ASSEMBLY_EXTENSION else "Assembly"
-            group = study_group_assembly(self.study, title, added,
+            group = study_group_assembly(self.study, title, own,
                                          f"Assembly {label}")
             added.append(group)
             text += f" as {group['name']}: they move and turn together"

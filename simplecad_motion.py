@@ -888,6 +888,14 @@ class Mechanism:
                     continue
                 welds.append((a, b))
                 pairs.add(frozenset((a, b)))
+        # the parts on a board that takes part go with it (unless a joint moves them)
+        taking_part = {name for j in joints for name in (j["base"], j["moving"])} | \
+            {name for weld in welds for name in weld}
+        for name in sorted(taking_part - {WORLD}):
+            for part in cad.assembly_following_parts(assembly, components[name]):
+                if not any(part["name"] in pair for pair in pairs):
+                    welds.append((name, part["name"]))
+                    pairs.add(frozenset((name, part["name"])))
         involved = []
         for a, b in [(j["base"], j["moving"]) for j in joints] + welds:
             for name in (a, b):

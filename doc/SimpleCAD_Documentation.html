@@ -632,7 +632,7 @@ python build.py --platform linux --venv</code></pre>
 <h2><img src="../icons/assembly.png" alt="" width="28"> Assembly</h2>
 <p>The Assembly window has its own 3-D view, a component explorer and an <b>Alignments</b> panel.</p>
 <ul>
-  <li><b>Import</b>: STEP / STL / OBJ files (a SimpleCAD <code>.obj</code> project contributes each of its parent solids), or parts of the open project. Parts are snapshots. They cannot be edited here, only placed.</li>
+  <li><b>Import</b>: STEP / STL / OBJ files (a SimpleCAD <code>.obj</code> project contributes each of its parent solids), a <b>PCB</b> (see below), or parts of the open project. Parts are snapshots. They cannot be edited here, only placed.</li>
   <li><b>Placing</b>: arrows move along X / Y / Z, and rings rotate (snapping every 15°, hold <kbd>Ctrl</kbd> for free rotation, <kbd>Shift</kbd> for whole mm). The XYZ fields work too.</li>
   <li><b>Align</b> <img src="../icons/assembly_align.png" alt="" width="18">: click a surface, corner, edge midpoint or hole rim on the part to move, then the same on another part (<kbd>Alt</kbd>+click on a surface = object centre). Two surfaces become parallel and coplanar, two points coincide. Alignments follow the target. <i>Apply</i> re-establishes them, and unticking releases them.</li>
   <li><b>Update Selected / Update All</b> <img src="../icons/update_all.png" alt="" width="18">: re-reads parts whose source changed (marked <i>outdated</i>). Placement, colour and transparency are kept; bodies added to the source since (e.g. a new extrusion) take the colour and transparency set for the part.</li>
@@ -642,6 +642,15 @@ python build.py --platform linux --venv</code></pre>
   <li><b>Fasteners</b> placed in a hole follow their part: when both are added, screw, nut and washers are put in the hole and aligned to it.</li>
   <li><b>Export</b>: the ticked parts as one STEP or STL file.</li>
   <li><b>Saving</b>: assemblies of project parts are stored inside the project as an "Assembly N" entry. <i>Save As</i> writes a <code>.asby</code> file.</li>
+</ul>
+<h3 id="as-pcb">PCB import</h3>
+<p><b>Import ▾ → PCB (KiCad board or Gerber files)</b> reads a board with the same dialog as the <a href="#th-pcb">Thermal window</a>. The board and each ticked component are parts of their own.</p>
+<ul>
+  <li><b>Moving the board</b> (arrows, XYZ fields, an alignment, the exploded view or a joint in Motion) takes its parts along. They are the rows below the board in the explorer.</li>
+  <li><b>A single part</b> can be selected, moved, hidden and removed by itself. It keeps its new place on the board. A part aligned to something other than the board or its parts stays with that.</li>
+  <li><b>Right-click a part</b>: <i>Detach from</i> makes it a free part, <i>Attach to</i> puts it on a board. Removing the board removes its parts too.</li>
+  <li><b>In a simulation</b>, an imported assembly keeps the copper of the board and the package data and power of the parts. A board or part that was cut with a Cut Surface is a plain body there.</li>
+  <li>A PCB has no <i>Update</i>: remove the board and import it again after a change in KiCad.</li>
 </ul>
 
 <h3 id="motion">Motion (add-on)</h3>

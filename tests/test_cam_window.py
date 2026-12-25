@@ -1,0 +1,1430 @@
+"""CAM window (simplecad_cam.py): library, job data, calculation, lines of the view, export and the
+window itself. Expected numbers are worked out by hand from the plate below, not taken from the add-on.
+
+The window runs offscreen, without OpenGL: clicks into the 3-D view are given as the line of sight."""
+import copy
+import json
+import math
+import os
+import re
+import sys
+import tempfile
+import time
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+sys.dont_write_bytecode = True
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+try:
+    import qt_modern_style  # noqa: F401  (styling only)
+except ImportError:
+    stub = types.ModuleType("qt_modern_style")
+    stub.__version__ = "stub"
+    stub.get_stylesheet = lambda *args, **kwargs: ""
+    stub.get_package_dir = lambda: "."
+    sys.modules["qt_modern_style"] = stub
+
+import manifold3d as m3  # noqa: E402
+import numpy as np  # noqa: E402
+import SimpleCAD as cad  # noqa: E402
+from PyQt5.QtCore import QEvent, QPoint, QPointF, Qt  # noqa: E402
+from PyQt5.QtGui import QTextCursor, QWheelEvent  # noqa: E402
+from PyQt5.QtTest import QTest  # noqa: E402
+from PyQt5.QtWidgets import QApplication, QFileDialog, QMessageBox  # noqa: E402
+
+cam = cad.load_addon("simplecad_cam")
+import simplecad_cam_gcode as gcode  # noqa: E402
+import simplecad_cam_paths as paths  # noqa: E402
+
+LIBRARY_FOLDER = tempfile.TemporaryDirectory()      # never the user's library
+cam.library_path = lambda: os.path.join(LIBRARY_FOLDER.name, "cam_library.json")
+cam.load_library()
+
+HOLES = ((6.0, 6.0), (74.0, 6.0), (74.0, 44.0), (6.0, 44.0))
+
+
+def plate(shift=(0.0, 0.0, 0.0), depth=6.0):
+    """80 x 50 x 12 mm; a pocket of 40 x 24 (corners R4, floor at 12 - depth) from x 20, y 13; four
+    through holes of 5 mm. Its lower corner is at `shift`."""
+    solid = m3.Manifold.cube([80, 50, 12])
+    outline = m3.CrossSection.square([32, 16]).translate([24, 17]).offset(4, m3.JoinType.Round, 2, 96)
+    solid -= m3.Manifold.extrude(outline, 20).translate([0, 0, 12 - depth])
+    for x, y in HOLES:
+        solid -= m3.Manifold.cylinder(20, 2.5, 2.5, 64).translate([x, y, -4])
+    return solid.translate(list(shift))
+
+
+def project_object(solid, name):
+    mesh = solid.to_mesh()
+    vertices, triangles = np.asarray(mesh.vert_properties, float)[:, :3], np.asarray(mesh.tri_verts, int)
+    vertices = np.round(vertices, 5)                # (single precision of the mesh)
+    return {"type": "imported", "name": name, "parent": None, "visible": True, "opacity": 1.0,
+            "color": (0.5, 0.8, 1.0), "mesh_vertices": vertices.tolist(), "triangles": triangles.tolist(),
+            "solid": ([tuple(p) for p in vertices.tolist()], [tuple(t) for t in triangles.tolist()]),
+            "faces": cam.segment_faces(vertices, triangles), "tree_item": None}
+
+
+def component(solid, name="Plate"):
+    item = project_object(solid, name)
+    return {"name": name, "visible": True, "source": None, "bodies": [
+        {"name": name, "vertices": np.array(item["mesh_vertices"]), "triangles": item["triangles"],
+         "faces": item["faces"], "color": [0.5, 0.8, 1.0], "opacity": 1.0}]}
+
+
+def job_of(*solids):
+    job = cam.job_new()
+    job["components"] = [component(solid, f"Plate {k}" if k else "Plate") for k, solid in enumerate(solids)]
+    return job
+
+
+def add(job, kind, tool, geometry=(), **values):
+    if cam.job_tool(job, tool) is None:
+        job["tools"].append(copy.deepcopy(next(t for t in cam.LIBRARY["tools"] if t["uid"] == tool)))
+    op = cam.operation_from_data({"kind": kind, "name": f"{kind} {len(job['operations'])}", "tool": tool,
+                                  "geometry": list(geometry), **values})
+    job["operations"].append(op)
+    return op
+
+
+def hole(x, y, top=12.0, bottom=0.0):
+    return {"kind": "hole", "c": [x, y], "d": 5.0, "top": top, "bottom": bottom, "through": True}
+
+
+class LibraryCase(unittest.TestCase):
+    def test_every_tool_has_usable_data_for_every_material(self):
+        numbers = [tool["number"] for tool in cam.default_tools()]
+        self.assertEqual(len(numbers), len(set(numbers)))
+        self.assertEqual(set(cam.MATERIALS), {"Aluminium", "Steel", "Brass", "Hardwood", "Softwood", "Plywood",
+                                              "MDF", "Acrylic", "POM", "FR-4"})
+        for tool in cam.default_tools():
+            self.assertGreater(tool["flute_length"], 0)
+            self.assertGreaterEqual(tool["length"], tool["flute_length"])
+            for material in cam.MATERIALS:
+                with self.subTest(tool=tool["name"], material=material):
+                    data = tool["data"][material]
+                    self.assertGreater(data["vc"], 0)
+                    # tooth load of small tools: never more than 2 % of the diameter
+                    self.assertGreater(data["fz"], 0)
+                    self.assertLessEqual(data["fz"], 0.02 * tool["diameter"] + 1e-9)
+                    if tool["kind"] == "drill" and material == "Steel":
+                        self.assertLessEqual(data["vc"], 25)            # HSS in mild steel
+
+    def test_speed_of_a_mill_in_aluminium(self):
+        tool = next(t for t in cam.default_tools() if t["uid"] == "flat-6")
+        vc, fz = tool["data"]["Aluminium"]["vc"], tool["data"]["Aluminium"]["fz"]
+        machine = dict(cam.default_machines()[0], max_speed=30000, max_feed=5000, max_plunge=5000)
+        data = paths.cutting_data({"kind": "face"}, tool, "Aluminium", machine)
+        self.assertAlmostEqual(data["speed"], vc * 1000 / (math.pi * 6), places=3)
+        self.assertAlmostEqual(data["feed"], data["speed"] * 2 * fz, places=3)
+
+    def test_metal_on_a_small_router(self):
+        """A 3018 gives about 50 W at the tool and a frame that yields to some ten newtons: 700 N/mm²
+        in aluminium, 1900 in brass and steel. Every end mill across its full width, every drill at no
+        more than 0.05 mm and 1 % of its diameter per turn."""
+        machine = cam.default_machines()[0]
+        for tool in cam.default_tools():
+            for material, force in (("Aluminium", 700.0), ("Brass", 1200.0), ("Steel", 1900.0)):
+                with self.subTest(tool=tool["name"], material=material):
+                    data = paths.cutting_data({"kind": tool["kind"]}, tool, material, machine)
+                    if tool["kind"] == "drill":
+                        turn = data["plunge"] / data["speed"]
+                        self.assertLessEqual(turn, 0.05 + 1e-9)
+                        self.assertLessEqual(turn, max(0.01 * tool["diameter"], 0.008) + 1e-9)
+                        continue
+                    step = cam.advised_stepdown(tool, material)
+                    self.assertGreater(step, 0.0)
+                    self.assertLessEqual(step, max(0.1 * tool["diameter"], 0.05))
+                    power = force * step * tool["diameter"] * data["feed"] / 60e3
+                    self.assertLess(power, 40.0)
+
+    def test_name_and_data_follow_the_diameter(self):
+        def changed(uid, *values):
+            tool = copy.deepcopy(next(t for t in cam.default_tools() if t["uid"] == uid))
+            for key, value in values:
+                cam.change_tool(tool, key, value)
+            return tool
+        tool = changed("flat-6", ("diameter", 4.0))
+        self.assertEqual(tool["name"], "End mill 4 mm, 2 flutes")
+        self.assertEqual(tool["data"], cam.default_cutting_data("flat", 4.0))
+        self.assertEqual(changed("flat-6", ("flutes", 3))["name"], "End mill 6 mm, 3 flutes")
+        self.assertEqual(changed("flat-6", ("kind", "drill"), ("diameter", 2.0))["name"], "Drill 2 mm, 2 flutes")
+        # what the user wrote stays, but the diameter stands beside the name wherever it is shown
+        tool = changed("flat-6", ("name", "My 6 mm cutter"), ("diameter", 4.0))
+        self.assertEqual(cam.tool_label(tool), "T7  My 6 mm cutter  (Ø 4 mm)")
+        tool = copy.deepcopy(next(t for t in cam.default_tools() if t["uid"] == "flat-6"))
+        tool["data"]["MDF"] = {"vc": 111.0, "fz": 0.05}
+        cam.change_tool(tool, "diameter", 1.0)
+        self.assertEqual(tool["data"]["MDF"], {"vc": 111.0, "fz": 0.05})
+        self.assertEqual(tool["data"]["Aluminium"], cam.default_cutting_data("flat", 1.0)["Aluminium"])
+
+    def test_new_jobs_start_with_the_machine_chosen_last(self):
+        self.addCleanup(cam.load_library)
+        self.addCleanup(lambda: os.path.exists(cam.library_path()) and os.remove(cam.library_path()))
+        self.assertEqual(cam.job_new()["machine"]["uid"], "router-300")
+        cam.remember_machine("router-800")
+        self.assertEqual(cam.job_new()["machine"]["uid"], "router-800")
+        cam.load_library()                                             # the next start of the program
+        self.assertEqual(cam.job_new()["machine"]["uid"], "router-800")
+        cam.LIBRARY["machines"] = cam.LIBRARY["machines"][:2]          # deleted from the library
+        self.assertEqual(cam.job_new()["machine"]["uid"], "router-300")
+        # a library that cannot be read is not written over by that
+        Path(cam.library_path()).write_text("{ broken", encoding="utf-8")
+        cam.load_library()
+        cam.remember_machine("router-400")
+        self.assertEqual(Path(cam.library_path()).read_text(encoding="utf-8"), "{ broken")
+
+    def test_file_round_trip_and_broken_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "library.json")
+            library = cam.default_library()
+            library["tools"][0]["name"] = "Ø 1 – sharp"
+            cam.write_library_file(path, library)
+            self.assertEqual(cam.read_library_file(path), library)
+            Path(path).write_text("{ broken", encoding="utf-8")
+            try:
+                self.assertIn("Could not read", cam.load_library(path))
+                self.assertEqual(cam.LIBRARY, cam.default_library())     # the window still works
+                cam.save_library(path)                                   # and keeps the broken file
+                self.assertEqual(Path(folder, "library.bad.json").read_text(encoding="utf-8"), "{ broken")
+                self.assertEqual(cam.read_library_file(path), cam.default_library())
+            finally:
+                cam.load_library()
+
+
+class JobDataCase(unittest.TestCase):
+    def test_file_round_trip(self):
+        job = job_of(plate())
+        add(job, "profile", "flat-6", [{"kind": "outline"}], tabs={"count": 3, "width": 5, "height": 1})
+        add(job, "drill", "drill-5", [hole(6, 6)], cycle="peck")
+        job["setup"].update(up="-Y", turn=270)
+        text = json.dumps(cam.job_to_data(job))
+        again = cam.job_from_data(json.loads(text))
+        self.assertFalse(again["_notes"] if "_notes" in again else [])
+        data = json.loads(json.dumps(cam.job_to_data(again)))
+        for key in ("operations", "setup", "tools", "machine", "output", "material", "sketches"):
+            self.assertEqual(data[key], json.loads(text)[key], key)
+        self.assertEqual(json.loads(json.dumps(cam.job_to_data(cam.job_from_data(data)))), data)
+        np.testing.assert_allclose(again["components"][0]["bodies"][0]["vertices"],
+                                   job["components"][0]["bodies"][0]["vertices"])
+
+    def test_nonsense_never_raises_and_gives_safe_values(self):
+        odd = [None, 3, "x", [], {}, {"operations": 5, "components": "no", "setup": [], "machine": 7},
+               {"operations": [None, {"kind": "saw"}, {"kind": "pocket", "stepdown": -4, "stepover": 9,
+                                                       "speed": float("nan"), "geometry": [{"kind": "face"}, 4]}],
+                "setup": {"up": "sideways", "turn": 45, "stock": {"margin": [1, float("inf")]},
+                          "clearance": -5, "retract": "high"},
+                "components": [{"name": "a", "bodies": [{"vertices": [[0, 0, 0]], "triangles": [[0, 1, 2]]}]}]}]
+        for data in odd:
+            with self.subTest(data=repr(data)[:60]):
+                job = cam.job_from_data(data)
+                self.assertEqual(job["setup"]["up"], "+Z")
+                self.assertEqual(job["setup"]["turn"], 0)
+                self.assertGreater(job["setup"]["clearance"], 0)
+                self.assertGreater(job["setup"]["retract"], 0)
+                json.dumps(cam.job_to_data(job), allow_nan=False)
+        op = job["operations"][0]
+        self.assertEqual((op["stepdown"], op["speed"], op["geometry"]), (0.0, 0.0, []))
+        self.assertLessEqual(op["stepover"], 1.0)
+
+    def test_numbers_too_large_for_a_float(self):
+        huge = int("9" * 330)
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "library.json")
+            library = cam.default_library()
+            library["tools"][0]["diameter"] = library["machines"][0]["travel"][0] = huge
+            Path(path).write_text(json.dumps(dict(library, format=cam.LIBRARY_FORMAT)), encoding="utf-8")
+            self.addCleanup(cam.load_library)
+            self.assertIsNone(cam.load_library(path))
+            self.assertEqual(cam.LIBRARY["tools"][0]["diameter"], 6.0)
+        face = {"kind": "face", "component": "Plate", "body": 0, "face": 0, "signature": [0.0] * 6 + [1.0]}
+        good = hole(6, 6)
+        bad = [dict(face, body=math.inf), dict(face, face=math.inf),
+               dict(face, signature=[0.0, 0.0]), dict(face, signature=[math.nan] * 7), dict(good, c=[math.nan, 1.0]),
+               dict(good, d=huge), dict(good, top=math.inf), dict(good, setup=["up", 0]), dict(good, setup=7)]
+        data = cam.job_to_data(job_of(plate()))
+        data["setup"].update(clearance=huge, stock={"margin": [huge] * 6})
+        data["output"]["tool_change"] = [huge, 0]
+        data["operations"] = [{"kind": "profile", "name": "P", "geometry": [ref]} for ref in bad] + [
+            {"kind": "drill", "name": "D", "geometry": [good, bad[4]], "stepdown": huge}]
+        data["sketches"] = [{"name": "s", "frame": [[huge, 0, 0]] * 4, "loops": []},
+                            {"name": "n", "frame": [[0.0, 0, 0]] * 4, "loops": [], "points": [[math.nan, 0]]}]
+        job = cam.job_from_data(json.loads(json.dumps(data)))
+        self.assertEqual(job["setup"]["clearance"], 10.0)
+        # a profile that lost its picks would go around the part: it is taken out of the program
+        self.assertEqual([(op["geometry"], op["enabled"]) for op in job["operations"][:-1]], [([], False)] * len(bad))
+        self.assertEqual((job["operations"][-1]["geometry"], job["operations"][-1]["enabled"]), ([good], True))
+        self.assertEqual(job["sketches"], [])
+        self.assertEqual(sum("pick them again" in note for note in job["_notes"]), len(bad) + 1)
+        json.dumps(cam.job_to_data(job), allow_nan=False)
+
+    def test_snapshot_shares_meshes_and_notices_changes(self):
+        job = job_of(plate())
+        op = add(job, "profile", "flat-6")
+        before = cam.job_state(job)
+        key = cam.state_key(before)
+        self.assertIs(before["components"][0]["bodies"][0]["vertices"], job["components"][0]["bodies"][0]["vertices"])
+        self.assertEqual(key, cam.state_key(cam.job_state(job)))
+        op["tabs"]["count"] = 2
+        self.assertNotEqual(key, cam.state_key(cam.job_state(job)))
+        self.assertEqual(before["operations"][0]["tabs"]["count"], 0)
+
+    def test_stock_box_of_every_side(self):
+        job = job_of(plate((-100, 200, -30)))
+        margin = job["setup"]["stock"]["margin"] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+        world = {"X": (-100.0, -20.0), "Y": (200.0, 250.0), "Z": (-30.0, -18.0)}
+        # up side: which world axis (with its sign) becomes x, y, z on the table (DESIGN, setup_axes)
+        table = {"+Z": ("+X", "+Y", "+Z"), "-Z": ("+X", "-Y", "-Z"), "+X": ("+Y", "+Z", "+X"),
+                 "-X": ("-Y", "+Z", "-X"), "+Y": ("-X", "+Z", "+Y"), "-Y": ("+X", "+Z", "-Y")}
+        for up, axes in table.items():
+            job["setup"]["up"] = up
+            low, high = cam.job_stock_box(job)
+            for k, axis in enumerate(axes):
+                a, b = world[axis[1]]
+                if axis[0] == "-":
+                    a, b = -b, -a
+                with self.subTest(up=up, axis="xyz"[k]):
+                    self.assertAlmostEqual(low[k], a - margin[2 * k], places=4)
+                    self.assertAlmostEqual(high[k], b + margin[2 * k + 1], places=4)
+
+    def test_box_is_the_one_of_the_toolpaths(self):
+        job = job_of(plate((7, -90, 3)))
+        job["setup"].update(up="+X", turn=90)
+        geometry = paths.PartGeometry(cam.job_state(job))
+        low, high = cam.job_stock_box(job)
+        np.testing.assert_allclose(low, geometry.stock_low, atol=1e-6)
+        np.testing.assert_allclose(high, geometry.stock_high, atol=1e-6)
+
+    def test_turning_the_part_over_takes_holes_and_origin_along(self):
+        job = job_of(plate())
+        op = add(job, "drill", "drill-5", [hole(6, 44)])
+        job["setup"]["origin"].update(x="point", y="point", z="point", point=[80.0, 50.0, 12.0])
+        self.assertEqual(cam.turn_setup(job, "-Z", 0), 0)
+        ref = op["geometry"][0]                    # upside down: y and z change their sign
+        self.assertEqual((ref["c"], ref["top"], ref["bottom"]), ([6.0, -44.0], 0.0, -12.0))
+        self.assertEqual(job["setup"]["origin"]["point"], [80.0, -50.0, -12.0])
+        self.assertTrue(any(abs(h["c"][0] - 6) < 1e-3 and abs(h["c"][1] + 44) < 1e-3 and abs(h["top"]) < 1e-6
+                            for h in paths.PartGeometry(job).holes()))
+        self.assertEqual(cam.turn_setup(job, "+X", 0), 1)       # now it stands across the spindle
+        cam.turn_setup(job, "+Z", 0)
+
+    def test_a_hole_stays_the_same_over_any_turns(self):
+        """A pattern that is symmetric about the axes: a mirrored place would be a hole as well."""
+        solid = m3.Manifold.cube([80, 50, 12], True)
+        for x, y in ((30, 15), (-30, 15), (30, -15), (-30, -15)):
+            solid -= m3.Manifold.cylinder(20, 2.5, 2.5, 64, True).translate([x, y, 0])
+        rng = np.random.default_rng(3)
+        ways = [[("+X", 0), ("-Z", 0)], [("+Y", 0), ("-Z", 90)], [("-X", 90), ("+Y", 180), ("-Z", 270)]] + [
+            [(cam.UP_SIDES[rng.integers(6)], int(rng.integers(4)) * 90) for _ in range(6)] for _ in range(20)]
+        for way in ways:
+            with self.subTest(way=way):
+                job = job_of(solid)
+                ref = add(job, "drill", "drill-5", [hole(30, 15, 6.0, -6.0)])["geometry"][0]
+                for up, turn in way:
+                    lost = cam.turn_setup(job, up, turn)
+                    across = up[1] != "Z"
+                    self.assertEqual(lost, across)
+                    job["operations"][0]["geometry"] = [cam._ref_from_data(json.loads(json.dumps(ref)))]   # saved
+                    ref = job["operations"][0]["geometry"][0]
+                    if across:                                         # never another hole in this place
+                        with self.assertRaises(paths.CamError):
+                            paths.PartGeometry(job).resolve(ref)
+                    else:
+                        world = np.array([*paths.PartGeometry(job).resolve(ref)["c"], 0.0]) @ cam.job_axes(job)
+                        np.testing.assert_allclose(world[:2], (30, 15), atol=1e-4)
+
+    def test_faces_of_a_plain_mesh(self):
+        item = component(plate())["bodies"][0]
+        planar = sorted(round(cam.face_signature(item, k)[6], 1)
+                        for k, face in enumerate(item["faces"]) if face["planar"])
+        # floor, top, bottom, 4 outer walls; the walls of the pocket run into its round corners
+        circle = 64 / 2 * math.sin(2 * math.pi / 64) * 2.5 ** 2        # hole of 64 corners
+        corner = 96 / 2 * math.sin(2 * math.pi / 96) * 4.0 ** 2
+        floor = 32 * 16 + 2 * 4 * (32 + 16) + corner
+        expected = sorted([floor, 4000 - 4 * circle - floor, 4000 - 4 * circle, 960, 960, 600, 600])
+        self.assertEqual(len(planar), len(expected))
+        np.testing.assert_allclose(planar, expected, atol=0.2)
+        self.assertEqual(sum(len(face["tris"]) for face in item["faces"]), len(item["triangles"]))
+        self.assertEqual(len(item["faces"]) - len(planar), 4 + 1)      # holes and wall of the pocket
+
+    def test_picked_face_is_found_again(self):
+        job = job_of(plate())
+        body = job["components"][0]["bodies"][0]
+        floor = next(k for k in range(len(body["faces"]))
+                     if abs(cam.face_signature(body, k)[2] - 6) < 1e-3 and cam.face_signature(body, k)[5] > 0.99)
+        op = add(job, "pocket", "flat-6", [{"kind": "face", "component": "Plate", "body": 0, "face": floor,
+                                            "signature": cam.face_signature(body, floor)}])
+        new = component(plate(depth=6.4))["bodies"][0]
+        new["faces"] = new["faces"][::-1]                              # other numbers
+        job["components"][0]["bodies"] = [new]
+        self.assertEqual(cam.remap_faces(job, job["components"][0]), 0)
+        found = cam.face_signature(new, op["geometry"][0]["face"])
+        self.assertAlmostEqual(found[2], 5.6, places=3)
+        self.assertGreater(found[5], 0.999)
+        job["components"][0]["bodies"] = [component(m3.Manifold.cube([80, 50, 12]))["bodies"][0]]
+        self.assertEqual(cam.remap_faces(job, job["components"][0]), 1)
+
+
+class CalculationCase(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.shift = (-130.0, 40.0, -7.0)
+        job = cls.job = job_of(plate(cls.shift))
+        job["material"] = "MDF"
+        geometry = paths.PartGeometry(job)
+        body = job["components"][0]["bodies"][0]
+        floor = next(k for k in range(len(body["faces"]))
+                     if abs(cam.face_signature(body, k)[2] + 1) < 1e-3 and cam.face_signature(body, k)[5] > 0.99)
+        cls.face = add(job, "face", "flat-6")
+        cls.pocket = add(job, "pocket", "flat-6", [geometry.face_ref("Plate", 0, floor)])
+        cls.drill = add(job, "drill", "drill-5", [hole(x - 130, y + 40, 5, -7) for x, y in HOLES])
+        cls.profile = add(job, "profile", "flat-6", [{"kind": "outline"}], tabs={"count": 4, "width": 6, "height": 2})
+        cls.said = []
+        cls.result = cam.calculate(cam.job_state(job), stage="check", title="Plate",
+                                   progress=lambda *step: cls.said.append(step))
+        cls.toolpaths = [cls.result["toolpaths"][op["uid"]] for op in job["operations"]]
+
+    def points(self, op, cutting=True):
+        toolpath = self.result["toolpaths"][op["uid"]]
+        return np.array([move[1:4] for move in toolpath["moves"]
+                         if move[0] in (("line", "arc") if cutting else ("line", "arc", "rapid"))])
+
+    def test_no_errors(self):
+        self.assertEqual([item["text"] for item in self.result["issues"] if item["severity"] == "error"], [])
+        self.assertEqual([m for t in self.toolpaths for m in t["messages"] if m[0] == "error"], [])
+        percent = [step[0] for step in self.said]
+        self.assertEqual(percent, sorted(percent))
+        self.assertEqual(percent[-1], 100)
+
+    def test_depths_and_extents(self):
+        # part: x -130 .. -50, y 40 .. 90, z -7 .. 5; stock top 6
+        face, pocket, drill, profile = (self.points(op) for op in (self.face, self.pocket, self.drill, self.profile))
+        self.assertAlmostEqual(face[:, 2].min(), 5.0, places=4)
+        self.assertAlmostEqual(pocket[:, 2].min(), -1.0, places=4)
+        inside = pocket[pocket[:, 2] < 5]
+        # the tool centre stays 3 mm away from the walls x -110 .. -70, y 53 .. 77
+        self.assertAlmostEqual(inside[:, 0].min(), -107.0, delta=0.011)
+        self.assertAlmostEqual(inside[:, 0].max(), -73.0, delta=0.011)
+        self.assertAlmostEqual(inside[:, 1].min(), 56.0, delta=0.011)
+        self.assertAlmostEqual(inside[:, 1].max(), 74.0, delta=0.011)
+        tip = 2.5 / math.tan(math.radians(59))                         # 118 degree tip
+        self.assertAlmostEqual(drill[:, 2].min(), -7 - 0.5 - tip, places=3)
+        self.assertEqual({(round(x), round(y)) for x, y, _z in drill}, {(round(x - 130), round(y + 40)) for x, y in HOLES})
+        deep = profile[profile[:, 2] < -7]
+        self.assertAlmostEqual(profile[:, 2].min(), -7.2, places=4)
+        self.assertAlmostEqual(deep[:, 0].max(), -47.0, delta=0.011)
+        self.assertAlmostEqual(deep[:, 1].min(), 37.0, delta=0.011)
+
+    def test_programs_are_what_the_machine_shall_do(self):
+        programs = self.result["programs"]
+        self.assertEqual([p["tool"]["uid"] for p in programs], ["flat-6", "drill-5", "flat-6"])
+        low = {0: math.inf, 1: math.inf, 2: math.inf}
+        for program in programs:
+            read = gcode.interpret(program["text"])
+            self.assertEqual(read.errors, [])
+            ends = np.array([move[2] for move in read.moves], float)
+            self.assertGreaterEqual(ends[:, :2].min(), -8.0)
+            for axis in range(3):
+                low[axis] = min(low[axis], np.nanmin(ends[:, axis]))
+        tip = 2.5 / math.tan(math.radians(59))
+        self.assertAlmostEqual(low[2], -(13 + 0.5 + tip), places=2)    # zero is the top of the stock
+
+    def test_every_line_belongs_to_its_move(self):
+        """Click a line: the tool stands where the line ends (work zero = corner of the stock)."""
+        timeline = cam.build_timeline(self.toolpaths, 6.0 + 10.0)
+        places = {toolpath["op"]: k for k, toolpath in enumerate(self.toolpaths)}
+        zero, checked = np.array([-140.0, 30.0, 6.0]), 0
+        for program in self.result["programs"]:
+            table = cam.line_pieces(program, timeline, places)
+            for code, _start, end, _arc, _feed, _speed, line in gcode.interpret(program["text"]).moves:
+                if code == 0 or line not in table:                     # (G0: also the way between operations)
+                    continue
+                np.testing.assert_allclose(timeline["points"][table[line] + 1] - zero, end, atol=0.0011)
+                checked += 1
+        self.assertGreater(checked, 100)
+
+    def test_one_file_with_pauses(self):
+        job = copy.deepcopy(self.job)
+        job["output"].update(split="pause", tool_change=[1.0, 2.0])
+        programs = cam.make_programs(job, self.toolpaths, self.result["geometry"], "Plate")
+        self.assertEqual(len(programs), 1)
+        self.assertEqual(programs[0]["text"].split("\n").count("M0"), 2)          # mill, drill, mill
+        timeline = cam.build_timeline(self.toolpaths, 16.0)
+        table = cam.line_pieces(programs[0], timeline, {t["op"]: k for k, t in enumerate(self.toolpaths)})
+        read = gcode.interpret(programs[0]["text"])
+        self.assertEqual(read.errors, [])
+        last = [move for move in read.moves if move[0] and move[6] in table][-1]
+        np.testing.assert_allclose(timeline["points"][table[last[6]] + 1] - (-140, 30, 6), last[2], atol=0.0011)
+
+    def test_timeline_follows_arcs(self):
+        toolpath = {"op": "a", "start": (0.0, 0.0, 2.0), "moves": [
+            ("line", 0.0, 0.0, -1.0, "plunge"), ("arc", 20.0, 0.0, -2.0, 10.0, 0.0, False, "ramp"),
+            ("line", 20.0, 5.0, -2.0, "cut"), ("rapid", 20.0, 5.0, 2.0)]}
+        timeline = cam.build_timeline([toolpath], 10.0, chord=0.02)
+        P = timeline["points"]
+        arc = P[1:][timeline["moves"] == 1]
+        np.testing.assert_allclose(np.hypot(arc[:, 0] - 10, arc[:, 1]), 10, atol=1e-9)
+        self.assertGreater(arc[:-1, 1].min(), 0)                       # clockwise from the left: over the top
+        middle = arc[np.argmin(abs(arc[:, 0] - 10))]
+        self.assertAlmostEqual(middle[2], -1.5, delta=0.05)            # half way down
+        chord = np.hypot(*np.diff(np.vstack([P[1:][timeline["moves"] == 0], arc])[:, :2], axis=0).T).max()
+        self.assertLess(10 - math.sqrt(100 - chord ** 2 / 4), 0.0201)
+        np.testing.assert_allclose(P[0], (0, 0, 10)); np.testing.assert_allclose(P[-1], (20, 5, 10))
+
+    def test_only_what_is_outdated_is_made_again(self):
+        job = copy.deepcopy(self.job)
+        job["operations"][2]["breakthrough"] = 1.0
+        job["setup"]["origin"]["x"] = "right"                          # no reason for a new toolpath
+        with mock.patch.object(paths, "generate", wraps=paths.generate) as made:
+            result = cam.calculate(cam.job_state(job), self.result["toolpaths"], self.result["geometry"],
+                                   self.result["geometry_key"])
+        self.assertEqual([call.args[1]["uid"] for call in made.call_args_list], [self.drill["uid"]])
+        self.assertIsNone(result["issues"])
+        first = gcode.interpret(result["programs"][0]["text"]).moves
+        self.assertLess(max(move[2][0] for move in first if move[2][0] is not None), 8.0)
+
+    def test_cancel_and_impossible_jobs(self):
+        with self.assertRaises(Exception) as caught:
+            cam.calculate(cam.job_state(self.job), cancelled=lambda: True)
+        self.assertEqual(type(caught.exception).__name__, "Cancelled")
+        with self.assertRaises(paths.CamError):
+            cam.calculate(cam.job_new())
+        with self.assertRaises(paths.CamError):
+            cam.calculate(job_of(plate()))
+
+    def test_one_failing_operation_leaves_the_others(self):
+        job = job_of(plate())
+        add(job, "pocket", "flat-6", [hole(6, 6)])                     # 6 mm mill, 5 mm hole
+        add(job, "drill", "drill-5", [hole(74, 6)])
+        result = cam.calculate(cam.job_state(job), stage="check")
+        bad, good = (result["toolpaths"][op["uid"]] for op in job["operations"])
+        self.assertTrue(any(m[0] == "error" for m in bad["messages"]))
+        self.assertEqual(len(bad["moves"]), 0)
+        self.assertGreater(len(good["moves"]), 0)
+        errors = [i for i in cam.collect_issues(job, result["toolpaths"], result["issues"]) if i["severity"] == "error"]
+        self.assertTrue(errors and errors[0]["op"] == job["operations"][0]["uid"])
+
+    def test_advice(self):
+        job = job_of(plate())
+        job["setup"]["stock"]["margin"][5] = 0.0
+        profile = add(job, "profile", "flat-6", [{"kind": "outline"}], stepdown=3.0)
+        self.assertEqual([i["code"] for i in cam.advice_issues(job)], ["stepdown"])
+        profile["stepdown"] = 1.2                                      # (0.2 x the diameter stalls a 3018)
+        self.assertEqual([i["code"] for i in cam.advice_issues(job)], ["stepdown"])
+        profile["stepdown"] = 0.5
+        add(job, "drill", "drill-5", [hole(6, 6)])
+        self.assertEqual([i["code"] for i in cam.advice_issues(job)], ["loose"])
+        profile["tabs"]["count"] = 3
+        self.assertEqual(cam.advice_issues(job), [])
+
+
+    def test_stock_left_on_top_of_the_part(self):
+        job = job_of(plate())                                          # 1 mm above it
+        job["material"] = "MDF"                                        # (no word about deep passes)
+        add(job, "drill", "drill-5", [hole(6, 6)])
+        told = [i for i in cam.advice_issues(job) if i["code"] == "thick"]
+        self.assertEqual([i["severity"] for i in told], ["warning"])
+        self.assertIn("1 mm of stock", told[0]["text"])
+        face = add(job, "face", "flat-6", depth=0.4)
+        self.assertIn("0.6 mm of stock", next(i["text"] for i in cam.advice_issues(job) if i["code"] == "thick"))
+        face["depth"] = None                                           # down to the part
+        self.assertEqual(cam.advice_issues(job), [])
+        face["enabled"] = False
+        self.assertEqual([i["code"] for i in cam.advice_issues(job)], ["thick"])
+        job["setup"]["stock"]["margin"][5] = 0.0
+        self.assertEqual(cam.advice_issues(job), [])
+
+
+class ExportCase(unittest.TestCase):
+    def test_file_names(self):
+        tool = lambda number: {"tool": {"number": number}}
+        self.assertEqual(cam.program_file_names("/a/part.nc", [tool(3)]), ["/a/part.nc"])
+        self.assertEqual(cam.program_file_names("/a/part 1.5", [tool(3)]), ["/a/part 1.5.nc"])
+        self.assertEqual(cam.program_file_names("/a/part.gcode", [tool(3), tool(12)]),
+                         ["/a/part_1_T3.gcode", "/a/part_2_T12.gcode"])
+
+    def test_nothing_half_written(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "a.nc")
+            cam.write_programs([path], ["G0 Z5\n"])
+            self.assertEqual(Path(path).read_bytes(), b"G0 Z5\n")
+            with self.assertRaises(ValueError):
+                cam.write_programs([path], ["(Ø)\n"])
+            with mock.patch("os.replace", side_effect=OSError("full")), self.assertRaises(OSError):
+                cam.write_programs([path], ["G0 Z6\n"])
+            self.assertEqual(os.listdir(folder), ["a.nc"])
+            self.assertEqual(Path(path).read_bytes(), b"G0 Z5\n")
+
+    def test_new_and_old_programs_do_not_mix(self):
+        """The second of two files cannot be written: the first keeps its old content, too."""
+        with tempfile.TemporaryDirectory() as folder:
+            files = [os.path.join(folder, name) for name in ("p_1.nc", "p_2.nc")]
+            cam.write_programs(files, ["old 1\n", "old 2\n"])
+            real, written = open, []
+            def full(name, mode="r", *args, **kwargs):
+                if "w" in mode and "p_2" in str(name):
+                    raise OSError(28, "No space left on device")
+                return real(name, mode, *args, **kwargs)
+            with mock.patch("builtins.open", full), self.assertRaises(OSError):
+                cam.write_programs(files, ["new 1\n", "new 2\n"], written)
+            self.assertEqual(written, [])
+            self.assertEqual([Path(name).read_text() for name in files], ["old 1\n", "old 2\n"])
+            self.assertEqual(sorted(os.listdir(folder)), ["p_1.nc", "p_2.nc"])
+
+    def test_time(self):
+        self.assertEqual(cam.format_time(65.4), "1:05 min")
+        self.assertEqual(cam.format_time(3725), "1:02:05 h")
+
+
+class Boxes:
+    """Answers the message boxes by their title and keeps what they said."""
+
+    def __init__(self, case):
+        self.said, self.answers = [], {}
+        for kind in ("information", "warning", "critical", "question"):
+            patcher = mock.patch.object(QMessageBox, kind, self.box(kind))
+            patcher.start()
+            case.addCleanup(patcher.stop)
+
+    def box(self, kind):
+        def show(_parent, title, text, *_args, **_kwargs):
+            self.said.append((kind, title, text))
+            return self.answers.get(title, QMessageBox.Yes)
+        return show
+
+
+class WindowCase(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = folder.name
+        self.boxes = Boxes(self)
+        self.window = cad.MainWindow()
+        self.window._settings_path = os.path.join(self.folder, ".settings")      # not the user's
+        self.addCleanup(self.discard)
+        self.objects = self.window.state["objects"]
+        self.objects.append(project_object(plate(), "Plate"))
+        self.window._open_cam()
+        self.dialog = self.window._cam_dialog
+
+    def discard(self):
+        dialog = self.window._cam_dialog
+        if dialog is not None:
+            self.boxes.answers["Unsaved CAM job"] = QMessageBox.Discard
+            dialog.close()
+        self.window._drop_cam_job()
+        self.window._dirty = False
+        self.window.close()
+        self.app.processEvents()
+
+    # -- helpers
+    def import_plate(self):
+        with mock.patch.object(self.dialog, "_choose", lambda title, text, labels: list(range(len(labels)))):
+            self.dialog._import_project_parts()
+
+    def look(self, x, y, z=None):
+        """A click straight from above on the part at x, y (z: height of the surface there)."""
+        dialog = self.dialog
+        origin, direction = np.array([x, y, 100.0]), np.array([0.0, 0.0, -1.0])
+        record = {"entry": None, "face": -1, "point": None, "origin": origin, "direction": direction}
+        if z is not None:
+            entry = dialog._scene[0]
+            body = dialog.job["components"][0]["bodies"][0]
+            face = next(k for k in range(len(body["faces"])) if body["faces"][k]["planar"] and
+                        cam.face_signature(body, k)[5] > 0.99 and abs(cam.face_signature(body, k)[2] - z) < 1e-3)
+            record.update(entry=entry, face=face, point=np.array([x, y, z]))
+        dialog._on_scene_picked(record)
+
+    def wait(self):
+        end = time.time() + 120
+        while self.dialog._worker is not None and time.time() < end:
+            self.app.processEvents()
+            time.sleep(0.002)
+        self.assertIsNone(self.dialog._worker, "the calculation does not end")
+        self.app.processEvents()
+
+    def type(self, widget, text):
+        widget.setFocus()
+        widget.selectAll()
+        QTest.keyClicks(widget, text)
+        QTest.keyClick(widget, Qt.Key_Return)
+
+    def four_operations(self):
+        dialog = self.dialog
+        self.import_plate()
+        dialog._add_operation("face")
+        dialog._add_operation("pocket")
+        self.look(30, 25, 6.0)
+        dialog._add_operation("drill")
+        self.look(74, 6)
+        dialog._add_holes(True)
+        dialog._add_operation("profile")
+        dialog._set_pick(None)
+
+    def type_only(self, widget, text):
+        """Typed, but neither Enter nor a click elsewhere yet."""
+        widget.setFocus()
+        widget.selectAll()
+        QTest.keyClicks(widget, text)
+
+    # -- tests
+    def test_first_job_with_everything_on_default(self):
+        """Import, Profile, Check: the tabs hold, and what the program cannot know is said."""
+        self.import_plate()
+        dialog = self.dialog
+        dialog._add_operation("profile")
+        self.assertEqual(dialog._operation()["tabs"]["count"], 4)
+        dialog._start("check"); self.wait()
+        self.assertEqual(sorted(item["code"] for item in dialog._shown_issues if item["severity"] != "info"),
+                         ["thick"])
+        self.assertEqual(self.export(), ["plate.nc"])
+        text = self.boxes.said[-1][2]
+        self.assertIn("T7  End mill 6 mm, 2 flutes  (Ø 6 mm)", text)
+        # 80 x 50 x 12 with 10 mm at the sides and 1 mm above
+        self.assertIn("100.00 × 70.00 × 13.00 mm", text)
+        self.assertIn("its top at Z 0.00, the top of the part at Z -1.00", text)
+        self.assertIn("only 2 mm above the stock", text)
+        self.assertNotIn("SAME height", text)                          # one tool
+        # cut free without tabs, also as the last operation
+        self.type(dialog.forms["profile"].fields["tabs.count"][1], "0")
+        self.boxes.said.clear()
+        self.export()
+        warning = next(text for kind, _title, text in self.boxes.said if kind == "warning")
+        self.assertIn("no tabs", warning)
+        # a cut that only frees waste gets no tabs
+        dialog._select("stock"); dialog._set_pick("faces")
+        self.look(6, 6)
+        dialog._add_operation("profile")
+        self.assertEqual((dialog._operation()["side"], dialog._operation()["tabs"]["count"]), ("inside", 0))
+
+    def test_clamps_are_told_the_height_of_the_rapid_moves(self):
+        self.import_plate()
+        dialog = self.dialog
+        self.type(dialog.forms["stock"].fields["setup.retract"][1], "3.5")
+        self.assertIn("only 3.5 mm above the stock", dialog.lbl_clamps.text())
+        self.assertNotIn("lower than the clearance", dialog.lbl_clamps.text())
+
+    def test_the_diameter_stands_beside_every_name(self):
+        self.import_plate()
+        dialog = self.dialog
+        dialog._add_operation("profile")
+        dialog._add_operation("drill"); self.look(6, 6); dialog._set_pick(None)
+        tool = cam.job_tool(dialog.job, dialog.job["operations"][0]["tool"])
+        tool["diameter"] = 4.0                                         # its name still says 6 mm
+        dialog._changed()
+        dialog._select(f"op:{dialog.job['operations'][0]['uid']}")
+        self.assertIn("(Ø 4 mm)", dialog.forms["profile"].fields["tool"][1].currentText())
+        self.export()
+        self.assertIn("T7  End mill 6 mm, 2 flutes  (Ø 4 mm)", self.boxes.said[-1][2])
+        self.assertIn("(Ø 4 mm)", dialog.cb_program.itemText(0))
+        library = cam.LibraryDialog(dialog, 0, "flat-6")
+        self.addCleanup(library.deleteLater)
+        library._new("tools", "flat")
+        library.forms["tools"].fields["diameter"][1].setValue(8.0)
+        self.assertIn("End mill 8 mm  (Ø 8 mm)", library.lists["tools"].currentItem().text())
+        self.assertEqual(library.forms["tools"].fields["name"][1].text(), "End mill 8 mm")
+        self.assertAlmostEqual(library.data_fields["Aluminium"][1].value(), 0.04)
+
+    def test_same_z_zero_for_every_tool(self):
+        self.four_operations()
+        dialog = self.dialog
+        dialog._select("machine")
+        self.assertFalse(dialog.lbl_zero.isHidden())
+        for words in ("EVERY tool", "SAME height", gcode.zero_place(dialog.job), "mills this surface away"):
+            self.assertIn(words, dialog.lbl_zero.text())
+        self.export()
+        for words in ("SAME height for EVERY tool as for the first one", gcode.zero_place(dialog.job)):
+            self.assertIn(words, self.boxes.said[-1][2])
+        dialog.job["setup"]["origin"]["z"] = "bottom"
+        dialog._after_setup_change()
+        self.assertIn(gcode.zero_place(dialog.job), dialog.lbl_zero.text())
+        self.assertNotIn("mills this surface away", dialog.lbl_zero.text())
+        self.boxes.said.clear()
+        self.export()
+        self.assertIn("• the underside of the stock", self.boxes.said[-1][2])
+
+    def test_a_value_still_being_typed_goes_where_it_was_typed(self):
+        self.import_plate()
+        dialog = self.dialog
+        dialog._add_operation("pocket"); self.look(30, 25, 6.0); dialog._set_pick(None)
+        pocket = dialog._operation()
+        drill_action = dialog._add_actions[cam.OPERATION_KINDS.index("drill")]
+        pocket_action = dialog._add_actions[cam.OPERATION_KINDS.index("pocket")]
+        profile_action = dialog._add_actions[cam.OPERATION_KINDS.index("profile")]
+        self.type_only(dialog.forms["pocket"].fields["stepdown"][1], "0.4")
+        drill_action.trigger()
+        drill = dialog._operation()
+        self.assertEqual((pocket["stepdown"], drill["stepdown"]), (0.4, 0.0))
+        self.type_only(dialog.forms["drill"].fields["name"][1], "Screw holes")
+        profile_action.trigger()
+        profile = dialog._operation()
+        self.assertEqual((drill["name"], profile["name"]), ("Screw holes", "Profile 1"))
+        profile["bottom"] = "value"
+        dialog._changed(); dialog._show_page()
+        self.type_only(dialog.forms["profile"].fields["depth"][1], "4")
+        pocket_action.trigger()
+        self.assertEqual((profile["depth"], dialog._operation()["depth"]), (4.0, 1.0))
+        # the same form is loaded with another operation
+        self.type_only(dialog.forms["pocket"].fields["finish"][1], "0.7")
+        dialog._select(f"op:{pocket['uid']}")
+        self.assertEqual((pocket["finish"], dialog.job["operations"][-1]["finish"]), (0.2, 0.7))
+        self.type_only(dialog.forms["pocket"].fields["finish"][1], "0.3")
+        dialog.act_stock.trigger()
+        self.assertEqual(pocket["finish"], 0.3)
+        dialog._select(f"op:{pocket['uid']}")
+        self.type_only(dialog.forms["pocket"].fields["finish"][1], "0.9")
+        dialog.act_save.trigger()
+        self.assertEqual(self.objects[-1]["cam_data"]["operations"][0]["finish"], 0.9)
+        self.assertFalse(dialog.has_unsaved_changes())
+        # saving the project or closing it from the main window
+        self.type_only(dialog.forms["pocket"].fields["name"][1], "Deep")
+        self.assertTrue(dialog.has_unsaved_changes())
+        self.assertEqual(pocket["name"], "Deep")
+        self.type_only(dialog.forms["pocket"].fields["finish"][1], "0.1")
+        dialog.act_undo.trigger()
+        self.assertEqual(dialog.job["operations"][0]["finish"], 0.9)
+
+    def test_an_edit_that_comes_late_belongs_to_its_operation(self):
+        self.import_plate()
+        dialog = self.dialog
+        dialog._add_operation("profile"); first = dialog._operation()
+        dialog._add_operation("face")
+        dialog.forms["profile"].edited.emit("finish", 0.3)             # from the page that is hidden now
+        self.assertEqual(first["finish"], 0.3)
+        self.assertNotIn("finish", dialog._operation())
+
+    def test_escape_takes_back_what_is_typed_and_leaves_the_window_open(self):
+        self.import_plate()
+        dialog = self.dialog
+        dialog._add_operation("face")
+        dialog._start(); self.wait()
+        dialog._save()                                                 # (closing would not ask)
+        spin = dialog.forms["face"].fields["feed"][1]
+        self.type_only(spin, "99")
+        QTest.keyClick(spin, Qt.Key_Escape)
+        self.app.processEvents()
+        self.assertTrue(dialog.isVisible())
+        self.assertIs(self.window._cam_dialog, dialog)
+        self.assertEqual((spin.value(), dialog._operation()["feed"]), (0.0, 0.0))
+        self.assertTrue(dialog._all_current())
+        QTest.keyClick(dialog, Qt.Key_Escape)                          # nothing to end: stays open, too
+        self.assertTrue(dialog.isVisible())
+        dialog._set_pick("faces")
+        QTest.keyClick(dialog, Qt.Key_Escape)
+        self.assertIsNone(dialog._pick)
+
+    def test_free_picks_do_not_survive_an_undone_turn(self):
+        self.import_plate()
+        dialog = self.dialog
+        combo = dialog.forms["stock"].fields["setup.up"][1]
+        combo.setCurrentIndex(combo.findData("-Z"))
+        dialog._picked = [dict(hole(6, -44, 0.0, -12.0))]
+        dialog._undo()
+        self.assertEqual(dialog._picked, [])
+        dialog._picked = [hole(6, 44)]
+        dialog._redo()
+        self.assertEqual(dialog._picked, [])
+
+    def test_no_export_of_a_job_that_is_gone(self):
+        """The calculation is done, but its signals still wait when the job is replaced or the window
+        closed: nothing is written."""
+        self.four_operations()
+        dialog = self.dialog
+        dialog._save()
+        asked = []
+        with mock.patch.object(QFileDialog, "getSaveFileName", staticmethod(
+                lambda *a, **k: (asked.append(1), (os.path.join(self.folder, "late.nc"), ""))[1])):
+            for leave in (lambda: dialog.load_job(cam.job_new(), "Other job"), dialog.close):
+                dialog.load_job(cam.job_from_data(self.objects[-1]["cam_data"]))
+                dialog._export()
+                dialog._worker.wait()                                  # done; the window does not know yet
+                self.boxes.answers["Unsaved CAM job"] = QMessageBox.Discard
+                self.window._cam_entry = self.objects[-1]
+                leave()
+                for _ in range(5):
+                    self.app.processEvents()
+                self.assertEqual((asked, [f for f in os.listdir(self.folder) if f.endswith(".nc")]), ([], []))
+
+    def test_save_while_the_calculation_runs(self):
+        self.import_plate()
+        dialog = self.dialog
+        dialog._add_operation("face")
+        def slow(job, op, geometry, progress=None, cancelled=None):
+            while not cancelled():
+                time.sleep(0.005)
+            raise paths.Cancelled()
+        with mock.patch.object(paths, "generate", slow):
+            dialog._start()
+            self.assertTrue(dialog._save())
+            self.assertEqual(len(self.objects[-1]["cam_data"]["operations"]), 1)
+            self.assertFalse(dialog.has_unsaved_changes())
+            dialog.btn_cancel.click()
+            self.wait()
+
+    def test_the_machine_chosen_last_is_taken_for_the_next_job(self):
+        self.addCleanup(cam.load_library)
+        self.addCleanup(lambda: os.path.exists(cam.library_path()) and os.remove(cam.library_path()))
+        self.dialog._select("machine")
+        combo = self.dialog.forms["machine"].fields["machine"][1]
+        combo.setCurrentIndex(combo.findData("router-400"))
+        self.assertEqual(self.dialog.job["machine"]["uid"], "router-400")
+        self.assertEqual(cam.job_new()["machine"]["uid"], "router-400")
+
+    def test_update_says_when_a_picked_face_is_another_one(self):
+        self.four_operations()
+        dialog = self.dialog
+        def update(solid):
+            self.objects[0].update({key: value for key, value in project_object(solid, "Plate").items()
+                                    if key not in ("tree_item", "visible")})
+            dialog._update_sources()
+            return dialog.status.text()
+        self.assertNotIn("Check the picked face", update(plate()))
+        self.assertIn("Check the picked face of Pocket 1 (face now 0.50 mm lower)", update(plate(depth=6.5)))
+        # the pocket is gone: the top of the part, four times as large, is not its floor
+        solid = m3.Manifold.cube([80, 50, 12])
+        self.assertIn("no longer exist", update(solid))
+
+    def test_a_failed_export_names_the_old_files(self):
+        self.four_operations()
+        dialog = self.dialog
+        self.export()
+        real = os.replace
+        def locked(source, target):
+            if str(target).endswith("plate_2_T21.nc"):
+                raise PermissionError(13, "The file is in use")
+            return real(source, target)
+        dialog.job["setup"]["origin"]["z"] = "bottom"
+        dialog._after_setup_change()
+        with mock.patch("os.replace", locked):
+            self.export()
+        kind, _title, text = self.boxes.said[-1]
+        new, old = text.split("OLD")
+        self.assertEqual(kind, "critical")
+        self.assertIn("plate_1_T7.nc", new)
+        self.assertIn("plate_2_T21.nc", old); self.assertIn("plate_3_T7.nc", old)
+        self.assertIn("Do not run them", old)
+
+    def test_import_is_stored_in_the_project(self):
+        self.import_plate()
+        self.assertEqual([o["type"] for o in self.objects], ["imported", "cam"])
+        self.assertFalse(self.dialog.has_unsaved_changes())
+        np.testing.assert_allclose(cam.job_stock_box(self.dialog.job), [[-10, -10, 0], [90, 60, 13]], atol=1e-4)
+        self.import_plate()
+        self.assertEqual([c["name"] for c in self.dialog.job["components"]], ["Plate", "Plate (2)"])
+
+    def test_operations_from_picks(self):
+        self.four_operations()
+        face, pocket, drill, profile = self.dialog.job["operations"]
+        self.assertAlmostEqual(pocket["geometry"][0]["signature"][2], 6.0, places=3)
+        self.assertEqual({(round(r["c"][0]), round(r["c"][1])) for r in drill["geometry"]}, set(HOLES))
+        self.assertEqual(cam.job_tool(self.dialog.job, drill["tool"])["diameter"], 5.0)
+        self.assertEqual(cam.job_tool(self.dialog.job, face["tool"])["diameter"], 6.0)
+        self.assertAlmostEqual(face["stepdown"], 0.08 * 6.0)           # aluminium on a light machine
+        self.look(74, 6)                                               # nothing: no picking
+        self.assertEqual(len(profile["geometry"]), 0)
+
+    def test_drill_is_never_chosen_too_large(self):
+        """No drill of 5.3 mm in the library: the next smaller one, 5.5 mm would cut into the part."""
+        hole = m3.Manifold.cube([80, 50, 12]) - m3.Manifold.cylinder(20, 2.65, 2.65, 96).translate([30, 20, -4])
+        self.objects[0].update({key: value for key, value in project_object(hole, "Plate").items()
+                                if key not in ("tree_item", "visible")})
+        self.import_plate()
+        self.dialog._add_operation("drill")
+        self.look(30, 20)
+        sizes = [tool["diameter"] for tool in cam.LIBRARY["tools"] if tool["kind"] == "drill"]
+        self.assertIn(5.5, sizes)
+        self.assertEqual(cam.job_tool(self.dialog.job, self.dialog.job["operations"][0]["tool"])["diameter"], 5.0)
+
+    def test_second_click_takes_out_and_free_picks_go_to_the_new_operation(self):
+        self.import_plate()
+        dialog = self.dialog
+        dialog._set_pick("faces")
+        self.look(6, 6); self.look(74, 6); self.look(6, 6)
+        self.assertEqual([round(ref["c"][0]) for ref in dialog._picked], [74])
+        self.look(30, 25, 6.0)
+        dialog._add_operation("drill")
+        self.assertEqual([ref["kind"] for ref in dialog._operation()["geometry"]], ["hole"])
+        self.assertEqual(dialog._picked, [])
+
+    def test_values_undo_redo(self):
+        self.import_plate()
+        dialog = self.dialog
+        dialog._add_operation("profile")
+        spin = dialog.forms["profile"].fields["stepdown"][1]
+        self.type(spin, "2.5")
+        self.assertEqual(dialog._operation()["stepdown"], 2.5)
+        dialog.act_undo.trigger()
+        self.assertAlmostEqual(dialog._operation()["stepdown"], 0.48)
+        self.assertAlmostEqual(spin.value(), 0.48)
+        dialog.act_undo.trigger()
+        self.assertEqual(dialog.job["operations"], [])
+        dialog.act_redo.trigger(); dialog.act_redo.trigger()
+        self.assertEqual(dialog.job["operations"][0]["stepdown"], 2.5)
+        self.assertFalse(dialog.act_redo.isEnabled())
+        self.assertEqual(len(dialog.job["tools"]), 1)
+
+    def test_wheel_does_not_change_numbers(self):
+        self.import_plate()
+        self.dialog._select("stock")
+        for spin in self.dialog.findChildren(cam.QAbstractSpinBox) + self.dialog.findChildren(cam.QComboBox):
+            before = spin.value() if hasattr(spin, "value") else spin.currentIndex()
+            event = QWheelEvent(QPointF(4, 4), QPointF(spin.mapToGlobal(QPoint(4, 4))), QPoint(), QPoint(0, 120),
+                                Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False)
+            self.app.sendEvent(spin, event)
+            self.assertEqual(before, spin.value() if hasattr(spin, "value") else spin.currentIndex())
+
+    def test_generate_and_gcode_tab(self):
+        self.four_operations()
+        dialog = self.dialog
+        dialog.act_generate.trigger()
+        self.assertFalse(dialog._left_content.isEnabled())             # locked meanwhile
+        self.wait()
+        self.assertTrue(dialog._left_content.isEnabled())
+        self.assertTrue(dialog._all_current())
+        self.assertEqual(dialog.cb_program.count(), 3)                 # mill, drill, mill
+        moves = gcode.interpret(dialog.txt_code.toPlainText()).moves
+        code, _start, end, _arc, _feed, _speed, line = next(m for m in moves if m[0] == 1 and m[2][2] < -2)
+        block = dialog.txt_code.document().findBlockByNumber(line - 1)
+        dialog.txt_code.setTextCursor(QTextCursor(block))
+        shown = [float(v) for v in re.findall(r"[XYZ] (-?[\d.]+)", dialog.lbl_move.text())]
+        np.testing.assert_allclose(shown, end, atol=0.0015)
+        np.testing.assert_allclose(dialog.view.tool_marker[0], np.add(end, (-10, -10, 13)), atol=0.0015)
+        dialog.slider.setValue(dialog.slider.maximum())
+        self.assertIsNone(dialog.view.tool_marker)
+        # another work zero: same toolpaths, new program
+        old, results = dialog.txt_code.toPlainText(), dict(dialog._results)
+        dialog._select("origin")
+        dialog.job["setup"]["origin"]["z"] = "bottom"
+        dialog._after_setup_change()
+        self.assertEqual(dialog.txt_code.toPlainText(), "")            # never an old program
+        dialog._rebuild_programs()
+        self.assertTrue(all(dialog._results[uid] is toolpath for uid, toolpath in results.items()))
+        lowest = lambda text: min(m[2][2] for m in gcode.interpret(text).moves if m[2][2] is not None)
+        self.assertAlmostEqual(lowest(dialog.txt_code.toPlainText()) - lowest(old), 13.0, places=3)
+
+    def test_change_makes_outdated(self):
+        self.four_operations()
+        dialog = self.dialog
+        dialog._start(); self.wait()
+        dialog._select(f"op:{dialog.job['operations'][1]['uid']}")
+        self.type(dialog.forms["pocket"].fields["floor_allowance"][1], "0.5")
+        self.assertEqual([dialog._is_current(op) for op in dialog.job["operations"]], [True, False, True, True])
+        self.assertEqual(dialog.txt_code.toPlainText(), "")
+        self.assertEqual(dialog._programs_key == dialog._program_key(), False)
+        dialog._undo()
+        self.assertTrue(dialog._all_current())
+        self.assertNotEqual(dialog.txt_code.toPlainText(), "")
+
+    def export(self, name="plate.nc"):
+        with mock.patch.object(QFileDialog, "getSaveFileName",
+                               staticmethod(lambda *a, **k: (os.path.join(self.folder, name), ""))):
+            self.dialog.act_export.trigger()
+            self.wait()
+        return sorted(f for f in os.listdir(self.folder) if f.endswith(".nc"))
+
+    def test_export_checks_and_writes_what_is_shown(self):
+        self.four_operations()
+        dialog = self.dialog
+        files = self.export()
+        self.assertEqual(files, ["plate_1_T7.nc", "plate_2_T21.nc", "plate_3_T7.nc"])
+        self.assertIsNotNone(dialog._issues)
+        for program, name in zip(dialog._programs, files):
+            text = Path(self.folder, name).read_text(encoding="ascii")
+            self.assertEqual(text, program["text"])
+            self.assertEqual(gcode.interpret(text).errors, [])
+            self.assertTrue(text.rstrip().endswith("M30"))
+        self.assertIn("dry run", self.boxes.said[-1][2])
+        # the surface to touch for the second tool is the faced one, 1 mm lower than the zero
+        self.assertIn("plate_2_T21.nc: that surface is Z -1.00, not 0", self.boxes.said[-1][2])
+        self.assertNotIn("plate_1_T7.nc: that", self.boxes.said[-1][2])
+        # the same name again with one program less: asks, writes and names the file left over
+        dialog._select(f"op:{dialog.job['operations'][3]['uid']}")
+        dialog._remove_selected()
+        self.boxes.said.clear()
+        self.export()
+        self.assertTrue(any(kind == "question" and "Replace them?" in text for kind, _t, text in self.boxes.said))
+        self.assertIn("plate_3_T7.nc", self.boxes.said[-1][2])
+
+    def test_errors_and_refused_warnings_are_not_exported(self):
+        self.import_plate()
+        dialog = self.dialog
+        dialog._add_operation("pocket")
+        self.look(6, 6)
+        op = dialog._operation()
+        op["tool"] = dialog._use_tool("flat-6")["uid"]
+        dialog._changed()
+        self.assertEqual(self.export(), [])
+        self.assertEqual(self.boxes.said[-1][0], "critical")
+        dialog._remove_selected()
+        dialog._add_operation("drill")                                 # goes into the table: a warning
+        self.look(6, 6)
+        self.boxes.answers["Export G-code"] = QMessageBox.No
+        self.assertEqual(self.export(), [])
+        self.assertEqual(self.boxes.said[-1][0], "warning")
+        self.assertIn("Not exported", dialog.status.text())
+
+    def test_message_leads_to_its_operation(self):
+        self.four_operations()
+        dialog = self.dialog
+        dialog._start("check"); self.wait()
+        row = next(k for k, item in enumerate(dialog._shown_issues) if item["code"] == "table")
+        item = dialog._shown_issues[row]
+        dialog._on_message_clicked(dialog.list_messages.item(row))
+        self.assertEqual(dialog._selected, f"op:{item['op']}")
+        self.assertIsNotNone(dialog.view.tool_marker)
+        self.assertEqual(dialog.tabs.tabText(1).split("(")[0].strip(), "Messages")
+
+    def test_places_in_messages_are_those_of_the_gcode(self):
+        self.import_plate()
+        dialog = self.dialog
+        dialog._add_operation("pocket")
+        dialog._operation()["geometry"] = [dict(hole(10.0, 20.0), d=30.0)]       # there is none
+        dialog._changed()
+        dialog._start(); self.wait()
+        self.assertIn("X 20.00 Y 30.00", dialog.list_messages.item(0).text())    # stock from -10, -10
+        self.assertEqual(dialog._work_text("no place, 6 mm, x 5 is alone"), "no place, 6 mm, x 5 is alone")
+
+    def test_cancel(self):
+        self.four_operations()
+        dialog = self.dialog
+        def slow(job, op, geometry, progress=None, cancelled=None):
+            while not cancelled():
+                time.sleep(0.005)
+            raise paths.Cancelled()
+        with mock.patch.object(paths, "generate", slow):
+            dialog._start()
+            self.app.processEvents()
+            dialog.btn_cancel.click()
+            self.wait()
+        self.assertEqual(dialog._results, {})
+        self.assertEqual(dialog.status.text(), "Cancelled")
+        self.assertTrue(dialog.act_generate.isEnabled())
+
+    def test_source_changed_and_updated(self):
+        self.four_operations()
+        dialog = self.dialog
+        dialog._save()
+        self.objects[0].update({key: value for key, value in project_object(plate(depth=6.5), "Plate").items()
+                                if key not in ("tree_item", "visible")})
+        self.app.sendEvent(dialog, QEvent(QEvent.WindowActivate))       # the user comes back to the window
+        self.assertIn("source", [item["code"] for item in dialog._shown_issues])
+        dialog._update_sources()
+        self.assertNotIn("source", [item["code"] for item in dialog._all_issues()])
+        self.assertAlmostEqual(dialog.job["operations"][1]["geometry"][0]["signature"][2], 5.5, places=3)
+        self.assertTrue(dialog.has_unsaved_changes())
+
+    def test_update_gives_the_holes_their_new_depth(self):
+        self.four_operations()
+        dialog = self.dialog
+        thick = m3.Manifold.cube([80, 50, 20]) - m3.Manifold.cylinder(60, 2.5, 2.5, 64).translate([*HOLES[0], -4])
+        self.objects[0].update({key: value for key, value in project_object(thick, "Plate").items()
+                                if key not in ("tree_item", "visible")})
+        dialog._update_sources()
+        holes = [ref for ref in dialog.job["operations"][2]["geometry"]]
+        self.assertEqual(sorted(round(hole["top"], 3) for hole in holes), [12.0, 12.0, 12.0, 20.0])
+        self.assertIn("4 picked face(s) or hole(s) no longer exist", dialog.status.text())
+
+    def test_undone_removal_needs_no_new_calculation(self):
+        self.four_operations()
+        dialog = self.dialog
+        dialog._start("paths"); self.wait()
+        dialog._select(f"op:{dialog.job['operations'][1]['uid']}")
+        dialog._remove_selected()
+        self.assertNotIn("Pocket 1", [op["name"] for op, _path in dialog._shown_toolpaths()])
+        dialog._undo()
+        self.assertTrue(dialog._all_current())
+
+    def test_upside_down(self):
+        self.four_operations()
+        dialog = self.dialog
+        dialog._start(); self.wait()
+        combo = dialog.forms["stock"].fields["setup.up"][1]
+        combo.setCurrentIndex(combo.findData("-Z"))
+        self.assertEqual(dialog.job["setup"]["up"], "-Z")
+        self.assertFalse(dialog._all_current())
+        self.assertEqual(dialog._shown_toolpaths(), [])                # they lie beside the part now
+        dialog._start("check"); self.wait()
+        drill = dialog._results[dialog.job["operations"][2]["uid"]]
+        self.assertFalse([m for m in drill["messages"] if m[0] == "error"])
+        self.assertEqual({(round(m[1]), round(m[2])) for m in drill["moves"] if m[0] == "line"},
+                         {(round(x), round(-y)) for x, y in HOLES})
+        pocket = dialog._results[dialog.job["operations"][1]["uid"]]
+        self.assertTrue([m for m in pocket["messages"] if m[0] == "error"])      # its floor looks down
+
+    def test_sketch_circles_and_points(self):
+        self.import_plate()
+        sketch = cad.Sketch("XY", "marks")
+        centre, point = cad.Vertex(40, -20), cad.Vertex(6, 25)
+        sketch.vertices.append(centre)
+        sketch.circles.append(cad.Circle(centre, 3.0))
+        sketch.points_free.append(point)
+        entry = {"type": "sketch", "name": "marks", "parent": None, "face": None, "visible": True, "sketch": sketch,
+                 "tree_item": None}
+        self.objects.append(entry)
+        dialog = self.dialog
+        dialog._add_operation("drill")
+        dialog._add_sketch(entry, None)
+        op = dialog._operation()
+        self.assertEqual(cam.job_tool(dialog.job, op["tool"])["diameter"], 6.0)      # circle of 6 mm
+        self.assertEqual([s["name"] for s in dialog.job["sketches"]], ["marks"])
+        op.update(bottom="value", depth=4.0)
+        dialog._changed()
+        dialog._start(); self.wait()
+        low = {(round(m[1]), round(m[2])): m[3] for m in dialog._results[op["uid"]]["moves"] if m[0] == "line"}
+        self.assertEqual(low, {(40, -20): 8.0, (6, 25): 8.0})          # part top 12 - 4
+        self.objects.remove(entry)
+        dialog._refresh_status()
+        self.assertEqual(dialog._sketch_state["marks"], "missing")
+
+    def sketch_entry(self, name, *circles):
+        sketch = cad.Sketch("XY", name)
+        for x, y, r in circles:
+            centre = cad.Vertex(x, y)
+            sketch.vertices.append(centre)
+            sketch.circles.append(cad.Circle(centre, r))
+        entry = {"type": "sketch", "name": name, "parent": None, "face": None, "visible": True, "sketch": sketch,
+                 "tree_item": None}
+        self.objects.append(entry)
+        return entry
+
+    def test_sketch_pocket_in_the_solid_part_is_exported_after_a_warning(self):
+        self.import_plate()
+        dialog, entry = self.dialog, self.sketch_entry("P", (12, 25, 7))
+        dialog._add_operation("pocket")
+        dialog._add_sketch(entry, None)
+        op = dialog._operation()
+        self.assertEqual(self.export(), [])                            # automatic depth: there is no floor
+        self.assertIn("choose Depth and enter how deep to cut", self.boxes.said[-1][2])
+        dialog._on_operation_edited("bottom", "value"); dialog._on_operation_edited("depth", 5.0)
+        self.boxes.answers["Export G-code"] = QMessageBox.No
+        self.assertEqual(self.export(), [])
+        self.assertIn("Pocket 1: cuts 5.00 mm deep into the solid part where the sketch 'P' says so",
+                      self.boxes.said[-1][2])
+        self.boxes.answers["Export G-code"] = QMessageBox.Yes
+        self.assertEqual(len(self.export()), 1)
+        dialog._results[op["uid"]]["moves"] = [
+            m if m[0] == "dwell" else (m[0], m[1] + 0.3) + m[2:4] + ((m[4] + 0.3,) + m[5:] if m[0] == "arc" else m[4:])
+            for m in dialog._results[op["uid"]]["moves"]]
+        dialog._start("check"); self.wait()
+        self.assertIn(("error", "gouge"), {(i["severity"], i["code"]) for i in dialog._shown_issues})
+
+    def sketch_pocket(self, depth=5.0):
+        self.import_plate()
+        dialog, entry = self.dialog, self.sketch_entry("P", (12, 25, 7))
+        dialog._add_operation("pocket"); dialog._add_sketch(entry, None)
+        dialog._on_operation_edited("bottom", "value"); dialog._on_operation_edited("depth", depth)
+        return dialog._operation()
+
+    def moved(self):
+        return [i["text"] for i in self.dialog._all_issues() if i["code"] == "moved"]
+
+    def test_a_turned_part_asks_again_for_cuts_of_their_own_depth(self):
+        """Nothing in the part stops them when another side is on top."""
+        op, dialog = self.sketch_pocket(), self.dialog
+        self.assertEqual(len(self.export()), 1)
+        dialog._on_stock_edited("setup.turn", 90)                      # the same side
+        self.assertEqual(self.moved(), [])
+        dialog._on_stock_edited("setup.up", "-Z")
+        self.assertIn("Pocket 1 cuts a sketch to its own depth, now from the side -Z", dialog.status.text())
+        self.assertEqual(len(self.moved()), 1)
+        self.assertIn("side on top +Z → -Z", self.moved()[0])
+        # there and back again: as before
+        dialog._on_stock_edited("setup.up", "+X"); dialog._on_stock_edited("setup.up", "+Z")
+        self.assertEqual((self.moved(), [o for o in dialog.job["operations"] if "moved" in o]), ([], []))
+        dialog._on_stock_edited("setup.up", "+X"); dialog._on_stock_edited("setup.up", "-Z")
+        self.assertIn("side on top +Z → -Z", self.moved()[0])
+        # kept in the file, asked at the export, and quiet only after a program was written
+        again = cam.job_from_data(json.loads(json.dumps(cam.job_to_data(dialog.job), default=cad._json_default)))
+        self.assertEqual([o.get("moved") for o in again["operations"]], [o.get("moved") for o in dialog.job["operations"]])
+        self.boxes.answers["Export G-code"] = QMessageBox.No
+        before = len(self.boxes.said)
+        self.export()                                                  # (the file of the other side is still there)
+        self.assertEqual((len(self.boxes.said) - before, dialog.status.text()), (1, "Not exported"))
+        self.assertIn("now goes into the part from the side -Z, before it was +Z", self.boxes.said[-1][2])
+        self.assertIn("so, from the side -Z", self.boxes.said[-1][2])
+        self.assertEqual(len(self.moved()), 1)
+        dialog._undo(); self.assertIn("+Z → +X", self.moved()[0])
+        dialog._redo(); self.assertIn("+Z → -Z", self.moved()[0])
+        dialog._on_operation_edited("bottom", "auto", op["uid"])       # follows the part again: nothing to ask
+        self.assertEqual(self.moved(), [])
+        dialog._on_operation_edited("bottom", "value", op["uid"])
+        self.assertEqual(len(self.moved()), 1)
+        self.boxes.answers["Export G-code"] = QMessageBox.Yes
+        self.assertEqual(len(self.export()), 1)
+        self.assertEqual(self.moved(), [])
+
+    def test_update_says_when_the_part_lies_elsewhere_under_a_sketch(self):
+        op, dialog = self.sketch_pocket(), self.dialog
+        solid = plate()
+        def update(new):
+            cam.job_operation(dialog.job, op["uid"]).pop("moved", None)
+            self.objects[0].update({key: value for key, value in project_object(new, "Plate").items()
+                                    if key not in ("tree_item", "visible")})
+            dialog._update_sources()
+            return dialog.status.text(), self.moved()
+        self.assertEqual(update(solid)[1], [])
+        for new, text in ((solid.translate([15, 0, 0]), "15.00 mm aside"),
+                          (solid.translate([15, 0, 0]), None),
+                          (solid, "15.00 mm aside"),
+                          (solid.translate([0, 0, 2]), "its top 2.00 mm higher"),
+                          (solid, "its top 2.00 mm lower"),
+                          (solid - m3.Manifold.cylinder(20, 1.5, 1.5, 32).translate([12, 25, -1]), "another surface on "),
+                          (solid, "another surface on "),
+                          (solid + m3.Manifold.cube([5, 5, 12]).translate([79, 0, 0]), None)):    # far away from it
+            status, moved = update(new)
+            if text is None:
+                self.assertEqual((moved, "Check the place" in status), ([], False))
+                continue
+            self.assertIn("Check the place of Pocket 1 (part under the sketch: " + text, status)
+            self.assertEqual(len(moved), 1)
+            self.assertIn(f"The part does not lie below the sketch as it did before Update ({text}", moved[0])
+        # moved together with its sketch it is only the sketch that is named
+        update(solid)
+        next(o for o in self.objects if o["name"] == "P")["sketch"].circles[0].center.x += 15
+        self.assertIn("contour of the sketch 'P'", " ".join(update(solid.translate([15, 0, 0]))[1]))
+        self.assertEqual(len(self.moved()), 1)
+        self.boxes.answers["Export G-code"] = QMessageBox.Yes
+        self.assertTrue(self.export())
+        self.assertEqual(self.moved(), [])
+
+    def test_cuts_into_the_solid_part_are_drawn_through_it(self):
+        op, dialog = self.sketch_pocket(), self.dialog
+        dialog._select("stock"); dialog._add_operation("profile")      # beside the part: nothing hides it
+        dialog._start(); self.wait()
+        layers, timeline = dialog.view._layers, dialog._timeline
+        pocket = np.flatnonzero((timeline["ops"] == [o["uid"] for o, _ in dialog._shown_toolpaths()].index(op["uid"])) &
+                                (timeline["codes"] != cam.CODE_RAPID))
+        self.assertTrue(layers["inside"]["inside"] and layers["region"]["inside"])
+        self.assertFalse(layers["feed"]["inside"])
+        self.assertEqual(layers["inside"]["order"].tolist(), pocket.tolist())        # (cut off by the slider as well)
+        self.assertAlmostEqual(float(layers["region"]["box"][0][2]), 7.0, 5)
+        dialog._show_move(int(pocket[len(pocket) // 2]))
+        self.assertTrue(dialog.view.tool_inside)
+        dialog._show_move(int(np.flatnonzero(timeline["ops"] != timeline["ops"][pocket[0]])[40]))
+        self.assertFalse(dialog.view.tool_inside)
+        cam.job_operation(dialog.job, op["uid"])["enabled"] = False
+        dialog._changed()
+        self.assertFalse({"inside", "region"} & set(dialog.view._layers))
+
+    def test_sketches_that_exchange_their_names(self):
+        """After Update both operations are named, and exported only with that warning."""
+        self.import_plate()
+        dialog = self.dialog
+        one, two = self.sketch_entry("one", (12, 25, 5)), self.sketch_entry("two", (68, 25, 7))
+        for entry in (one, two):
+            dialog._select("stock")
+            dialog._add_operation("pocket"); dialog._add_sketch(entry, None)
+            dialog._operation().update(bottom="value", depth=3.0)
+        dialog._changed(); dialog._save()
+        moved = lambda: [(i["severity"], dialog.job["operations"].index(cam.job_operation(dialog.job, i["op"])))
+                         for i in dialog._all_issues() if i["code"] == "moved"]
+        dialog._update_sources()
+        self.assertEqual((moved(), "Check" in dialog.status.text()), ([], False))
+        one["sketch"].circles[0].radius += 0.2                         # a small correction needs no question
+        dialog._update_sources()
+        self.assertEqual(moved(), [])
+        one["name"], two["name"] = "two", "one"
+        dialog._update_sources()
+        text = dialog.status.text()
+        self.assertIn("Check the sketch contour of Pocket 1 (sketch one now 56.00 mm aside, 10.4 × 10.4 → 14 × 14 mm)", text)
+        self.assertIn("Pocket 2 (sketch two now 56.00 mm aside", text)
+        self.assertEqual(moved(), [("warning", 0), ("warning", 1)])
+        # the reminder survives saving and is no change by itself
+        dialog._save()
+        again = cam.job_from_data(json.loads(json.dumps(cam.job_to_data(dialog.job), default=cad._json_default)))
+        self.assertEqual([op["moved"] for op in again["operations"]], [op["moved"] for op in dialog.job["operations"]])
+        self.boxes.answers["Export G-code"] = QMessageBox.No
+        self.assertEqual(self.export(), [])
+        self.assertIn("The contour of the sketch 'one' is not what it was before Update", self.boxes.said[-1][2])
+        self.assertEqual(len(moved()), 2)
+        dialog._undo()                                                 # as before the update
+        self.assertEqual(moved(), [])
+        dialog._redo()
+        self.assertEqual(len(moved()), 2)
+        dialog._select(f"op:{dialog.job['operations'][1]['uid']}")     # chosen again: done
+        dialog._add_sketch(one, None); dialog._add_sketch(one, None)
+        self.assertEqual(moved(), [("warning", 0)])
+        dialog._save()
+        self.boxes.answers["Export G-code"] = QMessageBox.Yes
+        self.assertTrue(self.export())
+        self.assertEqual((moved(), dialog.has_unsaved_changes()), ([], False))
+
+    def test_a_sketch_read_again_for_another_operation(self):
+        self.import_plate()
+        dialog, entry = self.dialog, self.sketch_entry("S", (12, 25, 5), (68, 25, 5))
+        for loop in (0, 1):
+            dialog._select("stock")
+            dialog._add_operation("pocket"); dialog._add_sketch(entry, loop)
+        for circle in entry["sketch"].circles:
+            circle.center.y += 4.0
+        dialog._select("stock"); dialog._add_operation("drill"); dialog._add_sketch(entry, None)
+        self.assertEqual([sorted(op.get("moved") or ()) for op in dialog.job["operations"]],
+                         [["contour of the sketch 'S'"]]*2 + [[]])
+
+    def test_close_with_unsaved_changes(self):
+        self.import_plate()
+        dialog = self.dialog
+        dialog._add_operation("face")
+        self.assertIn("*", dialog.windowTitle())
+        self.boxes.answers["Unsaved CAM job"] = QMessageBox.Cancel
+        self.assertFalse(dialog.close())
+        self.assertIs(self.window._cam_dialog, dialog)
+        self.boxes.answers["Unsaved CAM job"] = QMessageBox.Save
+        self.assertTrue(dialog.close())
+        self.app.processEvents()
+        self.assertIsNone(self.window._cam_dialog)
+        self.window._open_cam_entry(self.objects[-1])
+        self.dialog = self.window._cam_dialog
+        self.assertIsNot(self.dialog, dialog)
+        self.assertEqual([op["kind"] for op in self.dialog.job["operations"]], ["face"])
+        self.assertFalse(self.dialog.has_unsaved_changes())
+
+    def test_library_changes_reach_the_job_only_on_demand(self):
+        self.import_plate()
+        dialog = self.dialog
+        dialog._add_operation("face")
+        op = dialog._operation()
+        dialog._start(); self.wait()
+
+        def edit(diameter, before="6"):
+            def run(library):
+                self.assertEqual(library.forms["tools"].fields["name"][1].text(), f"End mill {before} mm, 2 flutes")
+                library.forms["tools"].fields["diameter"][1].setValue(diameter)
+                library.accept()
+                return cam.QDialog.Accepted
+            with mock.patch.object(cam.LibraryDialog, "exec_", run):
+                dialog._open_library(0)
+
+        self.addCleanup(cam.load_library)
+        self.addCleanup(lambda: os.remove(cam.library_path()))
+        self.boxes.answers["Tools of this job"] = QMessageBox.No
+        edit(5.9)
+        self.assertEqual(cam.job_tool(dialog.job, op["tool"])["diameter"], 6.0)
+        self.assertTrue(dialog._all_current())
+        self.boxes.answers["Tools of this job"] = QMessageBox.Yes
+        edit(5.8, "5.9")                                               # (the name follows)
+        self.assertEqual(cam.job_tool(dialog.job, op["tool"])["diameter"], 5.8)
+        self.assertFalse(dialog._all_current())
+        saved = json.loads(Path(cam.library_path()).read_text(encoding="utf-8"))
+        self.assertEqual(next(t["diameter"] for t in saved["tools"] if t["uid"] == "flat-6"), 5.8)
+        # the suggested step down (aluminium: 0.08 x the diameter) and lead-in go with it, a value of the user stays
+        self.assertAlmostEqual(op["stepdown"], 0.46)
+        dialog._select("stock"); dialog._add_operation("profile")
+        profile = dialog._operation()
+        dialog._on_operation_edited("tool", "flat-6")
+        dialog._on_operation_edited("stepdown", 0.3, op["uid"])
+        edit(5.0, "5.8")
+        self.assertAlmostEqual(op["stepdown"], 0.3)
+        self.assertAlmostEqual(profile["stepdown"], 0.4)
+        self.assertAlmostEqual(profile["lead"], 1.25)
+
+
+if __name__ == "__main__":
+    unittest.main()

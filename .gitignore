@@ -3,3 +3,4 @@ __pycache__/
 .settings
 simplecad_debug.txt
 simplecad_error.txt
+cam_library.json

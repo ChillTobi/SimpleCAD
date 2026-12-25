@@ -25,9 +25,11 @@ It also contains an Assembly and Technical Drawing Tool.
 ### Additional Tools
 - Technical Drawing (creates standarized drawings and export them to PDF, SVG or DXF)
 - Assembly (import SimpleCAD objects but also STEP and STL files to create a complete construction)
+- CAM add-on (2.5D milling of a part on a CNC router: Face, Profile with holding tabs, Pocket with islands and Drill, with tool library, toolpath preview, checks and G-code for GRBL; metric only)
 
 ### Export
 - STEP or STL files
+- G-code (.nc) for GRBL 1.1 machines (CAM add-on). Always make a dry run above the stock before you mill.
 
 
 ## Sketch

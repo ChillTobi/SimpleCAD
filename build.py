@@ -46,6 +46,8 @@ ADDONS = {"simplecad_simulation": {
 },
     # Motion mode of the Assembly window: no extra packages (GIF export uses Pillow if present)
     "simplecad_motion": {},
+    # CAM window: toolpaths use manifold3d, which SimpleCAD needs anyway
+    "simplecad_cam": {},
 }
 for _addon, _packages in ADDONS.items():
     if (ROOT / f"{_addon}.py").exists():
@@ -59,7 +61,8 @@ COPY_METADATA = ["numpy", "PyOpenGL", "manifold3d", "ezdxf", "cadquery", "cadque
                  "qt-modern-style"]
 # what each add-on needs in the executable, used only when its file is there:
 #   hidden      imported by name (gmsh: its PyInstaller hook then adds the gmsh DLL;
-#               simplecad_structural: the Structural solver, loaded by the add-on when needed)
+#               simplecad_structural: the Structural solver, loaded by the add-on when needed;
+#               simplecad_cam_paths / _gcode: the toolpaths and the G-code of the CAM add-on)
 #   submodules  all submodules (scipy.sparse / spatial / ndimage are imported lazily; pyamg and
 #               skfem have compiled or lazily loaded parts)
 #   metadata    package data (pyamg reads its own version from it at import; About shows them)
@@ -67,7 +70,9 @@ ADDON_BUNDLE = {"simplecad_simulation": {
     "hidden": ["gmsh", "simplecad_structural", "simplecad_openfoam"],
     "submodules": ["scipy", "pyamg", "skfem"],
     "metadata": ["scipy", "gmsh", "pyamg", "scikit-fem"],
-}}
+},
+    "simplecad_cam": {"hidden": ["simplecad_cam_paths", "simplecad_cam_gcode"]},
+}
 
 
 def detect_platform(override: str | None) -> str:

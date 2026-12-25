@@ -7530,11 +7530,11 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                 spans = []
                 for c in (I, J):
                     at = c[face_element[wet[pits["wet"]]]]
-                    low = np.full(len(pits["area"]), np.iinfo(np.int64).max)
-                    high = np.full(len(pits["area"]), np.iinfo(np.int64).min)
-                    np.minimum.at(low, pits["wet_of"], at)
-                    np.maximum.at(high, pits["wet_of"], at)
-                    spans.append((high - low + 1)[pits["wet_of"]] * h)
+                    first = np.full(len(pits["area"]), np.iinfo(np.int64).max)
+                    last = np.full(len(pits["area"]), np.iinfo(np.int64).min)
+                    np.minimum.at(first, pits["wet_of"], at)
+                    np.maximum.at(last, pits["wet_of"], at)
+                    spans.append((last - first + 1)[pits["wet_of"]] * h)
                 wet_span[pits["wet"]] = np.maximum(spans[0], spans[1])
             pits["vapour"] = np.ones(len(pits["area"]))        # of the evaporation: left by the space,
             pits["left"] = np.ones(len(pits["area"]))          # and by the space and a cover together
@@ -7705,20 +7705,24 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
             if not len(mine) or e_each.max() <= bottom:
                 continue
             # the layer of air above the surfaces: warm and humid air below colder and drier
-            # air turns over
+            # air turns over. Every surface has the film of its own temperature and vapour,
+            # and the faces that of the surfaces by the vapour that each holds more than the
+            # air at the faces. (With one film from the mean of all surfaces, an unheated
+            # liquid that gave off nothing weakened the film of the warm one beside it: 69.6 °C
+            # for 66.1 °C in a cup beside a tray of cold water in one housing.)
             area = dew["surface"][surfaces]
-            t_low = float((area * t_each[surfaces]).sum() / area.sum())
-            e_low = float((area * e_each).sum() / area.sum())
             above = dew["area"][mine] * (dew["ceiling"][mine] if dew["ceiling"][mine].any() else 1.0)
             t_above = float((above * t_up[mine]).sum() / above.sum())
             e_above = float((above * e_up[mine]).sum() / above.sum())
-            mean_k = 0.5 * (t_low + t_above) + 273.15
+            mean_k = 0.5 * (t_each[surfaces] + t_above) + 273.15
             height = max(dew["height"][position], h)
-            film = 2.0 * AIR_CONDUCTIVITY * float(_layer_nusselt(
-                t_low - t_above + VAPOUR_LIFT * (e_low - e_above) * mean_k, height, mean_k)) / \
+            film = 2.0 * AIR_CONDUCTIVITY * _layer_nusselt(
+                t_each[surfaces] - t_above + VAPOUR_LIFT * (e_each - e_above) * mean_k, height, mean_k) / \
                 height / (AIR_HEAT_CAPACITY * VAPOUR_LEWIS)                          # kg/(m²·s)
             g_each = film * area
-            g_up = film * dew["area"][mine]
+            drives = area * np.maximum(e_each - e_above, 0.0)
+            drives = drives if drives.sum() > 0.0 else area
+            g_up = float((drives * film).sum() / drives.sum()) * dew["area"][mine]
 
             def given(at):                 # kg/s of vapour from the surfaces into air at this level
                 return float((g_each * np.maximum(e_each - at, 0.0)).sum())
@@ -8277,12 +8281,20 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
         convection_c = radiation_c = ratio_c = None
         change, relaxation, previous_change = float("inf"), 1.0, float("inf")
         iterations = 0
+        stalled, dew_share = 0, 1.0
         for iteration in range(60 if liquids_present else 40 if nonlinear else 1):
             step(45 + 50 * min(1.0, iteration / 8.0),
                  f"Solving {n_nodes:,} nodes — iteration {iteration + 1}".replace(",", " ") +
                  ("" if not iteration else f", change {change:.3g} K"))
             if change > previous_change:          # oscillating: damp the coefficient update
                 relaxation = max(0.3, relaxation * 0.6)
+            # (faces near the dew point of the air above a liquid can swing between two states
+            # with a change that neither grows nor falls: three cups of 0.5, 3 and 8 W in one
+            # housing took all 60 iterations with 0.06 K left. The condensation is taken in
+            # smaller shares then.)
+            stalled = stalled + 1 if dew is not None and 0.9 * previous_change < change < 1.0 else 0
+            if stalled >= 3:
+                stalled, dew_share = 0, max(0.25, 0.5 * dew_share)
             previous_change = change
             if liquid_records:
                 update_liquids(T, relaxation if iteration else 1.0)
@@ -8292,7 +8304,7 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
             update_exchange(T, relaxation if iteration else 1.0)
             update_outlook(T, relaxation if iteration else 1.0)
             update_gaps(relaxation if iteration else 1.0)
-            update_dew(relaxation if iteration else 1.0)
+            update_dew(relaxation * dew_share if iteration else 1.0)
             update_vents(relaxation if iteration else 1.0)
             if convection_c is None:
                 convection_c, radiation_c = convection, radiation
@@ -8859,8 +8871,8 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                 named = [n for n in np.argsort(-per_part) if per_part[n] > VAPOUR_NAMED]
                 dew_parts = ", ".join(f"'{bodies[n]['name']}' {per_part[n]:.3g} W" for n in named[:4]) + \
                     (f" and {len(named) - 4} more" if len(named) > 4 else "")
-        dew_text = f" (of which {lost_dew:.4g} W condense on the parts around the air above it: " \
-            f"{dew_parts})" if lost_dew > VAPOUR_NAMED else ""
+        dew_text = f" (of which {lost_dew:.4g} W condense on the parts around the air above it" + \
+            (f": {dew_parts})" if dew_parts else ")") if lost_dew > VAPOUR_NAMED else ""
         heat_in = lost_convection + lost_radiation + lost_dew + stored
         open_area = float(face_area[mine].sum())
         entry = {"name": c["name"], "kind": "bath", "mode": "container", "fluid": c["fluid"],
@@ -12378,22 +12390,35 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
         # are in the system, as saturated at their temperatures, and it is solved again while
         # that set changes (after the first iterations once). With the set of the last solution
         # this is Newton's method on A·W + Σ g·max(W − W_face, 0) = b, which is convex and
-        # monotone (A an M-matrix): its solutions fall from the second one on, the set only
-        # shrinks then, and cannot swing. (Solved once per iteration, a face that had been wet
+        # monotone (A an M-matrix): its solutions fall from the second one on, and the set
+        # only shrinks then. (Solved once per iteration, a face that had been wet
         # fed vapour into the air while it was in the set, and more condensed than evaporated.)
-        # A face counts as moist from VAPOUR_SET_LEAST above its level: the system is solved
-        # to a tolerance, and beside faces colder than the dew point of the room the vapour is
-        # zero only within it, so that the set changed for good there and the vapour was solved
-        # three times per iteration for nothing.
+        # A face comes into the set from VAPOUR_SET_LEAST above its level: the system is
+        # solved to a tolerance, and beside faces colder than the dew point of the room the
+        # vapour is zero only within it, so that the set changed for good there and the vapour
+        # was solved three times per iteration for nothing. A face that is in the set, also
+        # from the last iteration, stays in it while the air beside it holds more than its
+        # level at all. (Without that, a face that takes little vapour was above the
+        # tolerance while out of the set and below it while in, and went in and out with
+        # every pass: a cold cup beside a warm one under one cover.)
         dry_aP, dry_b = aP, b
         wet, moist = None, None
+        kept_wet, kept_moist = vapour_system.get("wet"), vapour_system.get("moist")
         for attempt in range(VAPOUR_SET_PASSES if condensing is not None or cold else 1):
             last = (wet, moist)
+            if wet is not None or moist is not None:
+                kept_wet, kept_moist = wet, moist
             moist = [vapour[cell] > side_level + VAPOUR_SET_LEAST for _key, cell, _g, side_level in cold]
+            if kept_moist is not None and len(kept_moist) == len(moist) and \
+                    all(np.shape(before) == np.shape(now) for before, now in zip(kept_moist, moist)):
+                moist = [now | (before & (vapour[cell] > side_level))
+                         for now, before, (_key, cell, _g, side_level) in zip(moist, kept_moist, cold)]
             aP, b = dry_aP.copy(), dry_b.copy()
             if condensing is not None:
                 rate, level, g_wall, _to_solid = wall_vapour(vapour.ravel()[condensing["air"]])
                 wet = rate > VAPOUR_SET_LEAST * g_wall
+                if kept_wet is not None and np.shape(kept_wet) == np.shape(wet):
+                    wet = wet | (kept_wet & (rate > 0.0))
             if attempt and (wet is None or np.array_equal(wet, last[0])) and \
                     all(np.array_equal(now, before) for now, before in zip(moist, last[1])):
                 moist = last[1]                 # (the set that the vapour was solved with)
@@ -12416,7 +12441,7 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
                                                 maxiter=300, M=two_level(matrix, "vapour", refresh and not attempt))
                 if np.all(np.isfinite(solution)):
                     vapour[...] = np.maximum(solution.reshape(shape), vapour_least)
-        vapour_system.update(matrix=matrix, hold=hold, surfaces=surfaces,
+        vapour_system.update(matrix=matrix, hold=hold, surfaces=surfaces, wet=wet, moist=moist,
                              levels=level[wet] if condensing is not None else np.zeros(0),
                              spaces=air_space[condensing["air"][wet]] if condensing is not None else np.zeros(0, int))
         flat_W = vapour.ravel()
@@ -13333,6 +13358,21 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
                     here = face_space == air_space[item["above"]][0]
                     if float(sum(other[here].sum() for other in own)) > 0.0:
                         item["condensed"] = float((condensing["heat"] * mine / every)[here].sum())
+                # (the vapour of each counts in full there, what a liquid gives off less what
+                # it takes from the others does not: in a sealed space the cooler of two
+                # liquids was credited with many times what it evaporates. It keeps what it
+                # evaporates, and the rest goes to the others of its space by what they
+                # evaporate beyond their own share.)
+                for space in {int(air_space[item["above"]][0]) for item in among}:
+                    group = [item for item in among if int(air_space[item["above"]][0]) == space]
+                    net = np.array([max(float(item.get("heat", 0.0)), 0.0) for item in group])
+                    traced = np.array([item["condensed"] for item in group])
+                    kept = np.minimum(traced, net)
+                    spare, more = float((traced - kept).sum()), net - kept
+                    if spare > 0.0 and more.sum() > 0.0:
+                        kept = kept + min(spare, float(more.sum())) * more / more.sum()
+                    for item, value in zip(group, kept):
+                        item["condensed"] = float(value)
         if condensation_results:
             names = ", ".join(f"'{entry['name']}' {entry['heat']:.3g} W" for entry in condensation_results[:4])
             summary.append(

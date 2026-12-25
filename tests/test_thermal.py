@@ -1078,14 +1078,24 @@ class Conduction(unittest.TestCase):
         self.assertAlmostEqual(cold["condensed"], 1.12, delta=0.2)
         self.assertAlmostEqual(cold["t_liquid"], 67.7, delta=1.5)
         self.assertLess(cold["t_liquid"] + 1.5, bath["t_liquid"])
-        # a plate 60 mm above the rim of the cup with the water 10 mm below it is no lid:
-        # nothing condenses on it (Airflow: none, the plate at 29.7 °C). (Any part above a
-        # space open at the top counted, at any height: 0.20 W on this plate, 38 °C.)
-        far = solve(cup(40, 40, 40, 3, 5.0) + [((60, 60, 3), (0, 0, 81.5), 0.0, "ABS")], "thermal", cell_mm=2.0,
-                    conditions=[("bath", (TOP,), {"fill_auto": False, "fill_z": 10.0, "evaporation": True})])
-        self.assertEqual(far["liquids"][0]["condensed"], 0.0)
-        self.assertEqual(far["condensation"], [])
-        self.assertLess(max(body["max"] for body in far["bodies"] if body["name"] == "B5"), 33.0)
+        # a plate 30 or 60 mm above the rim of the cup with the water 10 mm below it is no lid:
+        # nothing condenses on it (Airflow: 0.001 W and none, the plate at 34.0 and 29.7 °C).
+        # (Any part above a space open at the top counted, at any height: 0.24 and 0.20 W on
+        # these plates, 42 and 38 °C.) 15 mm above the rim it takes 0.26 W (Airflow 0.25 W).
+        def above(gap):
+            result = solve(cup(40, 40, 40, 3, 5.0) + [((60, 60, 3), (0, 0, 21.5 + gap), 0.0, "ABS")], "thermal",
+                           cell_mm=2.0, conditions=[("bath", (TOP,), {"fill_auto": False, "fill_z": 10.0,
+                                                                      "evaporation": True})])
+            return result, max(body["max"] for body in result["bodies"] if body["name"] == "B5")
+
+        for gap, warmest in ((30.0, 36.0), (60.0, 33.0)):
+            far, plate_max = above(gap)
+            self.assertEqual(far["liquids"][0]["condensed"], 0.0)
+            self.assertEqual(far["condensation"], [])
+            self.assertLess(plate_max, warmest)
+        near, plate_max = above(15.0)
+        self.assertAlmostEqual(near["liquids"][0]["condensed"], 0.26, delta=0.06)
+        self.assertGreater(plate_max, 40.0)
 
     def test_baths_under_lids(self):
         # two cups in one closed plastic housing, mirror images of each other, 3 W each and one
@@ -1171,7 +1181,7 @@ class Conduction(unittest.TestCase):
         self.assertAlmostEqual(cold["evaporation"], cool["evaporation"], delta=0.03 * cool["evaporation"])
         # water with glycol at 70 °C under a lid at 60 °C: the air at its surface holds 0.65 of
         # the vapour of water, which is still more than saturated air at the lid, whatever the
-        # room (0.069 W in one dimension)
+        # room (0.082 W in one dimension at its 69.7 °C, 0.069 W at the 69.6 °C of the Airflow solver)
         mixed = [vapour_cell("thermal", 70.0, 60.0, 6.0, fluid="Water–glycol 50 %", ambient_c=room)["liquids"][0]
                  for room in (60.0, 25.0)]
         self.assertAlmostEqual(mixed[0]["evaporation"], 0.075, delta=0.01)
@@ -1904,7 +1914,7 @@ class Airflow(unittest.TestCase):
         # water with glycol at 70 °C under a lid at 60 °C: the air at its surface holds 0.65 of
         # the vapour of water, still more than saturated air at the lid, and 0.069 W condense
         # whatever the room (one dimension: 0.069 W). (Counted above the vapour of the room,
-        # the mixture gave off 0.24 W in a room of 25 °C.)
+        # the mixture gave off 0.10 W in a room of 25 °C and 0.27 W in one of 60 °C.)
         mixed = [vapour_cell("airflow", 70.0, 60.0, 6.0, fluid="Water–glycol 50 %", ambient_c=room)
                  for room in (60.0, 25.0)]
         for run in mixed:

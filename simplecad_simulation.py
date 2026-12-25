@@ -5919,8 +5919,10 @@ def _dew_spaces(owner, air_index, tops, pit_cells, h, ndi):
     with air above them; `pit_cells`: the number of the space open at the top for every cell
     (−1 elsewhere), or None. The air of a surface is: enclosed air, all that is connected (no
     vapour leaves it); the air of a space open at the top with a lid, also one with a hole (a
-    part less than GAP_LIMIT above the space, over at least half of the surface: not a rod
-    across it, not a shelf far above it); and outside air up to a part less than GAP_LIMIT
+    part less than half of GAP_LIMIT above the space, over at least half of the surface: not a
+    rod across it, not a shelf above it; in the Airflow solver a plate above a cup with the
+    water 10 mm below its rim takes 0.25 W of vapour 15 mm above the rim, 0.08 W at 20 mm,
+    0.005 W at 25 mm and none from 30 mm); and outside air up to a part less than GAP_LIMIT
     above the surface (a cover above the rim). The height is that of the air below those
     parts, the mean over the surface."""
     air = (owner == -1) | (owner == air_index)
@@ -5948,7 +5950,7 @@ def _dew_spaces(owner, air_index, tops, pit_cells, h, ndi):
             todo = todo[level < owner.shape[2]]
             todo = todo[pit_cells[I[todo], J[todo], K[todo] + 1 + within[todo]] == in_pit[todo]]
             within[todo] += 1
-        lid = (roof >= 0) & (in_pit >= 0) & ((layers - within) * h < GAP_LIMIT + 0.5 * h)
+        lid = (roof >= 0) & (in_pit >= 0) & ((layers - within) * h < 0.5 * (GAP_LIMIT + h))
         if 2 * int(lid.sum()) < int((in_pit >= 0).sum()):
             lid[:] = False
         below = (roof >= 0) & (closed | lid | ((in_pit < 0) & (layers * h < GAP_LIMIT + 0.5 * h)))
@@ -12999,7 +13001,7 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
         total_power, flux_power = heat_sources(0.0, 0.0, factors)
         power_series[0] = power_now[0]
         record(0)
-        unsettled = []
+        unsettled, doubled = [], False
         for step_index in range(1, n_steps + 1):
             t0, t1 = (step_index - 1) * dt, step_index * dt
             if thermostats is not None:          # switch by the sensors at the step start
@@ -13035,6 +13037,7 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
                     break
             if not done:
                 unsettled.append(t1)
+                doubled = doubled or damp
             balance_error = balance()
             history.append((mass_residual, T_change, balance_error))
             record(step_index)
@@ -13053,6 +13056,7 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
             messages.append(f"{'⚠ ' if len(unsettled) > 0.2 * n_steps else ''}{len(unsettled)} of "
                             f"{n_steps} time steps (t = {when}) did not fully settle within "
                             f"{inner_limit} iterations" +
+                            (f" ({2 * inner_limit} where vapour condenses)" if doubled else "") +
                             (" — usually the fast warm-up at the start. " if unsettled[-1] <= 0.4 * duration
                              else ". ") +
                             "More iterations per step or shorter time steps make them exact.")
@@ -18660,7 +18664,8 @@ class ThermalDialog(QDialog):
         self.sp_flow_step_iterations.setKeyboardTracking(False)
         self.sp_flow_step_iterations.setMinimumWidth(130)
         self.sp_flow_step_iterations.setToolTip("Upper limit of iterations within each time step; "
-                                                "a step ends earlier once air and heat settle")
+                                                "a step ends earlier once air and heat settle, and "
+                                                "may take twice as many where vapour condenses")
         self._flow_transient_rows = [self.sp_flow_step_iterations,
                                      put(self.sp_flow_step_iterations, "Per time step:")]
         self._airflow_rows += self._flow_transient_rows

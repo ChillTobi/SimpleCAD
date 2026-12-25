@@ -78,7 +78,7 @@ factors, or the natural frequencies). Export: PDF report, CSV tables, image of t
 the whole result for ParaView (VTU; a transient run as a .pvd time series).
 Units in the window: mm, W, degrees Celsius; the solvers work in SI units.
 """
-import os, math, json, copy, time, traceback, collections
+import os, re, math, json, copy, time, traceback, collections
 
 import numpy as np
 from PyQt5.QtWidgets import (
@@ -2053,6 +2053,11 @@ def study_from_data(data):
                     "shape", "zone", "flow"):
             if key in item:
                 component[key] = copy.deepcopy(item[key])
+        # what a part stands for: the actuator disk of a rotor, a wing in the wind tunnel
+        if item.get("rotor_disc_of"):
+            component["rotor_disc_of"] = str(item["rotor_disc_of"])
+        if isinstance(item.get("wing_of"), dict):
+            component["wing_of"] = copy.deepcopy(item["wing_of"])
         if isinstance(item.get("pcb"), dict):
             component["pcb"] = unpack_arrays(item["pcb"])
         if isinstance(item.get("package"), dict):
@@ -2584,6 +2589,13 @@ def rotor_disc_flow(data):
     return flow, 0.5 * float(geometry["behind"] - geometry["ahead"])
 
 
+def _stray_rotor_disc(component, name):
+    """True for a Fan item that carries the name of a rotor's disc ('Rotor disc', 'Rotor disc (2)')
+    but does not say whose disc it is: studies loaded by a version that dropped that."""
+    return component.get("kind") == "fan" and not component.get("rotor_disc_of") and \
+        re.fullmatch(re.escape(name) + r"( \(\d+\))?", component["name"]) is not None
+
+
 def study_rotor_discs(study, objects):
     """Actuator disks for the rotors in the study (Phase 9e): every visible part that is the
     rotor of an axial fan or a propeller made with the Fan tool gets a Fan item of its size on its
@@ -2612,6 +2624,17 @@ def study_rotor_discs(study, objects):
         position = [float(x) for x in cad.assembly_world_point(component, np.array([0.0, 0.0, middle]))]
         rotation = [float(x) for x in component.get("rotation", [0.0, 0.0, 0.0])]
         disc = next((c for c in study["components"] if c.get("rotor_disc_of") == component["name"]), None)
+        # Discs of a study saved by an earlier version, which lost them on loading (every run then
+        # put one more on the rotor): the first is the rotor's again, the others go.
+        for stray in [c for c in study["components"] if _stray_rotor_disc(c, name)]:
+            if disc is None:
+                disc = stray
+                disc["rotor_disc_of"] = component["name"]
+            else:
+                study["components"].remove(stray)
+                drop_component_refs(study, stray["name"])
+                messages.append(f"{stray['name']} removed: a second disc on {component['name']}, left "
+                                "by an earlier version")
         if disc is None:
             disc = study_add_flow_item(study, "fan", flow, name, position, rotation)
             disc["rotor_disc_of"] = component["name"]

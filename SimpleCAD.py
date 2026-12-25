@@ -16,6 +16,9 @@ menu entries are not shown. Like an assembly, a study made with parts of the ope
 the project as a "Thermal N" item of its own (top level) in the Objects explorer: Save stores it
 there, double-click / Edit opens it, Save As writes a .thml file; a study without such an item
 is saved to its file (the first Save asks for it).
+simplecad_cam.py (with simplecad_cam_paths.py and simplecad_cam_gcode.py) adds the CAM window: milling
+toolpaths of a part and GRBL G-code. Its jobs are kept in the project as "CAM N" items, never in a file
+of their own; File → Save also takes in what is still unsaved in the open CAM window.
 Bearing tool (Technical Drawing Phase 5): inserts a rolling or plain bearing from the built-in
 catalogue (deep-groove 60/62/63, angular-contact 72/73 B, needle HK, plain bushes) as a part
 with its ISO 492 ring tolerances and the recommended shaft / housing seat for the load case.
@@ -997,7 +1000,7 @@ def _json_default(obj):
 # Add-ons import this module as "SimpleCAD" (also when it runs as the main script).
 # Each add-on defines ADDON_TITLE and ADDON_VERSION (listed in Help → About). Keep this list in
 # step with ADDONS in build.py.
-KNOWN_ADDONS = ("simplecad_simulation", "simplecad_motion")
+KNOWN_ADDONS = ("simplecad_simulation", "simplecad_motion", "simplecad_cam")
 _ADDONS = {}
 
 def load_addon(name):
@@ -21917,7 +21920,12 @@ def sketch_fill(sk, d):
     sk._an_key = None; sk._an = None
     return sk
 
-_STATE_TOKEN = os.urandom(8).hex()     # marks where MainWindow._project_state puts an assembly's text
+_STATE_TOKEN = os.urandom(8).hex()     # marks where MainWindow._project_state puts a kept text
+
+def _dicts(value):
+    """The dicts in a list read from a file (nothing when it is no list): for data of an add-on that
+    SimpleCAD only passes on and that nobody has checked."""
+    return [item for item in value if isinstance(item, dict)] if isinstance(value, (list, tuple)) else []
 
 class History:
     """Snapshot undo / redo. States are strings (JSON); push() only records real changes."""
@@ -43743,6 +43751,8 @@ class MainWindow(QMainWindow):
         self._assembly=assembly_new(); self._assembly_dialog=None; self._assembly_file=None
         self._assembly_entry=None     # the "Assembly" entry of the Objects explorer it is kept in
         self._thermal_entry=None      # the "Thermal" entry the open thermal study is kept in
+        self._cam_job=None; self._cam_saved=None      # the CAM job (add-on) and its state when last saved
+        self._cam_entry=None          # the "CAM" entry it is kept in
         self._preview_workers = {}
         self._retired_preview_workers = set()
         self._preview_restart_pending = False
@@ -44264,6 +44274,14 @@ class MainWindow(QMainWindow):
                 toolTip="Simulation - temperatures of parts and assemblies with heat sources "
                         "(Thermal), stresses and natural frequencies (Structural)")
             tb2.addAction(self.act_thermal)
+        # CAM add-on: like Simulation, the button exists only while simplecad_cam.py is available
+        self._cam_dialog = None
+        self.act_cam = None
+        if load_addon("simplecad_cam") is not None:
+            self.act_cam = QAction(
+                QIcon(os.path.join(icon_dir, "cam.png")), "CAM", self, triggered=self._open_cam,
+                toolTip="CAM - milling toolpaths of a part and G-code for a GRBL machine")
+            tb2.addAction(self.act_cam)
         self.sp_grid=QDoubleSpinBox(); self.sp_grid.setRange(1,100); self.sp_grid.setValue(DEFAULT_GRID)
         self.sp_grid.setSuffix(" mm"); self.sp_grid.setToolTip("Grid spacing (mm)")
         self.sp_grid.setMinimumWidth(100)
@@ -45704,6 +45722,10 @@ class MainWindow(QMainWindow):
                 tip="Simulate the temperatures (Thermal) or the stresses and natural frequencies "
                     "(Structural) of parts and assemblies",
                 icon=app_icon("thermal_sim.png"))
+        if load_addon("simplecad_cam") is not None:
+            act(m, "&CAM", self._open_cam,
+                tip="Milling toolpaths of a part and G-code for a GRBL machine",
+                icon=app_icon("cam.png"))
         m.addSeparator()
         act(m, "E&xit", self.close, key="exit", icon=app_icon("exit.png"))
         m=mb.addMenu("&Edit")
@@ -45739,6 +45761,10 @@ class MainWindow(QMainWindow):
                 tip="Simulate the temperatures (Thermal) or the stresses and natural frequencies "
                     "(Structural) of parts and assemblies",
                 icon=app_icon("thermal_sim.png"))
+        if load_addon("simplecad_cam") is not None:
+            act(m, "&CAM", self._open_cam,
+                tip="Milling toolpaths of a part and G-code for a GRBL machine",
+                icon=app_icon("cam.png"))
         m.addSeparator()
         act(m, "&Edit Selected", self._edit_selected_entry, None,
             "Re-open the selected sketch for drawing / the selected extrusion for its settings",
@@ -45954,27 +45980,34 @@ class MainWindow(QMainWindow):
     # ── undo / redo ───────────────────────────────────────────────────────────
     def _project_state(self):
         """The project as JSON text (an undo state; also tells whether anything changed).
-        The data of an "Assembly" entry holds every mesh of its parts and is only ever
+        The data of an "Assembly" or "CAM" entry holds every mesh of its parts and is only ever
         replaced as a whole, so its text is made once and put in, instead of being written
-        again at every change of the project."""
+        again at every change of the project. (Renaming an object changes the names in there in
+        place: _cam_follow_rename forgets the texts.)"""
         data = self._project_data()
-        known, kept, swaps = getattr(self, "_assembly_json", {}), {}, []
+        kept, swaps = {}, []
         for item in data["objects"]:
-            stored = item.get("assembly") if item.get("type") == "assembly" else None
+            key = item.get("type")            # the data has the name of its type in the file
+            stored = item.get(key) if key in ("assembly", "cam") else None
             if not stored:
                 continue
-            text = known.get(id(stored))
-            if text is None or text[0] is not stored:
-                text = (stored, json.dumps(stored, sort_keys=True, default=_json_default))
-            kept[id(stored)] = text
-            token = f"@assembly-json-{_STATE_TOKEN}-{len(swaps)}@"
-            item["assembly"] = token
-            swaps.append((json.dumps(token), text[1]))
-        self._assembly_json = kept
+            text = self._stored_json(stored)
+            kept[id(stored)] = (stored, text)
+            token = f"@stored-json-{_STATE_TOKEN}-{len(swaps)}@"
+            item[key] = token
+            swaps.append((json.dumps(token), text))
+        self._stored_texts = kept
         state = json.dumps(data, sort_keys=True, default=_json_default)
         for token, text in swaps:
             state = state.replace(token, text, 1)
         return state
+
+    def _stored_json(self, stored):
+        """The JSON text of the data of an "Assembly" / "CAM" entry (made once, see above)."""
+        known = getattr(self, "_stored_texts", {}).get(id(stored))
+        if known is not None and known[0] is stored:
+            return known[1]
+        return json.dumps(stored, sort_keys=True, default=_json_default)
 
     def _sketch_state(self):
         """Sketch geometry + constraints + the drawing step in progress (as JSON)."""
@@ -46027,12 +46060,15 @@ class MainWindow(QMainWindow):
     def _restore_project_state(self, s):
         sel = self.state.get("selected")
         sel_name = sel["name"] if sel is not None else None
+        cam_entry = self._bound_cam_entry()
+        cam_text = None if cam_entry is None else self._stored_json(cam_entry.get("cam_data"))
         self.state["objects"] = self._objects_from_data(json.loads(s))
         self.state["selected"] = next((o for o in self.state["objects"]
                                        if o["name"] == sel_name), None)
         self._sync_sketch_counter(keep=True)
         self._dirty = True; self._update_title()
         self._rebuild_tree()
+        self._cam_follow_restore(cam_text)
 
     def _undo(self):  self._history_step(undo=True)
     def _redo(self):  self._history_step(undo=False)
@@ -46065,7 +46101,17 @@ class MainWindow(QMainWindow):
         s = hist.undo() if undo else hist.redo()
         if s is None:
             self._st(f"Nothing to {word.lower()} ({where})"); return
-        restore(s)
+        try:
+            restore(s)
+        except Exception as ex:
+            if where != "project": raise
+            # a state that cannot be built: back to the one before, and it does not stand in the way again
+            _trace(f"{word} failed:\n{traceback.format_exc()}")
+            (hist.redo if undo else hist.undo)()
+            (hist.undo_stack if undo else hist.redo_stack).pop()
+            restore(hist.cur)
+            self.view3d.update()
+            self._st(f"{word}: this step cannot be restored and was left out ({ex})"); return
         self.view3d.update()
         self._st(f"{word} ({where}) — {len(hist.undo_stack)} undo / "
                  f"{len(hist.redo_stack)} redo step(s) left")
@@ -46140,6 +46186,9 @@ class MainWindow(QMainWindow):
         if self.act_thermal is not None:
             self.act_thermal.setVisible(not in_sk)
             self.act_thermal.setEnabled(mode == MODE_NORMAL)
+        if self.act_cam is not None:
+            self.act_cam.setVisible(not in_sk)
+            self.act_cam.setEnabled(mode == MODE_NORMAL)
         if mode!=MODE_NORMAL: self._set_measure_mode(False)
         if mode!=MODE_NORMAL and self._angle_draft_entry is not None:
             self._cancel_angle_draft()
@@ -46156,21 +46205,28 @@ class MainWindow(QMainWindow):
 
     def _busy(self):
         """True (with a message) while a sketch or modelling panel is active."""
+        text = self._unfinished()
+        if text:
+            self._st(text)
+        return bool(text)
+
+    def _unfinished(self):
+        """What has to be finished first while a sketch or modelling panel is active, else ""."""
         if getattr(self, "_dock_angle_draft", None) is not None and \
             self._dock_angle_draft.isVisible():
-            self._st("Finish or cancel the angle extrusion first"); return True
+            return "Finish or cancel the angle extrusion first"
         if getattr(self, "_dock_thread", None) is not None and self._dock_thread.isVisible():
-            self._st("Finish or cancel the thread tool first"); return True
+            return "Finish or cancel the thread tool first"
         if getattr(self, "_cut_panel_active", False):
-            self._st("Finish or cancel the Cut Surface first"); return True
+            return "Finish or cancel the Cut Surface first"
         if self._gear_preview is not None:
-            self._st("Finish or cancel the gear generator first"); return True
+            return "Finish or cancel the gear generator first"
         if self._pump_preview is not None or self._gear_pump_preview is not None:
-            self._st("Finish or cancel the pump tool first"); return True
+            return "Finish or cancel the pump tool first"
         if self.state["mode"] != MODE_NORMAL or self._ext_pending is not None or \
                 self.view3d._bridge_mode:
-            self._st("Finish or cancel the current sketch / extrusion / bridge first"); return True
-        return False
+            return "Finish or cancel the current sketch / extrusion / bridge first"
+        return ""
 
     def _copy_target_centre(self, sk):
         """Sketch coordinates a copied sketch is centred on: the centre of the face outline of
@@ -52054,10 +52110,12 @@ class MainWindow(QMainWindow):
         if not sk or sk.blocking_issues(): return
         name=self.sketch_panel.ed_name.text().strip() or sk.name; sk.name=name
         if self._edit_entry is not None:             # re-edited existing sketch
-            entry=self._edit_entry; entry["name"]=name; entry["sketch"]=sk
+            entry=self._edit_entry; old=entry["name"]; entry["name"]=name; entry["sketch"]=sk
+            note = self._cam_follow_rename(entry, old, name) if name != old else ""
             self._edit_entry=None; self._edit_backup=None
             self._regenerate(entry)
         else:
+            note = ""
             parent, fi = self._sketch_parent if self._sketch_parent else (None, None)
             entry={"type":"sketch","name":name,"sketch":sk,"tree_item":None,
                    "parent":parent,"face":fi,"visible":True}
@@ -52068,7 +52126,7 @@ class MainWindow(QMainWindow):
         self._rebuild_tree(); self._mark_dirty()
         dof = sk.total_dof()
         state = "fully constrained" if dof == 0 else f"under-constrained, {dof} DOF"
-        self._st(f"Sketch '{name}' accepted ({state}) — select it and click Extrude")
+        self._st(f"Sketch '{name}' accepted ({state}) — select it and click Extrude{note}")
 
     def _cancel_sketch(self):
         if self._edit_entry is not None and self._edit_backup is not None:
@@ -52136,7 +52194,7 @@ class MainWindow(QMainWindow):
         handled_pairs = set()
         for entry in objects:
             if entry["type"] not in ("sketch", "imported", "surface", "technical_drawing",
-                                     "assembly", "thermal") or \
+                                     "assembly", "thermal", "cam") or \
                     entry.get("parent") is not None:
                 continue
             pair_id = profile_pairs.get(id(entry))
@@ -52186,6 +52244,7 @@ class MainWindow(QMainWindow):
                      "\U0001f4c4" if entry["type"] == "technical_drawing" else \
                    "\U0001f9e9" if entry["type"] == "assembly" else \
                    "\U0001f321" if entry["type"] == "thermal" else \
+                   "\u2699" if entry["type"] == "cam" else \
                    "\u2736" if entry["type"] == "feature" else \
                    "\u2702" if entry["type"] == "cut_surface" else \
                    "\U0001f7e5" if entry.get("cut") else "\u2b1b"
@@ -52227,6 +52286,7 @@ class MainWindow(QMainWindow):
                      "\U0001f4c4" if entry["type"] == "technical_drawing" else \
                    "\U0001f9e9" if entry["type"] == "assembly" else \
                    "\U0001f321" if entry["type"] == "thermal" else \
+                   "\u2699" if entry["type"] == "cam" else \
                    "\u2736" if entry["type"] == "feature" else \
                    "\u2702" if entry["type"] == "cut_surface" else \
                    "\U0001f7e5" if entry.get("cut") else "\u2b1b"
@@ -52360,6 +52420,9 @@ class MainWindow(QMainWindow):
             return
         if clicked is not None and clicked.get("type") == "thermal":
             self._open_thermal_entry(clicked)     # a thermal study kept in the project
+            return
+        if clicked is not None and clicked.get("type") == "cam":
+            self._open_cam_entry(clicked)         # a CAM job kept in the project
             return
         if item.data(0, Qt.UserRole + 1) != "draft":
             return
@@ -52515,6 +52578,9 @@ class MainWindow(QMainWindow):
         if len(victims) > 1:
             text += "\n\nThis also deletes the objects that depend on it:\n" + \
                     "\n".join(f"  • {v['name']}" for v in victims[1:])
+        cam_job = entry["type"] == "cam" and entry is self._bound_cam_entry()
+        if cam_job and self._cam_dialog is not None:
+            text += "\n\nThe CAM window shows this job and is closed with it."
         if QMessageBox.question(self, "Delete", text, QMessageBox.Yes | QMessageBox.No,
                                 QMessageBox.No) != QMessageBox.Yes:
             return
@@ -52534,6 +52600,8 @@ class MainWindow(QMainWindow):
                     if source_entry["type"] == "extrusion":
                         source_entry.pop("_cut_key", None)
                     restored_sources.append(source_entry)
+        if cam_job:                  # the job goes with its entry, it must not come back on its own
+            self._drop_cam_job()
         # free GPU buffers
         for v in victims:
             self.view3d.release_buffers(v)
@@ -52574,8 +52642,9 @@ class MainWindow(QMainWindow):
                     if isinstance(source, dict) and source.get("kind") == "project" and \
                             source.get("name") == old:
                         source["name"] = new_name
+        note = self._cam_follow_rename(entry, old, new_name)
         self._rebuild_tree(); self._mark_dirty()
-        self._st(f"Renamed '{old}' → '{new_name}'")
+        self._st(f"Renamed '{old}' → '{new_name}'{note}")
 
     def _edit_entry_obj(self, entry):
         """Open the editor for sketches, surfaces, extrusions, or features."""
@@ -52588,6 +52657,9 @@ class MainWindow(QMainWindow):
             return
         if entry["type"] == "thermal":
             self._open_thermal_entry(entry)
+            return
+        if entry["type"] == "cam":
+            self._open_cam_entry(entry)
             return
         if entry["type"] == "technical_drawing":
             parent = entry.get("parent")        # (drawings made before they were top level)
@@ -53359,6 +53431,16 @@ class MainWindow(QMainWindow):
                                  ", ".join(part.get("name", "?") for part in parts[:6]) +
                                  (" …" if len(parts) > 6 else "") +
                                  f" · {len(conditions)} boundary condition(s) · double-click to open")
+        elif sel["type"] == "cam":
+            self.p_type.setText("CAM job")
+            self.p_parent.setText("—")
+            data = sel.get("cam_data")
+            data = data if isinstance(data, dict) else {}
+            parts, operations = _dicts(data.get("components")), _dicts(data.get("operations"))
+            self.p_extra.setText(f"{len(parts)} part(s): " +
+                                 ", ".join(part.get("name", "?") for part in parts[:6]) +
+                                 (" …" if len(parts) > 6 else "") +
+                                 f" · {len(operations)} operation(s) · double-click to open")
         elif sel["type"] == "technical_drawing":
             self.p_type.setText("Technical Drawing")
             self.p_parent.setText(par["name"] if par else "—")
@@ -56224,6 +56306,7 @@ class MainWindow(QMainWindow):
     # ── project files ─────────────────────────────────────────────────────────
     def _maybe_save(self):
         """Ask to save unsaved changes. Returns True if it is OK to continue."""
+        if not self._ask_cam_changes(): return False     # first the CAM window: they go into the project
         if not self._dirty: return True
         r = QMessageBox.question(self, "Unsaved changes",
                                  "The project has unsaved changes. Save them first?",
@@ -56255,6 +56338,7 @@ class MainWindow(QMainWindow):
                 dialog.close(); self._thermal_dialog = None
             self._thermal_study = None; self._thermal_file = None
         self._thermal_entry = None
+        self._drop_cam_job()
 
     def _file_new(self):
         if not self._maybe_save(): return
@@ -56494,6 +56578,16 @@ class MainWindow(QMainWindow):
                 e = {"type": "thermal", "name": od["name"], "parent": None,
                      "study_data": od.get("study"), "visible": od.get("visible", True),
                      "tree_item": None}
+            elif od["type"] == "cam":
+                # kept as it is: a job the add-on cannot read (or a missing add-on) must not
+                # keep the project from opening, and is written back unchanged on save
+                uid = od.get("uid")
+                if not isinstance(uid, str) or not uid or \
+                        any(other.get("uid") == uid for other in objs if other["type"] == "cam"):
+                    uid = os.urandom(8).hex()
+                e = {"type": "cam", "name": od["name"], "parent": None, "uid": uid,
+                     "cam_data": od.get("cam"), "visible": od.get("visible", True),
+                     "tree_item": None}
             elif od["type"] == "sketch":
                 e={"type":"sketch","name":od["name"],"sketch":sketch_from_dict(od["sketch"]),
                    "tree_item":None,"parent":par,"face":od.get("face"),
@@ -56721,6 +56815,8 @@ class MainWindow(QMainWindow):
                 d["assembly"] = o.get("assembly_data")
             elif o["type"]=="thermal":
                 d["study"] = o.get("study_data")
+            elif o["type"]=="cam":
+                d["uid"] = o.get("uid"); d["cam"] = o.get("cam_data")
             elif o["type"]=="imported":
                 d["vertices"]=o["mesh_vertices"]; d["triangles"]=o["triangles"]
                 d["position"]=o.get("position", [0, 0, 0])
@@ -56813,6 +56909,7 @@ class MainWindow(QMainWindow):
 
     def _save_to(self, path):
         self._flush_import_position_history()
+        self._save_cam_changes()                  # what is still unsaved in the open CAM window
         self._begin_operation_progress(f"Saving {os.path.basename(path)}...")
         try:
             self._update_operation_progress(0, "Preparing project data...")
@@ -56875,6 +56972,9 @@ class MainWindow(QMainWindow):
             e.ignore(); return
         # the Thermal window (add-on) also asks about its unsaved study first
         if self._thermal_dialog is not None and not self._thermal_dialog.close():
+            e.ignore(); return
+        # and so does the CAM window: its job is a part of the project
+        if self._cam_dialog is not None and not self._cam_dialog.close():
             e.ignore(); return
         if self._maybe_save():
             if self._assembly_dialog is not None:
@@ -57185,6 +57285,268 @@ class MainWindow(QMainWindow):
             dialog.load_study(study, f"Opened {entry['name']}")
             dialog.show(); dialog.raise_(); dialog.activateWindow()
         self._st(f"Opened {entry['name']} in the Thermal window")
+
+    # ── CAM jobs kept in the project ("CAM" entries of the Objects explorer) ──
+    # The window of the simplecad_cam add-on works on self._cam_job; Save there writes the job into
+    # its entry. While the window is closed the entry alone counts.
+    def _open_cam(self):
+        """CAM window of the simplecad_cam add-on. With nothing open yet it shows the job of the
+        project it showed last, else the project's last "CAM" entry, else a new job."""
+        addon = load_addon("simplecad_cam")
+        if addon is None:
+            return
+        if self._cam_dialog is None:
+            entry = self._bound_cam_entry()
+            if entry is None:
+                entry = next((obj for obj in reversed(self.state["objects"])
+                              if obj.get("type") == "cam"), None)
+            if entry is not None:
+                self._open_cam_entry(entry)
+                return
+        addon.open_window(self)
+
+    def _bound_cam_entry(self):
+        """The "CAM" entry the open job is kept in, or None. Undo / redo make new entries, which
+        are found again by their uid: a renamed entry stays the same one, and one that comes
+        back with Redo is bound again."""
+        entry = self._cam_entry
+        if entry is None:
+            return None
+        objects = self.state["objects"]
+        if any(obj is entry for obj in objects):
+            return entry
+        found = next((obj for obj in objects if obj.get("type") == "cam" and
+                      obj.get("uid") and obj.get("uid") == entry.get("uid")), None)
+        if found is not None:
+            self._cam_entry = found
+        return found
+
+    def _create_cam_entry(self, cam_data):
+        """A "CAM N" entry of its own in the Objects explorer (top level) that keeps the open job;
+        it opens by double-click / Edit."""
+        text = self._stored_json(cam_data)       # fails here, not later when the file is written
+        taken = {obj.get("name") for obj in self.state["objects"] if obj.get("type") == "cam"}
+        name = next(f"CAM {number}" for number in range(1, len(taken) + 2)
+                    if f"CAM {number}" not in taken)
+        entry = {"type": "cam", "name": name, "parent": None, "visible": True, "tree_item": None,
+                 "uid": os.urandom(8).hex(), "cam_data": cam_data}
+        self._stored_texts = {**getattr(self, "_stored_texts", {}), id(cam_data): (cam_data, text)}
+        self.state["objects"].append(entry)
+        self._cam_entry = entry
+        self._rebuild_tree_widget_only()
+        self._mark_dirty_from_window()
+        return entry
+
+    def _mark_dirty_from_window(self):
+        """After a change that came from the CAM window. The main window may be in the middle of a
+        sketch or a tool then: its half finished state must not become an undo step. The change gets
+        its step with the next one (or with the next Undo, which looks for changes first)."""
+        if self._unfinished():
+            self._dirty = True; self._update_title()
+        else:
+            self._mark_dirty()
+
+    def _store_cam_in_entry(self, entry, cam_data):
+        text = self._stored_json(cam_data)
+        self._stored_texts = {**getattr(self, "_stored_texts", {}), id(cam_data): (cam_data, text)}
+        entry["cam_data"] = cam_data             # always replaced as a whole (see _project_state)
+        self._mark_dirty_from_window()
+        if self.state.get("selected") is entry:
+            self._update_info()
+
+    def _open_cam_entry(self, entry):
+        """Double-click / Edit on a "CAM" entry: show its job in the CAM window."""
+        if self._busy():
+            return
+        addon = load_addon("simplecad_cam")
+        if addon is None:
+            QMessageBox.information(self, "CAM", "The CAM add-on (simplecad_cam.py) is not available. "
+                                    "The job stays in the project unchanged.")
+            return
+        dialog = self._cam_dialog
+        if dialog is not None and self._bound_cam_entry() is entry:
+            dialog.show(); dialog.raise_(); dialog.activateWindow()
+            return
+        try:
+            job = addon.job_from_data(entry.get("cam_data"))
+        except (ValueError, KeyError, TypeError, AttributeError) as ex:
+            QMessageBox.critical(self, "CAM", f"{entry['name']} cannot be opened:\n{ex}")
+            return
+        if not self._ask_cam_changes():          # unsaved other job
+            return
+        self._cam_entry = entry                  # (first: the window title names it)
+        if dialog is None:
+            self._cam_job = job
+            self._cam_saved = addon.job_state(job)
+            addon.open_window(self)
+        else:
+            dialog.load_job(job, f"Opened {entry['name']}")
+            dialog.show(); dialog.raise_(); dialog.activateWindow()
+        self._st(f"Opened {entry['name']} in the CAM window")
+
+    def _ask_cam_changes(self):
+        """Unsaved changes in the open CAM window: Save puts them into the project, Discard goes
+        back to the saved job. Returns False on Cancel."""
+        dialog = self._cam_dialog
+        if dialog is None or not dialog.has_unsaved_changes():
+            return True
+        addon = load_addon("simplecad_cam")
+        before = addon.state_key(addon.job_state(dialog.job))
+        if not dialog._confirm_close():
+            return False
+        saved = addon.job_state(dialog.job)
+        if addon.state_key(saved) != before:
+            # discarded, but the window can stay open (the next question may be answered with
+            # Cancel): it has to show the job it now has
+            dialog.load_job(saved, "Unsaved changes discarded")
+        return True
+
+    def _save_cam_changes(self):
+        """File → Save: the unsaved changes of the open CAM window go into the project as well.
+        A failure there is reported and must not keep the project from being saved."""
+        dialog = self._cam_dialog
+        try:
+            if dialog is not None and dialog.has_unsaved_changes():
+                dialog._save()
+        except Exception as ex:
+            _trace(f"CAM job could not be stored in the project:\n{traceback.format_exc()}")
+            QMessageBox.warning(self, "CAM", "The changes in the CAM window could not be stored in the "
+                                f"project:\n{ex}\n\nThe project is saved without them.")
+
+    def _drop_cam_job(self):
+        """Close the CAM window without a question and forget its job."""
+        dialog = self._cam_dialog
+        if dialog is not None:
+            dialog._force_close = True
+            dialog.close(); self._cam_dialog = None
+        self._cam_job = self._cam_saved = self._cam_entry = None
+
+    def _cam_follow_rename(self, entry, old, new):
+        """CAM jobs name the parts and sketches they are made from: the open job (with its saved
+        state, or it would count as changed) and the jobs in the project follow the new name of
+        `entry` (which it has already). Called at every renaming, because the kept texts of
+        assemblies and jobs are outdated then. Returns a note for the status when a job was left
+        alone: names are all it knows its objects by, so it must never follow another object of the
+        same name or get one name for two different things."""
+        kind = "sketch" if entry["type"] == "sketch" else \
+            "part" if entry["type"] in ("extrusion", "imported") else None
+        jobs = [self._cam_job, self._cam_saved] + \
+               [obj.get("cam_data") for obj in self.state["objects"] if obj.get("type") == "cam"]
+        changed, kept = [], False
+        for job in jobs if kind is not None else ():
+            if not isinstance(job, dict):
+                continue
+            follow = self._cam_rename_target(job, kind, entry, old, new)
+            kept = kept or follow is False
+            if follow:
+                changed.append(job)
+                (self._cam_rename_sketch if kind == "sketch" else self._cam_rename_part)(job, old, new)
+        self._stored_texts = {}                  # (names in there were changed in place)
+        dialog = self._cam_dialog
+        if dialog is not None:
+            if any(job is self._cam_job for job in changed):
+                dialog.names_changed()
+            dialog._update_title()               # the renamed object may be the CAM entry itself
+        return (f" — a CAM job keeps its own copy of '{old}': the name '{new}' or '{old}' is in use twice"
+                if kept else "")
+
+    def _cam_rename_target(self, job, kind, entry, old, new):
+        """Does the name `old` in a CAM job mean `entry`? None: the job has nothing of that name;
+        False: it means another object, or that cannot be told, or `new` already is something else
+        in the job."""
+        if kind == "sketch":
+            mine = [sketch for sketch in _dicts(job.get("sketches")) if sketch.get("name") == old]
+            taken = any(sketch.get("name") == new for sketch in _dicts(job.get("sketches")))
+            same = lambda obj: obj.get("type") == "sketch"
+        else:
+            parts = [component for component in _dicts(job.get("components"))
+                     if component.get("kind") == "project"]
+            mine = [component for component in parts if component.get("source_name") == old]
+            taken = any(component.get("source_name") == new for component in parts)
+            same = _assembly_is_solid
+        if not mine:
+            return None
+        others = [obj for obj in self.state["objects"] if obj is not entry and same(obj) and obj.get("name") == old]
+        if not others:
+            return not taken
+        # several objects had this name: the one the copy in the job was made from
+        addon = load_addon("simplecad_cam")
+        def matches(obj):
+            try:
+                if kind == "sketch":
+                    return addon is not None and all(addon.sketch_matches(sketch, obj) for sketch in mine)
+                objects = [obj] + [other for other in self.state["objects"] if other is not obj]
+                return all(assembly_component_status(dict(component, source_name=obj["name"]), objects) == "ok"
+                           for component in mine)
+            except Exception as ex:              # (damaged data of a job must not stop the renaming)
+                _dbg(f"CAM source of '{old}' not compared: {ex!r}")
+                return False
+        if any(matches(obj) for obj in others):
+            return None if not matches(entry) else False
+        return matches(entry) and not taken
+
+    @staticmethod
+    def _cam_rename_sketch(job, old, new):
+        for sketch in _dicts(job.get("sketches")):
+            if sketch.get("name") == old:
+                sketch["name"] = new
+        for operation in _dicts(job.get("operations")):
+            for reference in _dicts(operation.get("geometry")):
+                if reference.get("kind") == "sketch" and reference.get("name") == old:
+                    reference["name"] = new
+
+    @staticmethod
+    def _cam_rename_part(job, old, new):
+        """The source of the components, and the name they show when it is the one they got at the
+        import ("plate", "plate part 2", "plate (2)"); a name of the user's own stays."""
+        components = _dicts(job.get("components"))
+        for component in components:
+            if component.get("kind") != "project" or component.get("source_name") != old:
+                continue
+            component["source_name"] = new
+            shown = component.get("name")
+            tail = re.fullmatch(re.escape(old) + r"((?: part \d+)?(?: \(\d+\))?)", str(shown))
+            if tail is None:
+                continue
+            taken = {other.get("name") for other in components if other is not component}
+            name, number = new + tail[1], 2
+            while name in taken:
+                name = f"{new + tail[1]} ({number})"; number += 1
+            component["name"] = name
+            for operation in _dicts(job.get("operations")):      # picked faces name their part
+                for reference in _dicts(operation.get("geometry")):
+                    if reference.get("kind") == "face" and reference.get("component") == shown:
+                        reference["component"] = name
+
+    def _cam_follow_restore(self, before):
+        """After undo / redo of the project: `before` is the text of the open job's entry before the
+        step. When the step changed or removed that entry, a window without unsaved changes shows
+        the restored job; one with changes keeps them, and they count as unsaved against the
+        restored entry, so nothing is lost without a question."""
+        entry = self._bound_cam_entry()
+        after = None if entry is None else self._stored_json(entry.get("cam_data"))
+        dialog, addon = self._cam_dialog, load_addon("simplecad_cam")
+        if dialog is None or addon is None:
+            if after != before:                  # (the entry is read again when it is opened)
+                self._cam_job = self._cam_saved = None
+            if entry is None:
+                self._cam_entry = None           # a later Redo must not bind it to another job
+            return
+        if after != before:
+            if entry is None:                    # the step before the job was put into the project
+                self._cam_saved = addon.job_state(addon.job_new())
+            else:
+                try:
+                    job = addon.job_from_data(entry.get("cam_data"))
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    job = None                   # (the window keeps its own job)
+                if job is not None and not dialog.has_unsaved_changes():
+                    dialog.load_job(job, f"{entry['name']}: undone / redone in the main window")
+                elif job is not None:
+                    same = json.dumps(addon.job_to_data(dialog.job), sort_keys=True,
+                                      default=_json_default) == after
+                    self._cam_saved = addon.job_state(dialog.job if same else job)
+        dialog._update_title()
 
     def _file_export_drawing(self):
         if self._busy():

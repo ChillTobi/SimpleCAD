@@ -84,7 +84,7 @@ ol.steps li{margin-bottom:6px}
 <div class="layout">
 
 <nav>
-  <div class="brand"><img src="../icons/cad_app_dark.png" alt=""><div><b>SimpleCAD</b><span>User documentation · v2.1b · Simulation 2.16</span></div></div>
+  <div class="brand"><img src="../icons/cad_app_dark.png" alt=""><div><b>SimpleCAD</b><span>User documentation · v2.6b · Simulation 2.16 · CAM 1.0</span></div></div>
   <ol>
     <li><a href="#intro">Introduction</a></li>
     <li><a href="#install">Installation &amp; start</a></li>
@@ -105,6 +105,8 @@ ol.steps li{margin-bottom:6px}
       <ol><li><a href="#th-window">Window layout</a></li><li><a href="#th-steps">Step by step</a></li><li><a href="#th-parts">Parts &amp; bodies</a></li><li><a href="#th-sources">Heat sources</a></li><li><a href="#th-profiles">Power profiles</a></li><li><a href="#th-thermostat">Thermostats</a></li><li><a href="#th-conditions">Face conditions</a></li><li><a href="#th-contacts">Contacts</a></li><li><a href="#th-airflow">Fans &amp; vents</a></li><li><a href="#th-liquid">Liquid cooling</a></li><li><a href="#th-pcb">PCB import &amp; packages</a></li><li><a href="#th-materials">Materials</a></li><li><a href="#th-settings">Simulation settings</a></li><li><a href="#th-solvers">How the solvers work</a></li><li><a href="#th-results">Results</a></li><li><a href="#th-sweep">Parameter sweep</a></li><li><a href="#th-export">Export</a></li><li><a href="#th-example">Example</a></li><li><a href="#th-trouble">Messages &amp; accuracy</a></li></ol></li>
     <li><a href="#structural">Structural studies</a>
       <ol><li><a href="#st-steps">Step by step</a></li><li><a href="#st-conditions">Supports &amp; loads</a></li><li><a href="#st-contacts">Contacts</a></li><li><a href="#st-settings">Settings</a></li><li><a href="#st-materials">Material data</a></li><li><a href="#st-print">3D-printed parts</a></li><li><a href="#st-sweep">Parameter sweep</a></li><li><a href="#st-results">Results</a></li><li><a href="#st-solver">How the solver works</a></li><li><a href="#st-limits">Limits &amp; accuracy</a></li></ol></li>
+    <li><a href="#cam">CAM add-on</a>
+      <ol><li><a href="#cam-window">Window layout</a></li><li><a href="#cam-steps">Step by step</a></li><li><a href="#cam-part">Part &amp; jobs</a></li><li><a href="#cam-setup">Stock &amp; setup</a></li><li><a href="#cam-origin">Work origin</a></li><li><a href="#cam-tools">Tools &amp; cutting data</a></li><li><a href="#cam-operations">Operations</a></li><li><a href="#cam-checks">Checks</a></li><li><a href="#cam-output">G-code for GRBL</a></li><li><a href="#cam-safety">Before you press Start</a></li><li><a href="#cam-limits">Limits</a></li></ol></li>
     <li><a href="#shortcuts">Keyboard &amp; mouse</a></li>
     <li><a href="#settings">Settings &amp; troubleshooting</a></li>
     <li><a href="#files">File formats</a></li>
@@ -116,7 +118,7 @@ ol.steps li{margin-bottom:6px}
 <main>
 <header class="hero">
   <h1>SimpleCAD</h1>
-  <p>An open-source, sketch-based 3-D construction tool with assembly, technical drawing and thermal simulation, focused on keeping things simple.</p>
+  <p>An open-source, sketch-based 3-D construction tool with assembly, technical drawing, thermal simulation and CAM for milling machines, focused on keeping things simple.</p>
 </header>
 
 <!-- ───────────────────────── Introduction ───────────────────────── -->
@@ -144,6 +146,7 @@ sketch. Because of this the object tree always shows how the parts depend on eac
   <div class="card"><img src="../icons/technical_drawing.png" alt=""><b>Technical Drawing</b><span>DIN/ISO drawings → PDF, SVG, DXF</span></div>
   <div class="card"><img src="../icons/assembly.png" alt=""><b>Assembly</b><span>Place and align parts, STEP/STL/OBJ</span></div>
   <div class="card"><img src="../icons/thermal_sim.png" alt=""><b>Thermal (add-on)</b><span>Heat conduction, airflow, liquid cooling, PCBs with junction temperatures</span></div>
+  <div class="card"><img src="../icons/cam.png" alt=""><b>CAM (add-on)</b><span>Toolpaths for milling and drilling, G-code for GRBL machines</span></div>
 </div>
 </section>
 
@@ -162,7 +165,7 @@ sketch. Because of this the object tree always shows how the parts depend on eac
 python build.py --exe         # build a single-file executable with PyInstaller
 python build.py --shortcut    # create a desktop shortcut / launcher with icon
 python build.py --platform linux --venv</code></pre>
-<p>If <code>simplecad_simulation.py</code> is in the same folder, <code>build.py</code> adds its extra dependencies and bundles it into the executable.</p>
+<p>If <code>simplecad_simulation.py</code> is in the same folder, <code>build.py</code> adds its extra dependencies and bundles it into the executable. The CAM add-on (<code>simplecad_cam.py</code>, <code>simplecad_cam_paths.py</code>, <code>simplecad_cam_gcode.py</code>) is bundled the same way; it needs no extra packages.</p>
 <h3>Starting</h3>
 <ul>
   <li>Windows: <code>run.bat</code> (activates <code>.venv</code> and runs <code>SimpleCAD.py</code>)</li>
@@ -176,7 +179,7 @@ python build.py --platform linux --venv</code></pre>
 <h2>User interface</h2>
 <ul>
   <li><b>Menu bar</b>: File, Edit, View, Help.</li>
-  <li><b>Toolbars</b>: the 1st row has Undo / Redo. The 2nd row has the modelling tools (New Sketch, Surface, Cut Surface, Extrude, Ring Extrusion, Angle Extrusion, Bridge, Chamfer, Fillet, Gear, Thread, Measure, Technical Drawing, Assembly, Thermal). In sketch mode the 2nd row switches to the sketch tools.</li>
+  <li><b>Toolbars</b>: the 1st row has Undo / Redo. The 2nd row has the modelling tools (New Sketch, Surface, Cut Surface, Extrude, Ring Extrusion, Angle Extrusion, Bridge, Chamfer, Fillet, Gear, Thread, Measure, Technical Drawing, Assembly, Simulation, CAM). In sketch mode the 2nd row switches to the sketch tools.</li>
   <li><b>Objects explorer</b> (left dock): the object tree with visibility checkboxes.</li>
   <li><b>Properties panel</b>: information about the selected object, plus colour, transparency, material and position.</li>
   <li><b>Right-hand panels</b>: these depend on the tool, e.g. Sketch Status, the extrude settings, or Measurement.</li>
@@ -211,7 +214,7 @@ python build.py --platform linux --venv</code></pre>
   <li>The <b>checkbox</b> toggles the visibility of that one object only. The context menu has extra actions that also show or hide children.</li>
   <li><kbd>Shift</kbd>/<kbd>Ctrl</kbd>+click selects several objects.</li>
   <li>Right-click opens the context menu: Edit, Rename (<kbd>F2</kbd>), Delete (<kbd>Del</kbd>), visibility actions, and for sketches <i>Copy to face / surface</i>.</li>
-  <li>Double-click a technical drawing or assembly entry to open it.</li>
+  <li>Double-click a technical drawing, assembly, simulation study or CAM job to open it.</li>
 </ul>
 
 <h3 id="ui-props">Properties panel</h3>
@@ -734,7 +737,7 @@ python build.py --platform linux --venv</code></pre>
 <!-- ───────────────────────── Thermal ───────────────────────── -->
 <section id="thermal">
 <h2><img src="../icons/thermal_sim.png" alt="" width="28"> Simulation add-on</h2>
-<div class="note">This feature is optional. It is only available when <code>simplecad_simulation.py</code> is next to <code>SimpleCAD.py</code> (or bundled into the executable). It needs <code>scipy</code>. Without the file, the Thermal toolbar button and menu entries are not shown. The installed add-on version (currently 2.4, listed as Simulation) is shown under Help → About.</div>
+<div class="note">This feature is optional. It is only available when <code>simplecad_simulation.py</code> is next to <code>SimpleCAD.py</code> (or bundled into the executable). It needs <code>scipy</code>. Without the file, the Thermal toolbar button and menu entries are not shown. The installed add-on version (currently 2.16, listed as Simulation) is shown under Help → About.</div>
 <p>The Simulation add-on predicts the temperatures of parts and assemblies that produce heat, e.g. a power transistor on a heatsink, a PCB in a housing, or a 3-D-printed enclosure with an LED driver inside. You can answer questions like:</p>
 <ul>
   <li>How hot does the part get after a long time (<b>steady state</b>)?</li>
@@ -1422,6 +1425,266 @@ python build.py --platform linux --venv</code></pre>
 </ul>
 </section>
 
+<!-- ───────────────────────── CAM ───────────────────────── -->
+<section id="cam">
+<h2><img src="../icons/cam.png" alt="" width="28"> CAM add-on</h2>
+<div class="note">This feature is optional. It is only available when <code>simplecad_cam.py</code>, <code>simplecad_cam_paths.py</code> and <code>simplecad_cam_gcode.py</code> are next to <code>SimpleCAD.py</code> (or bundled into the executable). It needs no further packages. Without the files, the CAM toolbar button and menu entries are not shown; CAM jobs in a project are then kept unchanged. The installed version is shown under Help → About.</div>
+<p>The CAM add-on makes the program for a CNC milling machine out of a part: you say which stock the part is cut from, where the zero point is, which tools you have and what to mill. The add-on calculates the toolpaths, checks them and writes G-code for machines with a <b>GRBL 1.1</b> controller, the usual one of hobby routers. Typical jobs:</p>
+<ul>
+  <li>A front panel or a flat bracket cut out of a plate, held by <b>tabs</b> until the end</li>
+  <li><b>Pockets</b> for a lid, a bearing or electronics, also with islands that stay standing</li>
+  <li><b>Holes</b> drilled in a series, deep ones with pecking</li>
+  <li>A rough plate or a blank planed <b>flat</b> before the rest is milled</li>
+</ul>
+<p>This is 2.5-D milling: the tool cuts at fixed heights, from one side of the part. Open it with the <b>CAM</b> toolbar button (right of Simulation) or <b>File / Edit → CAM</b>. All values are metric: mm, mm/min and rpm (cutting speeds in m/min).</p>
+<div class="note"><b>A milling machine can injure you, and a wrong move breaks tools and workpieces.</b> The add-on checks the program against the part, the stock and the machine <i>as you entered them</i>. It does not know your clamps, the real size of your stock or where you set the zero point. Read <a href="#cam-safety">Before you press Start</a> and make a dry run above the stock with every new program.</div>
+
+<h3 id="cam-window">Window layout</h3>
+<p>The CAM window is a separate window like the Assembly window. The toolpaths are shown only here, not in the main window.</p>
+<div class="table-wrap"><table>
+<tr><th>Area</th><th>Content</th></tr>
+<tr><td><b>Job</b> (left)</td><td>The explorer of the job: part, stock, work origin, machine, and the operations in the order in which they run (<i>Up</i> and <i>Down</i> change it). The check box of an operation takes it out of the program. Each operation shows its state: not calculated, outdated, error, or its time. Below are the properties of the selected item.</td></tr>
+<tr><td><b>3-D view</b> (middle)</td><td>The part, the stock as a transparent box, the work origin as an axis cross, and the toolpaths: cuts in the colour of their operation, ramps and plunges in a colour of their own, rapid moves dashed. The spindle always stands upright; the <i>Isometric</i> view looks from the front of the machine, with X to the right (in the main window it looks from the other side). The slider <i>Moves</i> below shows the path up to one move and the tool standing there.</td></tr>
+<tr><td><b>Output</b> (right)</td><td>Two tabs. <b>G-code</b>: the finished program as text; a click on a line marks its move in the view. <b>Messages</b>: what the calculation and the checks found; a click selects the operation and marks the place.</td></tr>
+<tr><td>Bottom bar</td><td>Status text, run time, progress and Cancel while something is calculated.</td></tr>
+</table></div>
+
+<h4>Toolbar</h4>
+<div class="table-wrap"><table>
+<tr><th></th><th>Button</th><th>Function</th></tr>
+<tr><td><img class="ic" src="../icons/new_file.png" alt=""><img class="ic" src="../icons/save.png" alt=""></td><td>New / Save</td><td>Starts an empty job; Save keeps the job in the open project as an item <b>CAM 1</b>, <b>CAM 2</b> … of the Objects explorer</td></tr>
+<tr><td><img class="ic" src="../icons/import.png" alt=""><img class="ic" src="../icons/update_all.png" alt=""></td><td>Import ▾, Update</td><td>Parts of the open project, or a STEP, STL or OBJ file. Update reads parts and sketches again from their sources.</td></tr>
+<tr><td><img class="ic" src="../icons/undo.png" alt=""><img class="ic" src="../icons/redo.png" alt=""></td><td>Undo / Redo</td><td>Every change of the job. A value that is still being typed counts as soon as you use a button, a menu or a shortcut; <kbd>Esc</kbd> in a field takes it back. <kbd>Esc</kbd> does not close the window, <kbd>Ctrl</kbd>+<kbd>W</kbd> does.</td></tr>
+<tr><td><img class="ic" src="../icons/point.png" alt=""></td><td>Stock, Work origin</td><td>Select the stock or the work origin to set them</td></tr>
+<tr><td><img class="ic" src="../icons/select.png" alt=""></td><td>Pick faces / holes</td><td>Click faces and holes in the view for the selected operation or the next one (<kbd>Esc</kbd> ends)</td></tr>
+<tr><td><img class="ic" src="../icons/milling.png" alt=""><img class="ic" src="../icons/drilling.png" alt=""></td><td>Face, Profile, Pocket, Drill</td><td>Add an operation; it takes what is picked at the moment</td></tr>
+<tr><td></td><td>Generate (<kbd>F5</kbd>)</td><td>Calculates the toolpaths that are missing or outdated</td></tr>
+<tr><td></td><td>Check (<kbd>F6</kbd>)</td><td>Checks the whole program (see <a href="#cam-checks">Checks</a>)</td></tr>
+<tr><td><img class="ic" src="../icons/gcode.png" alt=""></td><td>Export G-code (<kbd>Ctrl</kbd>+<kbd>E</kbd>)</td><td>Calculates what is outdated, checks, and writes the <code>.nc</code> file or files</td></tr>
+<tr><td><img class="ic" src="../icons/settings2.png" alt=""></td><td>Tool library, Machine</td><td>Your tools with their cutting data; the machine and the kind of output</td></tr>
+</table></div>
+
+<h3 id="cam-steps">Step by step: the first part</h3>
+<p>Example: a plate of 60 × 40 × 8 mm with a pocket and four holes, milled out of a 10 mm aluminium sheet.</p>
+<ol class="steps">
+  <li><b>Import the part</b>: open its project, click <b>CAM</b>, then <i>Import → Parts of the open project</i>. The job appears as <i>CAM 1</i> in the Objects explorer.</li>
+  <li><b>Machine</b>: choose the profile nearest to your machine and, with <i>Edit machines</i>, correct the travel, the speed range of the spindle and the largest feed rates. This is needed once: the machine you chose last is the one every new job starts with.</li>
+  <li><b>Stock</b>: choose its material, which sets the speeds and feeds, and enter how much of it is around the part. For the 10 mm sheet: 2 mm above, 0 below, and at the sides at least the diameter of the tool plus 2 mm, better more, for the tabs and the clamps.</li>
+  <li><b>Work origin</b>: choose the point you will find with the tool on the machine, usually the front left corner on top of the stock.</li>
+  <li><b>Face</b>: removes the 2 mm above the part.</li>
+  <li><b>Pocket</b>: pick the floor of the pocket in the view and click Pocket. The walls and the depth come from the part.</li>
+  <li><b>Drill</b>: pick a hole, then <i>All of this size</i>. The tool should have the diameter of the holes.</li>
+  <li><b>Profile</b>: without a selection it follows the outline of the part. Put it last. It has 4 <b>tabs</b> to begin with, so the part does not come loose while the tool is still cutting.</li>
+  <li><b>Generate</b> (<kbd>F5</kbd>). Look at the paths, move the slider through each operation and read the messages.</li>
+  <li><b>Export G-code</b>. With the default setting you get one file for each tool, numbered in the order in which they run: <code>plate_1_T7.nc</code>, <code>plate_2_T18.nc</code>, <code>plate_3_T7.nc</code> (T is the number of the tool; a tool that is needed again later gets a further file).</li>
+  <li>Make a <b>dry run</b> (see <a href="#cam-safety">Before you press Start</a>), then mill the part.</li>
+</ol>
+<div class="tip">Order of the operations: first Face, then pockets and holes, last the outer Profile. The operations run from top to bottom; group those with the same tool to save tool changes.</div>
+
+<h3 id="cam-part">Part and jobs</h3>
+<ul>
+  <li>The job keeps a copy of the part. If you change the part in the main window, it is marked <b>outdated</b>; <i>Update</i> reads it again. Picked faces and holes are then found again by their place and size; what is gone is reported by its operation. When a picked face or a sketch contour lies somewhere else now or has a clearly different size (also because two sketches have exchanged their names), the status line names the operation: look whether it is still the place you meant. The export repeats this as a warning until you have confirmed it once and the files are written, or until you take that geometry out of the operation and choose it again. The same is said of an operation that cuts a sketch to a <a href="#cam-solid">depth of its own</a> when the part has moved below the sketch, its top is higher or lower (the depth counts from there), or its surface is another one at that place.</li>
+  <li>You can rename the part or a sketch in the main window: the job follows the new name and shows it. The name is all it knows its sources by, so give the parts and the sketches of a project different names. When a new name is in use twice, the job stays with its own copy and the status line says so; it never changes over to the other object.</li>
+  <li>A project can hold several jobs, e.g. one for each side of a part. Double-click a CAM item in the Objects explorer to open it, or right-click → Edit, Rename, Delete. Deleting the item whose job is open closes the CAM window; Undo brings the item back.</li>
+  <li>Changes in the CAM window are part of the project. The window shows <code>*</code> while they are not in it yet: <i>Save</i> in the CAM window puts them into the project, and <b>File → Save</b> does so too and writes the project file. Before New, Open or the end of the program discards them, you are asked.</li>
+  <li>Toolpaths are not saved. Press <kbd>F5</kbd> after opening a job.</li>
+</ul>
+
+<h3 id="cam-setup">Stock and setup</h3>
+<div class="table-wrap"><table>
+<tr><th>Setting</th><th>Meaning</th><th>Default</th></tr>
+<tr><td>Side on top</td><td>The side of the part that looks to the spindle: +Z, −Z, +X, −X, +Y or −Y</td><td>+Z</td></tr>
+<tr><td>Turned by</td><td>Turns the part about the spindle axis, e.g. to put its long side along X: 0, 90, 180 or 270°</td><td>0°</td></tr>
+<tr><td>Material</td><td>Selects the cutting data of the tools</td><td>Aluminium</td></tr>
+<tr><td>Left, right, front, back, below, above</td><td>The material around the part on each side. The stock is always a box.</td><td>10 mm at the sides, 0 below, 1 mm above</td></tr>
+<tr><td>Clearance</td><td>Height above the stock at which the tool travels <i>between</i> operations and at the start and the end of a program</td><td>10 mm</td></tr>
+<tr><td>Retract</td><td>Height above the stock for all rapid moves <i>inside</i> an operation, from hole to hole or pocket to pocket. <b>No clamp or screw higher than this may stand where the tool passes.</b> Enter a larger value if one does.</td><td>2 mm</td></tr>
+</table></div>
+<p><b>Above</b> is 1 mm to begin with, for a Face operation that makes the top flat. If your material is as thick as the part, set it to 0: otherwise the program believes that the top of the part lies 1 mm below the surface, and everything gets 1 mm too deep. If the material really is thicker and no Face operation takes it down, the part stays thicker than drawn. A message warns of both, and the message after the export names the size of the stock the program was made for.</p>
+<p>At the <b>sides</b> the slot around the part needs room, and behind it a frame that holds the tabs: at least the diameter of the tool plus 2 mm.</p>
+<p>Turning the part over takes picked holes and a picked zero point along. Holes that stand across the spindle for a while are kept, and are right again when their side is back on top. An operation that cuts a sketch to a <a href="#cam-solid">depth of its own</a> would do that on any side: the status line names it when another side comes to the top, and the export asks once more, with the side it now cuts into. Untick what does not belong to this side.</p>
+<p>Measure the stock and enter its real size: the paths and the check for collisions depend on it. If the real stock is thicker than entered and the zero point is on the table, the first cut gets deeper by the difference and rapid moves come closer to the material; with the zero point on top, the tool does not get through at the bottom.</p>
+<p>A part that has to be milled from two sides needs two jobs. Make the second one with the other side on top and a stock that fits what is left after the first one. The add-on does not know what the first job has removed.</p>
+
+<h3 id="cam-origin">Work origin</h3>
+<p>The work origin is X0 Y0 Z0 of the program. On the machine you move the tool to the same point of the real stock and set it as zero in your sender program.</p>
+<ul>
+  <li><b>X</b>: left, centre or right; <b>Y</b>: front, centre or back; <b>Z</b>: top or bottom <b>of the stock</b>. Or click a corner, the middle of an edge or a hole with <i>Pick a point</i>.</li>
+  <li><b>Top of the stock</b> is easy to touch with the tool. Choose <b>bottom</b> (the table) when the thickness of the stock varies and the depth above the table has to be right; the zero is then set on the table, and it stays reachable after the top was milled away.</li>
+  <li><b>Offset</b>: G54 to G59, the memory of the controller in which the zero is stored. Leave G54 unless you use several.</li>
+  <li>Moving the origin does not change the toolpaths, only the numbers in the G-code.</li>
+</ul>
+<div class="tip">With several tools and <b>Z on top of the stock</b>, a Face operation removes the surface on which you would touch the next tool. Either use the bottom, or touch the new surface and enter its height as Z instead of 0: after 2 mm were taken off, that is Z −2. Every file says at its start at which Z the top of the material is (with <i>Comments in the G-code</i> switched off only when the surface was milled), the message after the export lists the files that begin on a milled surface, and in one file with pauses the comment before each stop names the height.</div>
+
+<h3 id="cam-tools">Tools and cutting data</h3>
+<p>The <b>tool library</b> holds flat end mills and drills. It comes with common sizes; correct the lengths to those of your tools and add your own. The library belongs to your SimpleCAD, not to the project (file <code>cam_library.json</code>, with Import and Export). Each job keeps a copy of the tools and the machine it uses, so it opens the same on another computer.</p>
+<div class="table-wrap"><table>
+<tr><th>Value</th><th>Meaning</th></tr>
+<tr><td>Number, name</td><td>Shown in the G-code comments and at a tool change. The diameter always stands beside the name. A name that was made by the program follows the diameter, your own name stays.</td></tr>
+<tr><td>Diameter</td><td>The cutting diameter. Measure it: worn or cheap tools are often a few hundredths smaller.</td></tr>
+<tr><td>Flutes</td><td>Number of cutting edges; the feed is proportional to it</td></tr>
+<tr><td>Flute length</td><td>Length of the cutting edges. No pass is deeper than that.</td></tr>
+<tr><td>Stick-out</td><td>How far the tool reaches out of the collet. Deeper cuts are refused, because the collet would hit the stock.</td></tr>
+<tr><td>Tip angle (drill)</td><td>118° for common twist drills. Through holes are drilled deeper by the length of the tip.</td></tr>
+<tr><td>Cuts over the centre (end mill)</td><td>Whether the end mill can plunge straight down. If not, it always enters by a ramp or a helix.</td></tr>
+<tr><td>Ramp angle (end mill)</td><td>The slope at which it enters the material (3°)</td></tr>
+<tr><td>Cutting data</td><td>For each material the cutting speed v<sub>c</sub> in m/min and the feed per tooth f<sub>z</sub> in mm. The supplied values follow the diameter until you change them.</td></tr>
+</table></div>
+<p>An operation calculates its <b>speed</b> and <b>feed</b> from these values unless you enter your own:</p>
+<pre><code>speed (rpm)     = 1000 · vc / (π · diameter)
+feed (mm/min)   = speed · flutes · fz</code></pre>
+<p>Example: 6 mm end mill, 2 flutes, v<sub>c</sub> 150 m/min and f<sub>z</sub> 0.03 mm: 7958 rpm and 477 mm/min. The result is limited to what the machine profile allows, and a message says so. If a spindle cannot turn as slowly as the tool wants, its slowest speed and the feed that belongs to it are used; a message appears when that is much too fast for the tool.</p>
+<div class="tip">The supplied values are starting points for light machines. Begin carefully: listen to the cut, and use the feed override of your sender. The first cut of a slot or a pocket is as wide as the tool. In aluminium and brass a light router then takes about 0.05 to 0.1 × the diameter in one pass, in steel less still, while the automatic <b>Step down</b> of 0.5 × the diameter suits wood and plastics. A new operation in a metal therefore starts with a smaller step down (0.48 mm for a 6 mm tool in aluminium), and a message warns when a pass is deep for the material. As long as you have not changed it, this value follows the tool: when you choose another tool, and when you change the diameter of the tool in the library and take that into the job. A stiff machine takes more. For small machines a tool of 3 mm is often better in metal, as far as its flutes are long enough.</div>
+<h4>Machine</h4>
+<p>The machine profile holds the travel in X, Y and Z, the speed range of the spindle, the largest feed and plunge rates, the rapid rates, the acceleration and the time the spindle needs to reach its speed. Travel and limits are used by the checks, the rates and the acceleration for the run time. In GRBL you find them as <code>$130</code>–<code>$132</code> (travel), <code>$110</code>–<code>$112</code> (largest rates), <code>$120</code>–<code>$122</code> (acceleration) and <code>$30</code> / <code>$31</code> (largest and smallest spindle speed).</p>
+<p>The program tells the spindle its speed in rpm. The controller only sets the right speed if <code>$30</code> is the real top speed of your spindle. On a router with a dial, set the speed by hand and enter it in the operations, so the feed fits.</p>
+
+<h3 id="cam-operations">Operations</h3>
+<p>Select an operation in the explorer to see its settings. A change marks its toolpath as outdated; <kbd>F5</kbd> calculates it again. To choose the geometry, press <b>Pick faces / holes</b> and click in the view: a click adds, a second click on the same place takes it out. The wall of a round hole counts as the hole. <b>From a sketch</b> lists the sketches of the project; a sketch has to be parallel to the table. The list shows what is picked, <i>Remove</i> takes the marked lines out.</p>
+<h4>Settings of all operations</h4>
+<div class="table-wrap"><table>
+<tr><th>Setting</th><th>Meaning</th></tr>
+<tr><td>Tool</td><td>Tools of the job and of the library. A suitable one is proposed.</td></tr>
+<tr><td>Spindle, Feed, Feed down</td><td>Automatic (0) from tool and material, or your own value. <i>Feed down</i> is used straight down.</td></tr>
+<tr><td>Starts at</td><td>Where the material begins. Automatic: at the top of the part when a Face operation comes before, else at the top of the stock. <i>Top of the part</i> does the same, but warns when stock is still above the part: that is always cut in steps as well, never in one go.</td></tr>
+<tr><td>Step down</td><td>Depth of one pass (not for Drill). Automatic is half the diameter, never more than the flute length; in metals a smaller value is proposed (see <a href="#cam-tools">Tools and cutting data</a>). The total depth is divided into equal steps.</td></tr>
+</table></div>
+
+<h4 id="cam-solid">Cutting a sketch into the solid part</h4>
+<p>Normally the add-on never cuts into the part: what is to be milled has to be missing in the model. There is one exception. When the geometry is a <b>sketch</b> and you enter a <b>depth of your own</b>, the operation cuts exactly this, also where the part is solid: a sunk field for a label, a hole that is not in the model, a piece cut out of a plate.</p>
+<ul>
+  <li><b>Pocket</b>: the area of the sketch contour, without the contours inside it, down to the depth. It may lie partly over a pocket the part has already.</li>
+  <li><b>Drill</b>: a hole of the size of the drill at every circle and point.</li>
+  <li><b>Profile</b>: a slot as wide as the tool (plus <i>Finish pass</i>) on the chosen side of the contour. When several contours are chosen one by one, what one of them leaves standing also stops the cuts along the others: where the tool does not fit between two of them, that stretch is left out and a message names them. If nothing of a contour can be cut for this reason, that is an error.</li>
+</ul>
+<p>The depth counts from the top of the part. A <b>warning</b> says how deep the operation cuts into the solid part, which sketch asks for it and from which side, and the export wants it confirmed. Look at the toolpath first: in the 3-D view the lines of such an operation, the outline of what it may take away and the tool are drawn <b>through the part</b>, thinner and with a dark rim, as the part shows nothing of the cut. Everything else stays protected: a cut that leaves this area sideways or goes deeper is an error, and so is another operation that cuts into solid material without a sketch and a depth of its own. With an automatic depth (<i>Floor of the pocket</i>, <i>Through the part</i>, <i>As deep as the hole</i>) there is nothing in a solid place that gives the depth, and a message asks you to choose <i>Depth</i>. For a contour cut <i>on the line</i> one stretch with solid part on both sides of the line is enough for that. The model itself does not change: if the part is to show the pocket, cut it into the part in the main window.</p>
+
+<h4 id="cam-face"><img src="../icons/milling.png" alt="" width="20"> Face</h4>
+<p>Planes the top of the stock down to the top of the part, or to a <b>depth</b> of your own. It needs no geometry. If the stock has nothing above the part, there is nothing to do and the operation says so.</p>
+<ul>
+  <li><b>Step over</b>: distance between two lanes in percent of the diameter (70 %).</li>
+  <li><b>Direction</b>: along X or along Y.</li>
+  <li><b>Pattern</b>: <i>back and forth</i> cuts in both directions; <i>one way</i> lifts and returns, which takes longer but gives a more even surface.</li>
+</ul>
+
+<h4 id="cam-profile"><img src="../icons/milling.png" alt="" width="20"> Profile</h4>
+<p>Follows a contour: the outline of the whole part (when nothing is chosen), the edges of a face, a hole or a sketch.</p>
+<div class="table-wrap"><table>
+<tr><th>Setting</th><th>Meaning</th></tr>
+<tr><td>Ends at, Depth</td><td><i>Through the part</i>, or at a depth measured from the top of the part. With a sketch and a depth the contour is also cut where the part is solid, see <a href="#cam-solid">above</a>.</td></tr>
+<tr><td>Deeper by</td><td>How far the tool goes below the part when it cuts through (0.2 mm), so no thin skin remains. Put a sacrificial board under the stock.</td></tr>
+<tr><td>Side</td><td><i>Outside</i> leaves what is inside the contour standing (cutting out a part), <i>inside</i> makes an opening, <i>on the line</i> puts the centre of the tool on it: along an edge of the part it cuts into the part by up to its radius, which is a warning. With a face, its holes get the opposite side of its outer edge.</td></tr>
+<tr><td>Direction</td><td><i>Climb</i> gives the cleaner wall and is the default. <i>Conventional</i> is safer on machines with much play in their drives.</td></tr>
+<tr><td>Finish pass</td><td>Leaves this much on the wall and takes it off in a last pass. 0.1 to 0.2 mm gives an even wall.</td></tr>
+<tr><td>Leave on wall</td><td>Material that stays on the wall, e.g. to sand it or as an allowance for a fit</td></tr>
+<tr><td>Goes down</td><td><i>On a ramp</i> along the contour, or <i>straight</i> (only for tools that cut over the centre)</td></tr>
+<tr><td>Lead-in radius</td><td>The arc on which the tool comes to the wall and leaves it, so it makes no mark there</td></tr>
+<tr><td>Holding tabs</td><td>Number, width and height of the bridges that hold the part in the stock; the height counts from the bottom of the cut, but not from below the stock. Their finished width is at least the one you enter. The tool rises over them in every pass that is deep enough. They are placed only where they hold on to something: where stock is left behind the cut and no other cut of the operation takes it away. If there are fewer such places than tabs, a message says so; if there is none, it is an error that names the stock you need. If another operation of the job cuts into a tab, so that it ends lower or narrower than you asked for, a warning names that operation and says what is left of the weakest tab.</td></tr>
+</table></div>
+<div class="tip"><b>Tabs</b>: a new Profile around the outside has 4. Tabs 5 to 8 mm wide and 1 to 1.5 mm high suit plates of wood and plastic; aluminium needs less. Without tabs (or another hold such as double-sided tape) the part comes loose in the last pass, jams and can be thrown out; the program warns of every cut that sets the part free without tabs. Cut the tabs afterwards with a knife or a saw and file them flat.</div>
+
+<h4 id="cam-pocket"><img src="../icons/milling.png" alt="" width="20"> Pocket</h4>
+<p>Clears an area down to a floor. Pick the <b>floor</b> of the pocket: the walls, the islands and the depth come from the part, and sides that are open are cut over the edge. A sketch contour (contours inside it stay as islands) or a hole can be used too; a hole larger than any drill is milled this way. A sketch contour goes down to the floor the part has inside it, or to a <i>Depth</i> of your own, then <a href="#cam-solid">also where the part is solid</a>.</p>
+<div class="table-wrap"><table>
+<tr><th>Setting</th><th>Meaning</th></tr>
+<tr><td>Ends at, Depth, Deeper by</td><td><i>Floor of the pocket</i>, or a depth of your own, as for Profile</td></tr>
+<tr><td>Pattern</td><td><i>Along the wall</i> follows the walls in rings, <i>back and forth</i> cuts straight lanes and then goes along the walls</td></tr>
+<tr><td>Step over</td><td>Distance between two lanes in percent of the diameter (45 %)</td></tr>
+<tr><td>Finish pass</td><td>Left on the walls and taken off in a last pass (0.2 mm)</td></tr>
+<tr><td>Leave on wall, Leave on floor</td><td>Material that stays there</td></tr>
+<tr><td>Goes down</td><td><i>On a helix</i>; where there is no room for it, a ramp is used. Straight down only with a tool that cuts over the centre. If none of them is possible, this area is left out with an error message.</td></tr>
+<tr><td>Direction</td><td>As for Profile</td></tr>
+</table></div>
+<p>A round tool cannot cut a sharp inside corner. If material remains that the tool does not reach, a message says so. Give inside corners a radius that is a little larger than that of the tool, or clear them with a second operation and a smaller tool.</p>
+
+<h4 id="cam-drill"><img src="../icons/drilling.png" alt="" width="20"> Drill</h4>
+<p>Drills the picked holes, or the circles and single points of a sketch. <i>All of this size</i> and <i>All holes</i> save clicking. The holes are visited on a short way. The first hole chooses the drill: the one of the same size, or the next smaller one of the library. If the size differs, a message tells you, and the hole gets the size of the drill; a drill that is too large cuts into the part and is an error. In a blind hole the tip stops at the floor, so the cylindrical part ends higher by the length of the tip (about 0.3 × the diameter).</p>
+<ul>
+  <li><b>Drilling</b>: <i>in one go</i>; <i>pull out fully</i> comes out of the hole after each step to clear the chips, needed in metal for holes deeper than about 3 × the diameter, in wood and plastics from about 5 ×, and a message says so; <i>break the chip</i> only lifts a little, for materials with long chips.</li>
+  <li><b>Step</b>: depth of one step, automatic 1 × the diameter. <b>Wait below</b>: a pause at the bottom in seconds.</li>
+  <li><b>Break-through</b>: through holes go this much (0.5 mm) plus the length of the drill's tip below the part. Mind the table: use a sacrificial board.</li>
+  <li><b>Sketch points</b>: circles and points of a sketch are drilled as deep as the hole the part has there; where it has none, choose <i>Depth</i> and enter it (from the top of the part to the tip of the drill). The hole is then drilled into the solid part, with a <a href="#cam-solid">warning</a> that has to be confirmed. The depth is also used where a circle is drawn larger than the hole of the part, to open that hole.</li>
+</ul>
+<p>GRBL has no drilling cycles (G81, G83), so the moves are written out one by one.</p>
+
+<h3 id="cam-checks">Checks</h3>
+<p>Before a file is written, the program is read again line by line, as the controller will read it, and compared with the toolpaths. Then the milling is simulated on the stock. <b>Errors</b> block the output until they are solved, <b>warnings</b> have to be confirmed. A click on a message shows the place.</p>
+<div class="table-wrap"><table>
+<tr><th>Error: no file is written</th><th>What to do</th></tr>
+<tr><td>Rapid move through the stock</td><td>Check the stock size and the order of the operations</td></tr>
+<tr><td>A pass takes much more material than the step down</td><td>An operation starts below the real surface, or a level is missing. Put a Face operation before it, or generate again.</td></tr>
+<tr><td>The tabs hold nothing, or the part is loose at the end</td><td>Make the stock larger at the sides, leave more room between parts, or use more or higher tabs. If the part is held in another way, set the tabs to 0.</td></tr>
+<tr><td>The mesh of the part has gaps</td><td>Common in STL files of other programs. Where a face is missing the part counts as empty and the tool could cut into it. Close the gaps in the program the part comes from, or use a STEP file, import the part again and press Update.</td></tr>
+<tr><td>Two different sketches of the job have one name</td><td>Rename them in the project and choose them again</td></tr>
+<tr><td>The tool cuts into the part</td><td>Check side, depth and tool of the operation. This also covers an operation that cuts into another region of the part, and one that leaves the area a <a href="#cam-solid">sketch</a> allows.</td></tr>
+<tr><td>The part is solid at the sketch, the depth is not known</td><td>Choose <i>Depth</i> and enter how deep to cut, or cut the pocket or hole into the part in the main window and press Update</td></tr>
+<tr><td>Larger than the travel of the machine</td><td>Turn the part, use a lower clearance height, or correct the machine profile</td></tr>
+<tr><td>Deeper than the flutes, or than the tool sticks out</td><td>Use a longer tool, or correct its lengths in the library</td></tr>
+<tr><td>Feed or speed missing</td><td>Add cutting data for the material or enter values in the operation</td></tr>
+<tr><td>Toolpath missing, outdated or not possible</td><td>Generate again and read the message of the operation; switch an operation off that you do not need</td></tr>
+<tr><td>Straight plunge with a tool that does not cut at the centre</td><td>Let it go down on a ramp or a helix, or use another tool</td></tr>
+</table></div>
+<div class="table-wrap"><table>
+<tr><th>Warning: you decide</th><th>Meaning</th></tr>
+<tr><td>Feed or speed limited by the machine</td><td>The cutting data asks for more than the machine profile allows; the values were lowered</td></tr>
+<tr><td>Speed below the smallest one of the spindle</td><td>With your own value: the spindle would stand still or have no force. With automatic: its slowest speed is used, and that is more than 1.5 × what the tool stands. Use a smaller tool, or mill the hole.</td></tr>
+<tr><td>Cuts into the solid part where a sketch says so</td><td>Not in the model, but asked for by a sketch and your depth: compare the depth, the name of the sketch and the side, and look at the toolpath, which is drawn through the part</td></tr>
+<tr><td>The cut along one contour would go into what another one leaves standing</td><td>Several contours in one Profile, closer to each other than the tool is wide: the stretch between them is left out. Take a smaller tool, or draw the contours farther apart.</td></tr>
+<tr><td>The slot beside a contour goes into what another operation leaves standing</td><td>A Profile that cuts into the solid part takes away the wall beside a contour or a pocket of another operation. This is <b>not</b> left out: take a smaller tool, change the sketch, or choose both contours in one Profile.</td></tr>
+<tr><td>Holding tabs end lower or narrower than asked for</td><td>Another operation of the job cuts into them. Move or shorten that operation, or make the tabs higher; what is left must hold the part.</td></tr>
+<tr><td>A sketch contour or a picked face is not what it was before Update</td><td>It lies somewhere else or has another size. Look at the toolpath: is it still the place you mean?</td></tr>
+<tr><td>The part does not lie below the sketch as it did before Update</td><td>The operation cuts to its own depth into whatever is there now. Is it still the right place, and the right depth?</td></tr>
+<tr><td>The part was turned over</td><td>An operation with a sketch and its own depth now cuts into another side of the part. Untick it if it belongs to the other side.</td></tr>
+<tr><td>The part is cut free without tabs</td><td>Tape, screws or a vacuum have to hold it</td></tr>
+<tr><td>Stock stays on top of the part</td><td>Add a Face operation, or set <i>Above</i> to 0 when your material is as thick as the part</td></tr>
+<tr><td>A deep hole in one go</td><td>Set <i>Drilling</i> to <i>pull out fully</i></td></tr>
+<tr><td>No time for the spindle to run up</td><td>The profile of the machine has a spin-up of 0 s, and GRBL does not wait by itself</td></tr>
+<tr><td>Cuts below the stock</td><td>More than 0.5 mm into what lies under the stock. Is a sacrificial board there?</td></tr>
+<tr><td>Rest material</td><td>The tool does not reach every corner</td></tr>
+<tr><td>One pass is deep for the material, a tool number is used twice</td><td>Hints of the add-on: set <i>Step down</i>, or give each tool its own number</td></tr>
+<tr><td>Part changed</td><td>The part was edited after it was imported: update it</td></tr>
+<tr><td>Work origin outside the stock</td><td>Possible, but is it meant?</td></tr>
+</table></div>
+<p>The <b>run time</b> takes the acceleration, the start of the spindle and the pauses into account. The real time depends on the settings of the controller; the time for changing tools is not included.</p>
+
+<h3 id="cam-output">G-code for GRBL</h3>
+<p>The files have the extension <code>.nc</code> and work with the usual sender programs. They begin with comments that name the tool, the size of the stock, the place of the zero point and the height of the top of the material when the file starts: compare them with what is on your machine. If a file of that name exists you are asked, and files of an earlier export that no longer belong to the job are listed: delete them, so you do not run one by mistake. The files get their names only when all of them could be written; if that fails, the message says which ones are old. Only commands GRBL 1.1 knows are used, always in millimetres (G21), and arcs are written as arcs.</p>
+<h4>Several tools: one file per tool, or a pause</h4>
+<div class="table-wrap"><table>
+<tr><th>Machine → Tool change</th><th>What happens</th><th>Use it when</th></tr>
+<tr><td><b>One file per tool</b> (default)</td><td>Each file is a complete program. After a file has ended, change the tool, <b>set only Z to zero again, at the same height as for the first tool</b>, and start the next file. X and Y stay as they are.</td><td>Always, unless your sender helps with tool changes. A new file begins at every change of the tool.</td></tr>
+<tr><td><b>One file with pauses</b> (M0)</td><td>The spindle stops at the clearance height (or at a place of your choice), and the program waits until you continue. Then the tool goes up to the clearance height first, and only there the spindle starts.</td><td>Your sender measures the new tool itself, or your tools have fixed stops and all stick out equally far</td></tr>
+</table></div>
+<p>Why this matters: a new tool sticks out by a different length, so Z has to be set again. While GRBL waits in an M0 pause it does <b>not</b> accept jogging, so you cannot move the tool down to touch the stock. If you simply continue, the new tool runs too high, or too deep into the part. Between two files the machine is idle and can be moved freely.</p>
+<ul>
+  <li><b>Z zero is at the same height for every tool</b>, the point named in the file, on the page <i>Machine</i> and in the message after the export: the top of the raw stock before any milling, the underside of the stock, or the height of the set point. If it is the top of the stock and a Face operation has removed that surface, setting Z to 0 on the new surface makes everything too deep by the amount taken off: see the tip under <a href="#cam-origin">Work origin</a>.</li>
+  <li>Do not switch the controller off between the files and do not reset it while it moves: it then no longer knows its position, and X and Y have to be set again too.</li>
+  <li>If you use a work offset other than G54, choose it again in the sender before you set Z: at the end of a program GRBL goes back to G54.</li>
+</ul>
+
+<h3 id="cam-safety">Before you press Start</h3>
+<ol class="steps">
+  <li><b>Hold the stock firmly</b>, on a sacrificial board if a cut goes through. Keep clamps and screws outside of the toolpaths. Inside an operation the tool travels only 2 mm (<i>Retract</i>) above the stock from place to place: nothing higher may stand on its way, or enter a larger value. The add-on does not know the clamps.</li>
+  <li><b>Compare</b> the comments at the top of the file with the machine: tool, stock size, zero point.</li>
+  <li><b>Set the zero point</b> with the tool that is mentioned in the file, X and Y with the diameter of the tool in mind. Then lift the tool above the clearance height and leave it over a free place: the first move goes to the clearance height straight from where the tool stands.</li>
+  <li><b>Dry run above the stock</b>: set Z zero higher than the stock by more than the deepest cut (for a cut of 8 mm e.g. 15 mm above the stock) and run the program. The tool has to stay in the air all the time, move over the right places and miss every clamp. Check that the Z axis has enough travel for this. Then set Z zero correctly.</li>
+  <li><b>Start slowly</b>: reduce the rapid and feed overrides for the first moves and keep a hand on the emergency stop. Turn the overrides up when the first cut is right.</li>
+  <li><b>Wear eye protection</b>, no gloves or loose sleeves near the spindle, and extract the dust. Never reach near a turning tool, and do not leave the machine alone while it is cutting.</li>
+</ol>
+<div class="note">The add-on writes programs for a spindle. If your controller was used with a laser before, switch laser mode off (<code>$32=0</code>): in this mode GRBL does not wait for the spindle when its speed changes.</div>
+
+<h3 id="cam-limits">Limits of this version</h3>
+<ul>
+  <li>Milling from one side at fixed heights (2.5-D). Slanted and freely curved surfaces are not machined; what they leave standing stays.</li>
+  <li>Flat end mills and drills only. There is no chamfering, engraving or thread milling.</li>
+  <li>One setup for each job. What an earlier job has removed is not known to the next one.</li>
+  <li>The stock is a box. Clamps, vices and the holder are not modelled; the holder is only covered by the stick-out length.</li>
+  <li>The check for gouges works on a grid and with a tolerance of 0.05 mm. It finds mistakes in the setup, not deviations of the machine: play, a bending tool, or lost steps.</li>
+  <li>Round walls are as round as the mesh of the part. Holes and arcs of the part are recognised and milled as true arcs where possible.</li>
+  <li>Only GRBL 1.1. Other controllers may read the files, but this has not been checked.</li>
+</ul>
+</section>
+
 <!-- ───────────────────────── Shortcuts ───────────────────────── -->
 <section id="shortcuts">
 <h2>Keyboard &amp; mouse reference</h2>
@@ -1444,6 +1707,7 @@ python build.py --platform linux --venv</code></pre>
 <tr><td>Drawing: finish</td><td><kbd>Ctrl</kbd>+<kbd>Enter</kbd></td></tr>
 <tr><td>Drawing: fit sheet</td><td><kbd>Home</kbd></td></tr>
 <tr><td>Assembly: close window</td><td><kbd>Ctrl</kbd>+<kbd>W</kbd></td></tr>
+<tr><td>CAM: generate toolpaths / check / export G-code</td><td><kbd>F5</kbd> / <kbd>F6</kbd> / <kbd>Ctrl</kbd>+<kbd>E</kbd></td></tr>
 </table></div>
 <p>New Sketch, Extrude, Measure, Edit Selected and Deselect have no default shortcut.</p>
 </section>
@@ -1454,7 +1718,8 @@ python build.py --platform linux --venv</code></pre>
 <ul>
   <li><b>Edit → Settings</b>: <i>Shortcuts</i> tab, and <i>Debug</i> tab (show frame rate, write the debug output file <code>simplecad_debug.txt</code>).</li>
   <li>Errors (uncaught exceptions, native crash tracebacks, Qt critical messages) are written to <code>simplecad_error.txt</code>, next to the script or in the temp folder. Uncaught exceptions do not end the program.</li>
-  <li>When you close the program it asks, in this order: cancel the open sketch → save the assembly → save the project.</li>
+  <li>When you close the program it asks, in this order: cancel the open sketch → save the assembly → save the simulation study → save the CAM job → save the project.</li>
+  <li>The CAM tool library and the machine profiles are edited in the CAM window, not under Edit → Settings. They are kept in <code>cam_library.json</code> next to <code>SimpleCAD.py</code>; the built program keeps them in the folder <code>.simplecad</code> of your user folder.</li>
 </ul>
 </section>
 
@@ -1463,13 +1728,15 @@ python build.py --platform linux --venv</code></pre>
 <h2>File formats</h2>
 <table>
 <tr><th>Extension</th><th>Content</th></tr>
-<tr><td><code>.obj</code></td><td>SimpleCAD project: JSON with every explorer object, including sketch geometry and constraints. Solids are rebuilt on load. Embedded drawings and assemblies are included. <i>(Not a Wavefront OBJ.)</i></td></tr>
+<tr><td><code>.obj</code></td><td>SimpleCAD project: JSON with every explorer object, including sketch geometry and constraints. Solids are rebuilt on load. Embedded drawings, assemblies, simulation studies and CAM jobs are included. A project with a CAM job cannot be opened by SimpleCAD versions from before the CAM add-on. <i>(Not a Wavefront OBJ.)</i></td></tr>
 <tr><td><code>.asby</code></td><td>Stand-alone assembly (with its motion studies)</td></tr>
 <tr><td><code>.thml</code></td><td>Simulation study, Thermal or Structural (add-on)</td></tr>
 <tr><td><code>.step</code> / <code>.stl</code></td><td>Import and export of 3-D geometry</td></tr>
 <tr><td><code>.svg</code> / <code>.dxf</code></td><td>Sketch import, drawing import and drawing export</td></tr>
 <tr><td><code>.kicad_pcb</code>, Gerber / Excellon, <code>.gbrjob</code></td><td>PCB import in the Simulation add-on</td></tr>
 <tr><td><code>thermal_materials.json</code></td><td>Your own materials, with thermal and mechanical data (Simulation add-on)</td></tr>
+<tr><td><code>.nc</code></td><td>G-code for GRBL 1.1, plain text (CAM add-on, export only)</td></tr>
+<tr><td><code>cam_library.json</code></td><td>Your tools with their cutting data and your machine profiles (CAM add-on). Import and export in the tool library use the same format.</td></tr>
 <tr><td><code>.pdf</code></td><td>Technical drawing export, thermal report</td></tr>
 <tr><td><code>.settings</code></td><td>User settings (shortcuts, recent files …)</td></tr>
 </table>
@@ -1480,6 +1747,9 @@ python build.py --platform linux --venv</code></pre>
 <h2>Developer notes</h2>
 <ul>
   <li>The application is a single module, <code>SimpleCAD.py</code>. Add-ons are loaded with <code>load_addon()</code> through importlib (e.g. <code>simplecad_simulation.py</code>, which loads <code>simplecad_structural.py</code> for Structural studies, and <code>simplecad_motion.py</code>, which attaches its Motion mode to the Assembly window through <code>attach(dialog)</code>).</li>
+  <li>The CAM add-on has three modules: <code>simplecad_cam_paths.py</code> (geometry of the part and toolpaths) and <code>simplecad_cam_gcode.py</code> (GRBL output, an interpreter that reads it back, stock simulation, checks) know nothing of each other or of any window; <code>simplecad_cam.py</code> holds the job data, the library and the window. A toolpath is a list of plain moves in setup coordinates (the spindle is +Z), independent of the controller; only the output class knows the work origin, so another controller needs only another class. A toolpath that goes into the solid part because a sketch and a depth of the user say so carries that region in <code>allowed</code>, made from the sketch and never from the path; the checks take it out of the part for this one operation. What a contour leaves standing goes along as a narrow strip in <code>keeps</code>, for the check whether another operation cuts into it. 2-D offsets and booleans use <code>manifold3d.CrossSection</code>.</li>
+  <li>A CAM job is an entry <code>{type: "cam", name, uid, cam_data}</code> and is saved under the key <code>cam</code>. The <code>uid</code> ties the open window to its entry across undo and renaming. The main window calls <code>job_new</code>, <code>job_from_data</code>, <code>job_to_data</code>, <code>job_state</code>, <code>state_key</code> and <code>open_window</code> of the add-on, and never looks into toolpaths, which are not saved. <code>cam_data</code> is replaced as a whole, because its text is cached for undo (<code>_project_state</code>).</li>
+  <li>The tests <code>tests/test_cam_*.py</code> cover the CAM add-on: toolpaths, G-code and checks, the window, and the jobs in the project.</li>
   <li><code>state["objects"]</code> is a flat list of entry dicts <code>{type, name, parent, visible, …}</code>. An extrusion's parent is its sketch. A sketch's parent is the extrusion it was drawn on, or <code>None</code>. Call <code>_rebuild_tree()</code> after every change.</li>
   <li>Tree items store <code>id(entry)</code> rather than the dict itself, because PyQt5 copies dicts through QVariant.</li>
   <li><code>Sketch.frame = (origin, u, v, w)</code>: the sketch axes in 3-D and the extrusion direction.</li>

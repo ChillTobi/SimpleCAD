@@ -7,6 +7,7 @@ force on a part comes out with the right sign and size.
 
 Run from the repository folder:   python -m unittest tests.test_rotors -v   (about 3 minutes)
 """
+import json
 import math
 import os
 import sys
@@ -165,6 +166,12 @@ def study_with(objects, rotation=(0, 90, 0)):
     return study
 
 
+def saved_and_loaded(study):
+    """The study as it comes back from a .thermal file or the project."""
+    return sim.study_from_data(json.loads(json.dumps(sim.study_to_data(study),
+                                                     default=sim.cad._json_default)))
+
+
 class ActuatorDisk(unittest.TestCase):
     def test_disc_follows_the_rotor(self):
         objects = [rotor_object(SMALL_FAN)]
@@ -183,6 +190,42 @@ class ActuatorDisk(unittest.TestCase):
         _changed, messages = sim.study_rotor_discs(study, objects)
         self.assertFalse(any(c.get("rotor_disc_of") for c in study["components"]))
         self.assertTrue(any("removed" in m for m in messages))
+
+    def test_disc_is_still_the_rotors_after_loading(self):
+        objects = [rotor_object(SMALL_FAN)]
+        study = study_with(objects)
+        sim.study_rotor_discs(study, objects)
+        study = saved_and_loaded(study)
+        # the loaded disc is updated, no second one is put on top of it
+        sim.study_rotor_discs(study, objects)
+        self.assertEqual([c["name"] for c in study["components"]], ["Fan 1 rotor", "Fan 1 rotor disc"])
+        self.assertEqual(study["components"][1]["rotor_disc_of"], "Fan 1 rotor")
+        # and it still goes with its rotor
+        del study["components"][0]
+        sim.study_rotor_discs(study, objects)
+        self.assertEqual(study["components"], [])
+
+    def test_discs_left_by_an_earlier_version(self):
+        """A study loaded by a version that forgot whose disc a disc is got one more disc with
+        every run. They are sorted out: one disc per rotor, a fan of another name is left alone."""
+        objects = [rotor_object(SMALL_FAN)]
+        study = study_with(objects)
+        sim.study_rotor_discs(study, objects)
+        flow = study["components"][1]["flow"]
+        sim.study_add_flow_item(study, "fan", flow, "Fan 1 rotor disc", (0, 0, 0))       # → "… disc (2)"
+        sim.study_add_flow_item(study, "fan", flow, "Fan 1", (50, 0, 0))
+        for stored in (True, False):               # with the newest disc still known, and with none
+            for component in study["components"][1:]:
+                component.pop("rotor_disc_of", None)
+            if stored:
+                study["components"][2]["rotor_disc_of"] = "Fan 1 rotor"
+            again = saved_and_loaded(study)
+            _changed, messages = sim.study_rotor_discs(again, objects)
+            names = [c["name"] for c in again["components"]]
+            self.assertEqual(len(names), 3)
+            self.assertIn("Fan 1", names)
+            self.assertEqual(sum(1 for c in again["components"] if c.get("rotor_disc_of")), 1)
+            self.assertEqual(sum("earlier version" in m for m in messages), 1)
 
     def test_propeller_and_wheel(self):
         propeller = rotor_object(dict(SMALL_FAN, kind="propeller"), "Prop")
@@ -298,6 +341,9 @@ class AirForces(unittest.TestCase):
         self.assertEqual(study["settings"]["flow_sides"]["-X"], "inlet")
         self.assertAlmostEqual(study["settings"]["flow_cell_mm"], 6.0)
         self.assertEqual(sim.study_wind_tunnel(sim.study_new(), [wing]), ([], []))
+        # a saved and loaded study still knows its wing (lift and drag of the results need it)
+        self.assertEqual(saved_and_loaded(study)["components"][0]["wing_of"],
+                         study["components"][0]["wing_of"])
 
 
 if __name__ == "__main__":

@@ -16,9 +16,9 @@ menu entries are not shown. Like an assembly, a study made with parts of the ope
 the project as a "Thermal N" item of its own (top level) in the Objects explorer: Save stores it
 there, double-click / Edit opens it, Save As writes a .thml file; a study without such an item
 is saved to its file (the first Save asks for it).
-simplecad_cam.py (with simplecad_cam_paths.py, simplecad_cam_cone.py, simplecad_cam_gcode.py and
-simplecad_cam_sim.py) adds the CAM window: toolpaths of a part (milling, drilling, chamfers, engraving
-and V-carving of text), a playback of the job and GRBL G-code. Its jobs are kept in the project as
+simplecad_cam.py (with simplecad_cam_paths.py, simplecad_cam_cone.py, simplecad_cam_gcode.py,
+simplecad_cam_sheet.py and simplecad_cam_sim.py) adds the CAM window: toolpaths of a part (milling, drilling,
+chamfers, engraving and V-carving of text), a playback of the job, GRBL G-code and a setup sheet. Its jobs are kept in the project as
 "CAM N" items, never in a file of their own; File → Save also takes in what is still unsaved in the
 open CAM window.
 Bearing tool (Technical Drawing Phase 5): inserts a rolling or plain bearing from the built-in

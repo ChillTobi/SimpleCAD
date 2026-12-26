@@ -71,7 +71,7 @@ ADDON_BUNDLE = {"simplecad_simulation": {
     "submodules": ["scipy", "pyamg", "skfem"],
     "metadata": ["scipy", "gmsh", "pyamg", "scikit-fem"],
 },
-    "simplecad_cam": {"hidden": ["simplecad_cam_paths", "simplecad_cam_gcode"]},
+    "simplecad_cam": {"hidden": ["simplecad_cam_paths", "simplecad_cam_gcode", "simplecad_cam_sim"]},
 }
 
 

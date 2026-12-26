@@ -106,7 +106,7 @@ ol.steps li{margin-bottom:6px}
     <li><a href="#structural">Structural studies</a>
       <ol><li><a href="#st-steps">Step by step</a></li><li><a href="#st-conditions">Supports &amp; loads</a></li><li><a href="#st-contacts">Contacts</a></li><li><a href="#st-settings">Settings</a></li><li><a href="#st-materials">Material data</a></li><li><a href="#st-print">3D-printed parts</a></li><li><a href="#st-sweep">Parameter sweep</a></li><li><a href="#st-results">Results</a></li><li><a href="#st-solver">How the solver works</a></li><li><a href="#st-limits">Limits &amp; accuracy</a></li></ol></li>
     <li><a href="#cam">CAM add-on</a>
-      <ol><li><a href="#cam-window">Window layout</a></li><li><a href="#cam-steps">Step by step</a></li><li><a href="#cam-part">Part &amp; jobs</a></li><li><a href="#cam-setup">Stock &amp; setup</a></li><li><a href="#cam-origin">Work origin</a></li><li><a href="#cam-tools">Tools &amp; cutting data</a></li><li><a href="#cam-operations">Operations</a></li><li><a href="#cam-checks">Checks</a></li><li><a href="#cam-output">G-code for GRBL</a></li><li><a href="#cam-safety">Before you press Start</a></li><li><a href="#cam-limits">Limits</a></li></ol></li>
+      <ol><li><a href="#cam-window">Window layout</a></li><li><a href="#cam-steps">Step by step</a></li><li><a href="#cam-part">Part &amp; jobs</a></li><li><a href="#cam-setup">Stock &amp; setup</a></li><li><a href="#cam-origin">Work origin</a></li><li><a href="#cam-tools">Tools &amp; cutting data</a></li><li><a href="#cam-operations">Operations</a></li><li><a href="#cam-checks">Checks</a></li><li><a href="#cam-play">Watch the job being cut</a></li><li><a href="#cam-output">G-code for GRBL</a></li><li><a href="#cam-safety">Before you press Start</a></li><li><a href="#cam-limits">Limits</a></li></ol></li>
     <li><a href="#shortcuts">Keyboard &amp; mouse</a></li>
     <li><a href="#settings">Settings &amp; troubleshooting</a></li>
     <li><a href="#files">File formats</a></li>
@@ -165,7 +165,7 @@ sketch. Because of this the object tree always shows how the parts depend on eac
 python build.py --exe         # build a single-file executable with PyInstaller
 python build.py --shortcut    # create a desktop shortcut / launcher with icon
 python build.py --platform linux --venv</code></pre>
-<p>If <code>simplecad_simulation.py</code> is in the same folder, <code>build.py</code> adds its extra dependencies and bundles it into the executable. The CAM add-on (<code>simplecad_cam.py</code>, <code>simplecad_cam_paths.py</code>, <code>simplecad_cam_gcode.py</code>) is bundled the same way; it needs no extra packages.</p>
+<p>If <code>simplecad_simulation.py</code> is in the same folder, <code>build.py</code> adds its extra dependencies and bundles it into the executable. The CAM add-on (<code>simplecad_cam.py</code>, <code>simplecad_cam_paths.py</code>, <code>simplecad_cam_gcode.py</code>, <code>simplecad_cam_sim.py</code>) is bundled the same way; it needs no extra packages.</p>
 <h3>Starting</h3>
 <ul>
   <li>Windows: <code>run.bat</code> (activates <code>.venv</code> and runs <code>SimpleCAD.py</code>)</li>
@@ -1419,7 +1419,7 @@ python build.py --platform linux --venv</code></pre>
 <!-- ───────────────────────── CAM ───────────────────────── -->
 <section id="cam">
 <h2><img src="../icons/cam.png" alt="" width="28"> CAM add-on</h2>
-<div class="note">This feature is optional. It is only available when <code>simplecad_cam.py</code>, <code>simplecad_cam_paths.py</code> and <code>simplecad_cam_gcode.py</code> are next to <code>SimpleCAD.py</code> (or bundled into the executable). It needs no further packages. Without the files, the CAM toolbar button and menu entries are not shown; CAM jobs in a project are then kept unchanged. The installed version is shown under Help → About.</div>
+<div class="note">This feature is optional. It is only available when <code>simplecad_cam.py</code>, <code>simplecad_cam_paths.py</code>, <code>simplecad_cam_gcode.py</code> and <code>simplecad_cam_sim.py</code> are next to <code>SimpleCAD.py</code> (or bundled into the executable). It needs no further packages. Without the files, the CAM toolbar button and menu entries are not shown; CAM jobs in a project are then kept unchanged. The installed version is shown under Help → About.</div>
 <p>The CAM add-on makes the program for a CNC milling machine out of a part: you say which stock the part is cut from, where the zero point is, which tools you have and what to mill. The add-on calculates the toolpaths, checks them and writes G-code for machines with a <b>GRBL 1.1</b> controller, the usual one of hobby routers. Typical jobs:</p>
 <ul>
   <li>A front panel or a flat bracket cut out of a plate, held by <b>tabs</b> until the end</li>
@@ -1435,8 +1435,9 @@ python build.py --platform linux --venv</code></pre>
 <div class="table-wrap"><table>
 <tr><th>Area</th><th>Content</th></tr>
 <tr><td><b>Job</b> (left)</td><td>The explorer of the job: part, stock, work origin, machine, and the operations in the order in which they run (<i>Up</i> and <i>Down</i> change it). The check box of an operation takes it out of the program. Each operation shows its state: not calculated, outdated, error, or its time. Below are the properties of the selected item.</td></tr>
-<tr><td><b>3-D view</b> (middle)</td><td>The part, the stock as a transparent box, the work origin as an axis cross, and the toolpaths: cuts in the colour of their operation, ramps and plunges in a colour of their own, rapid moves dashed. The spindle always stands upright; the <i>Isometric</i> view looks from the front of the machine, with X to the right (in the main window it looks from the other side). The slider <i>Moves</i> below shows the path up to one move and the tool standing there.</td></tr>
-<tr><td><b>Output</b> (right)</td><td>Two tabs. <b>G-code</b>: the finished program as text; a click on a line marks its move in the view. <b>Messages</b>: what the calculation and the checks found; a click selects the operation and marks the place.</td></tr>
+<tr><td><b>3-D view</b> (middle)</td><td>The part, the stock as a transparent box, the work origin as an axis cross, and the toolpaths: cuts in the colour of their operation, ramps and plunges in a colour of their own, rapid moves dashed. The spindle always stands upright; the <i>Isometric</i> view looks from the front of the machine, with X to the right (in the main window it looks from the other side).</td></tr>
+<tr><td><b>Playback bar</b> (under the view)</td><td>Plays the job: the path up to the moment of the slider, the tool standing there and, when you like, the stock as it is then. See <a href="#cam-play">Watch the job being cut</a>.</td></tr>
+<tr><td><b>Output</b> (right)</td><td>Two tabs. <b>G-code</b>: the finished program as text; a click on a line goes to the moment at which its move is done. <b>Messages</b>: what the calculation and the checks found; a click selects the operation, marks the place and goes to that moment.</td></tr>
 <tr><td>Bottom bar</td><td>Status text, run time, progress and Cancel while something is calculated.</td></tr>
 </table></div>
 
@@ -1451,6 +1452,7 @@ python build.py --platform linux --venv</code></pre>
 <tr><td><img class="ic" src="../icons/milling.png" alt=""><img class="ic" src="../icons/drilling.png" alt=""></td><td>Face, Profile, Pocket, Drill</td><td>Add an operation; it takes what is picked at the moment</td></tr>
 <tr><td></td><td>Generate (<kbd>F5</kbd>)</td><td>Calculates the toolpaths that are missing or outdated</td></tr>
 <tr><td></td><td>Check (<kbd>F6</kbd>)</td><td>Checks the whole program (see <a href="#cam-checks">Checks</a>)</td></tr>
+<tr><td></td><td>Show the stock ▾</td><td>Shows the stock as it is at the time of the slider; the arrow chooses its colours (see <a href="#cam-play">Watch the job being cut</a>)</td></tr>
 <tr><td><img class="ic" src="../icons/gcode.png" alt=""></td><td>Export G-code (<kbd>Ctrl</kbd>+<kbd>E</kbd>)</td><td>Calculates what is outdated, checks, and writes the <code>.nc</code> file or files</td></tr>
 <tr><td><img class="ic" src="../icons/settings2.png" alt=""></td><td>Tool library, Machine</td><td>Your tools with their cutting data; the machine and the kind of output</td></tr>
 </table></div>
@@ -1466,7 +1468,7 @@ python build.py --platform linux --venv</code></pre>
   <li><b>Pocket</b>: pick the floor of the pocket in the view and click Pocket. The walls and the depth come from the part.</li>
   <li><b>Drill</b>: pick a hole, then <i>All of this size</i>. The tool should have the diameter of the holes.</li>
   <li><b>Profile</b>: without a selection it follows the outline of the part. Put it last. It has 4 <b>tabs</b> to begin with, so the part does not come loose while the tool is still cutting.</li>
-  <li><b>Generate</b> (<kbd>F5</kbd>). Look at the paths, move the slider through each operation and read the messages.</li>
+  <li><b>Generate</b> (<kbd>F5</kbd>). Look at the paths and read the messages. Then press <kbd>Space</kbd> and <a href="#cam-play">watch the job being cut</a>; with the colours <i>Compared with the part</i> you see at the end what is left over.</li>
   <li><b>Export G-code</b>. With the default setting you get one file for each tool, numbered in the order in which they run: <code>plate_1_T7.nc</code>, <code>plate_2_T18.nc</code>, <code>plate_3_T7.nc</code> (T is the number of the tool; a tool that is needed again later gets a further file).</li>
   <li>Make a <b>dry run</b> (see <a href="#cam-safety">Before you press Start</a>), then mill the part.</li>
 </ol>
@@ -1646,6 +1648,38 @@ feed (mm/min)   = speed · flutes · fz</code></pre>
 </table></div>
 <p>The <b>run time</b> takes the acceleration, the start of the spindle and the pauses into account. The real time depends on the settings of the controller; the time for changing tools is not included.</p>
 
+<h3 id="cam-play">Watch the job being cut</h3>
+<p>After <b>Generate</b> the bar under the view plays the job in the time it will take on the machine, faster if you like. Press <kbd>Space</kbd> or ▶: the stock is prepared first, which takes a second or so, longer for jobs of many hours (<i>Cancel</i> stops it), then the tool runs and the material disappears. Playing changes nothing in the job, and it also works when the check has found errors: this is when it helps most.</p>
+<div class="table-wrap"><table>
+<tr><th>Bar</th><th>Function</th></tr>
+<tr><td>To the start, to the end</td><td>The raw stock, and the finished one</td></tr>
+<tr><td>Previous, next operation</td><td>To the start of an operation</td></tr>
+<tr><td>Play / Pause (<kbd>Space</kbd>)</td><td>At the end it begins again from the start. It works in the operation tree, the G-code and the messages as well; in the tree, the boxes are ticked with the mouse. The buttons of the toolbar and those below the job do not take <kbd>Space</kbd> after a click. While you type in a field, or when a check box, a drop-down list or a button of the settings has the focus (you clicked it last, or went there with <kbd>Tab</kbd>), <kbd>Space</kbd> belongs to that; a click on the bar or into the view gives it back.</td></tr>
+<tr><td>Speed</td><td>1 to 200 times the speed of the machine, 20 times to begin with. When the computer is too slow for a picture it is left out; the time stays right (only a stop of more than 2 seconds is not made up for).</td></tr>
+<tr><td>Slider</td><td>The time of the job. Click or drag to any moment, forward or back. When the slider has the focus, <kbd>←</kbd> and <kbd>→</kbd> go from move to move, <kbd>PgUp</kbd> and <kbd>PgDn</kbd> in steps of 2 % of the job.</td></tr>
+<tr><td>Line below</td><td>Operation, place of the tool in the coordinates of the G-code, and the kind of move. On the right which tool comes next and when (the tooltip has the whole text when the window is narrow); at a tool change, the tool to put in. The change itself takes no time here, and the way to its place is not shown.</td></tr>
+</table></div>
+<p>The slider, the tool, the stock and the marked line in the tab <b>G-code</b> always show the same moment. A click on a line of the G-code or on a message goes there. While the job plays, the list above the G-code follows to the file of the tool; choose another file there and the playback pauses, so you can read it. Only toolpaths that are up to date are played: after a change of the job the line under the slider says which operations are outdated, and the slider then goes through the moves without a time. An operation without a toolpath is left out, and named.</p>
+<p><b>Show the stock</b> (toolbar or <i>View</i>) switches the stock on and off. The arrow beside it chooses the colours, which switches the stock on as well, and whether the part and the toolpaths are hidden while the stock is shown:</p>
+<div class="table-wrap"><table>
+<tr><th>Colours</th><th>What you see</th></tr>
+<tr><td><b>Material</b></td><td>Raw stock, and lighter where it has been cut</td></tr>
+<tr><td><b>Operation</b></td><td>Every surface in the colour of the operation that cut it last</td></tr>
+<tr><td><b>Compared with the part</b></td><td><b>Green</b>: fits the part within 0.05 mm. <b>Blue</b>: material is still too high there, the darker the more. While the job runs that is simply what is not cut yet; at the end it is what is left over, e.g. in corners the tool does not reach. <b>Pink to purple</b>: cut too deep. The legend beside the view gives the values in mm. Stock beside the part, holding tabs and cuts that a <a href="#cam-solid">sketch</a> of yours allows in the solid part have colours of their own and are not faults.</td></tr>
+</table></div>
+<p>Beside the part, what still sticks to it counts as left over (blue) where it should be gone: along an outline that a <i>Profile</i> cuts, also in gaps too narrow for the tool and also when the cut is not deep enough to set the part free (each separate part of the job is judged by the cut around it); in holes of the part; and in gaps at the edge when the stock is not larger than the part there. All other stock is grey (<i>Stock beside the part</i>). So when no operation cuts the outline, the stock around the part is grey, and so is what fills a gap in the outline.</p>
+<p>Two cases where blue is what you want: when you cut the part only to half depth here and turn it over for the rest, the whole groove stays blue. And when a <i>Profile</i> cuts along a sketch drawn larger than the part, to get a blank, the stock between the sketch and the part is blue: it is still there.</p>
+<p><b>Red</b>, with all colours, is what a <b>rapid move</b> has cut: a crash on the machine. The status line gives the number and the depth, and a red button in the bar goes from one to the next, also when a later cut has taken the red surface away. A rapid move that only touches a surface takes nothing away and is not red; the <a href="#cam-checks">check</a> reports it.</p>
+<p>What the picture cannot show:</p>
+<ul>
+  <li>The stock is a map of heights seen from the spindle, in cells of about 0.1 mm for a small part, 0.2 mm for 200 × 200 mm and 0.33 mm for 400 × 280 mm (finer for thin tools); the status line names the size. Along walls, up to about two cells, and never less than 0.22 mm, are not judged: a leftover skin or a cut into a wall as thin as that is green, and so is a hole or slot that nobody cut when it is less than about three to four cells wide. The <a href="#cam-checks">check</a> measures the walls themselves.</li>
+  <li>Under an overhang, or in a hole across the spindle, nothing can be seen. The comparison marks such places.</li>
+  <li>The point of a drill leaves its cone at the bottom of a blind hole. If the model has a flat bottom there, the cone is blue, and that is right.</li>
+  <li>On slanted surfaces, the values of the comparison are a little too low.</li>
+  <li>Holder, collet, clamps and table are not there, and pieces that come loose stay where they are.</li>
+</ul>
+<div class="note">The playback replaces neither the check nor the dry run: it knows the stock and the zero point only as you entered them.</div>
+
 <h3 id="cam-output">G-code for GRBL</h3>
 <p>The files have the extension <code>.nc</code> and work with the usual sender programs. They begin with comments that name the tool, the size of the stock, the place of the zero point and the height of the top of the material when the file starts: compare them with what is on your machine. If a file of that name exists you are asked, and files of an earlier export that no longer belong to the job are listed: delete them, so you do not run one by mistake. The files get their names only when all of them could be written; if that fails, the message says which ones are old. Only commands GRBL 1.1 knows are used, always in millimetres (G21), and arcs are written as arcs.</p>
 <h4>Several tools: one file per tool, or a pause</h4>
@@ -1678,6 +1712,7 @@ feed (mm/min)   = speed · flutes · fz</code></pre>
   <li>Flat end mills and drills only. There is no chamfering, engraving or thread milling.</li>
   <li>One setup for each job. What an earlier job has removed is not known to the next one.</li>
   <li>The stock is a box. Clamps, vices and the holder are not modelled; the holder is only covered by the stick-out length.</li>
+  <li>The <a href="#cam-play">playback</a> shows the stock from above, in cells of about 0.1 mm for a small part and more for a large one.</li>
   <li>The check for gouges works on a grid and with a tolerance of 0.05 mm. It finds mistakes in the setup, not deviations of the machine: play, a bending tool, or lost steps.</li>
   <li>Round walls are as round as the mesh of the part. Holes and arcs of the part are recognised and milled as true arcs where possible.</li>
   <li>Only GRBL 1.1. Other controllers may read the files, but this has not been checked.</li>
@@ -1707,6 +1742,8 @@ feed (mm/min)   = speed · flutes · fz</code></pre>
 <tr><td>Drawing: fit sheet</td><td><kbd>Home</kbd></td></tr>
 <tr><td>Assembly: close window</td><td><kbd>Ctrl</kbd>+<kbd>W</kbd></td></tr>
 <tr><td>CAM: generate toolpaths / check / export G-code</td><td><kbd>F5</kbd> / <kbd>F6</kbd> / <kbd>Ctrl</kbd>+<kbd>E</kbd></td></tr>
+<tr><td>CAM: play, pause the job</td><td><kbd>Space</kbd></td></tr>
+<tr><td>CAM: one move back / on (slider)</td><td><kbd>←</kbd> / <kbd>→</kbd></td></tr>
 </table></div>
 <p>New Sketch, Extrude, Measure, Edit Selected and Deselect have no default shortcut.</p>
 </section>
@@ -1746,7 +1783,8 @@ feed (mm/min)   = speed · flutes · fz</code></pre>
 <h2>Developer notes</h2>
 <ul>
   <li>The application is a single module, <code>SimpleCAD.py</code>. Add-ons are loaded with <code>load_addon()</code> through importlib (e.g. <code>simplecad_simulation.py</code>, which loads <code>simplecad_structural.py</code> for Structural studies, and <code>simplecad_motion.py</code>, which attaches its Motion mode to the Assembly window through <code>attach(dialog)</code>).</li>
-  <li>The CAM add-on has three modules: <code>simplecad_cam_paths.py</code> (geometry of the part and toolpaths) and <code>simplecad_cam_gcode.py</code> (GRBL output, an interpreter that reads it back, stock simulation, checks) know nothing of each other or of any window; <code>simplecad_cam.py</code> holds the job data, the library and the window. A toolpath is a list of plain moves in setup coordinates (the spindle is +Z), independent of the controller; only the output class knows the work origin, so another controller needs only another class. A toolpath that goes into the solid part because a sketch and a depth of the user say so carries that region in <code>allowed</code>, made from the sketch and never from the path; the checks take it out of the part for this one operation. What a contour leaves standing goes along as a narrow strip in <code>keeps</code>, for the check whether another operation cuts into it; <code>lines</code> has the way of the tool along contours that are cut on their line, where a cut into the part is a warning only. 2-D offsets and booleans use <code>manifold3d.CrossSection</code>.</li>
+  <li>The CAM add-on has four modules: <code>simplecad_cam_paths.py</code> (geometry of the part and toolpaths) and <code>simplecad_cam_gcode.py</code> (GRBL output, an interpreter that reads it back, stock simulation, checks) know nothing of each other or of any window; <code>simplecad_cam_sim.py</code> (playback, without a window as well) builds on the second one; <code>simplecad_cam.py</code> holds the job data, the library and the window. A toolpath is a list of plain moves in setup coordinates (the spindle is +Z), independent of the controller; only the output class knows the work origin, so another controller needs only another class. A toolpath that goes into the solid part because a sketch and a depth of the user say so carries that region in <code>allowed</code>, made from the sketch and never from the path; the checks take it out of the part for this one operation. What a contour leaves standing goes along as a narrow strip in <code>keeps</code>, for the check whether another operation cuts into it; <code>lines</code> has the way of the tool along contours that are cut on their line, where a cut into the part is a warning only. 2-D offsets and booleans use <code>manifold3d.CrossSection</code>.</li>
+  <li>Playback of a CAM job (<code>simplecad_cam_sim.py</code>): <code>Clock</code> gives every piece of the timeline its time, with the model of the run-time estimate; it costs some milliseconds and exists whenever all toolpaths are up to date. <code>Playback</code> adds the stock, a height map that is cut with the same strokes as in the simulation of the check. <code>seek(t)</code> goes to any time and returns the tiles of 32 × 32 cells that changed; the way there makes no difference, because the piece in progress is undone before the next step, and keyframes (at most 160 MB) keep jumps short. <code>comparison()</code> tells for every cell whether it fits the part; what should be gone beside the part comes from the contours in <code>keeps</code>, not from what the job has left. <code>Surface</code> makes the picture: equal cells of a tile are joined to rectangles, walls stand upright between cells of different height, light and colour are baked in, and only changed tiles are written into the one vertex buffer. The window prepares <code>Playback</code> in its worker when somebody wants to see the stock, and drops it with the next change of the job; nothing of it is saved.</li>
   <li>A CAM job is an entry <code>{type: "cam", name, uid, cam_data}</code> and is saved under the key <code>cam</code>. The <code>uid</code> ties the open window to its entry across undo and renaming. The main window calls <code>job_new</code>, <code>job_from_data</code>, <code>job_to_data</code>, <code>job_state</code>, <code>state_key</code> and <code>open_window</code> of the add-on, and never looks into toolpaths, which are not saved. <code>cam_data</code> is replaced as a whole, because its text is cached for undo (<code>_project_state</code>). A component made from a mesh file has <code>file_coordinates: true</code> when it keeps the coordinates of the file; without the key it is centred, as in the Assembly. An operation has <code>moved</code> (the marks to be confirmed) and <code>confirmed</code> (how its geometry was when the user has seen it last); neither counts as a change of the job.</li>
   <li>The tests <code>tests/test_cam_*.py</code> cover the CAM add-on: toolpaths, G-code and checks, the window, and the jobs in the project.</li>
   <li><code>state["objects"]</code> is a flat list of entry dicts <code>{type, name, parent, visible, …}</code>. An extrusion's parent is its sketch. A sketch's parent is the extrusion it was drawn on, or <code>None</code>. Call <code>_rebuild_tree()</code> after every change.</li>

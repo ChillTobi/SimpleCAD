@@ -5924,7 +5924,8 @@ def _dew_cover(air, enclosed, cells, roof, closed, h):
     the surface at 1, the air beside the layer at 0), "passage": m, the same from the air
     above these cells, as if that air were mixed, "rim": m², the open sides of the layer,
     "gap": m, their height, "through": the share of the open sides that lead to the air above
-    the part of the same surface that is not below the part (through a hole of a lid), and
+    the part of the same surface that is not below the part (through a hole of a lid),
+    "opening": m², the opening of the part that this air passes through (inf: none), and
     "depth": m, the volume of the layer that is not above the surface over its rim (the
     length of the narrow way out: above a rim)}. The layer:
     the air between the level of the surface and the part, as far as it lies between two
@@ -6037,12 +6038,21 @@ def _dew_cover(air, enclosed, cells, roof, closed, h):
     rim = float((open_faces - held_open).sum()) * h * h
     if shape <= 0.0 or passage <= 0.0 or rim <= 0.0:
         return None
+    # the opening that the part leaves above the uncovered part of the surface: the air of the
+    # space at the level of the part that the air above those cells passes through. (The hole
+    # of a lid; the gap between a board and the walls around it; beside a plate that is
+    # smaller than the surface, all the air of the space at its level.)
+    k_part = int(np.bincount(roof[under]).argmax())
+    plane, _count = ndi.label(inside_space[:, :, k_part])
+    passing = ~under & (K < k_part) & ((roof < 0) | (roof > k_part))
+    regions = np.unique(plane[I[passing], J[passing]])
+    opening = float(np.isin(plane, regions[regions > 0]).sum()) * h * h
     return {"under": under, "area": float(under.sum()) * h * h,
             "height": float((roof[under] - K[under] - 1).mean()) * h,
             "reach": float((highest - K[under]).mean()) * h,
             "shape": shape, "passage": passage,
             "rim": rim, "gap": h * (side_faces / len(sides) if sides else k_roof - k_low),
-            "through": to_own / float(open_faces.sum()),
+            "through": to_own / float(open_faces.sum()), "opening": opening if opening > 0.0 else math.inf,
             "depth": max(int((~mixed).sum()) * h ** 3 / rim, 0.5 * h)}
 
 
@@ -6056,8 +6066,8 @@ def _dew_spaces(owner, air_index, tops, pit_cells, h, ndi):
     with air above them; `pit_cells`: the number of the space open at the top for every cell
     (−1 elsewhere), or None. The air of a surface is: enclosed air, all that is connected (no
     vapour leaves it); the air of a space open at the top with a lid, also one with a hole (a
-    part less than half of GAP_LIMIT above the space, over at least half of the surface or of
-    all the liquid of the space: not a rod across it, not a shelf above it; in the Airflow solver a plate above a cup with the
+    part less than half of GAP_LIMIT above the space, over at least half of the surface: not a
+    rod across it, not a shelf above it; in the Airflow solver a plate above a cup with the
     water 10 mm below its rim takes 0.25 W of vapour 15 mm above the rim, 0.08 W at 20 mm,
     0.005 W at 25 mm and none from 30 mm); and outside air up to a part less than GAP_LIMIT
     above the surface (a cover above the rim). The height is that of the air below those
@@ -6067,8 +6077,7 @@ def _dew_spaces(owner, air_index, tops, pit_cells, h, ndi):
     heights = np.zeros(len(tops))
     covers = [None] * len(tops)
     found = []
-
-    def columns(I, J, K):
+    for position, (I, J, K) in enumerate(tops):
         # the column of air above every cell of the surface, up to the part above it
         roof = np.full(len(I), -1, np.int64)
         todo, level = np.arange(len(I)), K + 1
@@ -6079,6 +6088,7 @@ def _dew_spaces(owner, air_index, tops, pit_cells, h, ndi):
             roof[todo[hit]] = level[hit]
             todo, level = todo[~hit], level[~hit] + 1
         layers = roof - K - 1
+        closed = owner[I, J, K + 1] == air_index
         in_pit = pit_cells[I, J, K + 1] if pit_cells is not None else np.full(len(I), -1)
         # … and of that column, the layers that belong to the space open at the top
         within = np.zeros(len(I), np.int64)
@@ -6089,40 +6099,24 @@ def _dew_spaces(owner, air_index, tops, pit_cells, h, ndi):
             todo = todo[pit_cells[I[todo], J[todo], K[todo] + 1 + within[todo]] == in_pit[todo]]
             within[todo] += 1
         lid = (roof >= 0) & (in_pit >= 0) & ((layers - within) * h < 0.5 * (GAP_LIMIT + h))
-        return roof, layers, in_pit, within, lid
-    above = [columns(*cells) for cells in tops]
-    # a lid: over at least half of the surface, or of all the liquid of its space. (By the
-    # surface alone, a hole of 30 mm above one of two liquids in a container left that one
-    # a free surface, and the other one alone in its space: set to evaporate, an unheated
-    # liquid then moved the warm one by 2 K.)
-    spaces = (int(pit_cells.max()) + 1) if pit_cells is not None else 0
-    covered, wet_cells = np.zeros(spaces + 1), np.zeros(spaces + 1)
-    for _roof, _layers, in_pit, _within, lid in above:
-        covered += np.bincount(in_pit[lid], minlength=spaces + 1)[:spaces + 1]
-        wet_cells += np.bincount(in_pit[in_pit >= 0], minlength=spaces + 1)[:spaces + 1]
-    shared = 2 * covered >= np.maximum(wet_cells, 1)
-    for position, (I, J, K) in enumerate(tops):
-        roof, layers, in_pit, within, lid = above[position]
-        closed = owner[I, J, K + 1] == air_index
-        joins = (in_pit >= 0) & shared[np.maximum(in_pit, 0)]      # cells in a space with a lid
         if 2 * int(lid.sum()) < int((in_pit >= 0).sum()):
-            lid = lid & joins
+            lid[:] = False
         below = (roof >= 0) & (closed | lid | ((in_pit < 0) & (layers * h < GAP_LIMIT + 0.5 * h)))
-        if not below.any() and not joins.any():
+        if not below.any():
             continue
         mine = np.zeros(owner.shape, bool)
-        for step in range(int(layers[below].max()) if below.any() else 0):
+        for step in range(int(layers[below].max())):
             chosen = below & (layers > step)
             mine[I[chosen], J[chosen], K[chosen] + 1 + step] = True
         labels = np.unique(enclosed[I[closed], J[closed], K[closed] + 1])
         if len(labels):
             mine |= np.isin(enclosed, labels[labels > 0])
-        if pit_cells is not None and (lid.any() or joins.any()):
+        if pit_cells is not None and lid.any():
             # … with all of the space, and the air between its opening and the lid above all
             # of the opening, not above this surface alone: the vapour fills the space. (Of
             # two liquids in one container under a cover, the cover above the second one took
             # vapour of the first only while the second one evaporated as well.)
-            whole = np.isin(pit_cells, np.unique(in_pit[lid | joins]))
+            whole = np.isin(pit_cells, np.unique(in_pit[lid]))
             mine |= whole
             oi, oj, ok = np.nonzero(whole[:, :, :-1] & air[:, :, 1:] & ~whole[:, :, 1:])
             level, reach = ok + 1, np.full(len(oi), -1, np.int64)
@@ -6138,9 +6132,7 @@ def _dew_spaces(owner, air_index, tops, pit_cells, h, ndi):
                 chosen = reach - ok - 1 > step
                 mine[oi[chosen], oj[chosen], ok[chosen] + 1 + step] = True
         found.append((position, mine & air))
-        # (a surface of such a space with the hole of the lid above all of it: the air of the
-        # space above it)
-        heights[position] = float(layers[below].mean() if below.any() else within[joins].mean()) * h
+        heights[position] = float(layers[below].mean()) * h
         # a part above the surface in enclosed air that does not end that air: the height is
         # that of the air beside it, or of all the air above the surface (see _dew_cover)
         covers[position] = cover = _dew_cover(air, enclosed, (I, J, K), roof, closed, h) if closed.any() else None
@@ -7939,14 +7931,18 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                 # above them, or narrow, the layer no longer holds anything back)
                 below_part = min(1.0 / (within + 1.0 / passage), film[at] * min(cover["area"], area[at]))
                 beside = film[at] * max(area[at] - cover["area"], 0.0)
-                # … and no more through the openings of the part above the surface (the holes
-                # of a lid that lies on the rim) than HOLE_PASS times what a free surface of
-                # their size gives off: the sides of the layer below the holes grow with the
-                # number of holes and with the depth of the layer, the holes do not. (Without
-                # this, water 10 mm below a lid with nine holes of 4 mm read 69.2 °C, as
-                # without the lid: 81.3 °C in the Airflow solver.)
+                # … and no more through the opening that the part leaves above the surface (the
+                # holes of a lid that lies on the rim) than HOLE_PASS times what a free surface
+                # of the size of that opening gives off: the sides of the layer below the holes
+                # grow with the number of holes and with the depth of the layer, the holes do
+                # not. (Without this, water 10 mm below a lid with nine holes of 4 mm read
+                # 69.2 °C, as without the lid: 81.3 °C in the Airflow solver. By the size of
+                # the uncovered surface instead of the opening, a plate a little smaller than
+                # the surface held the vapour back however far above the rim it lay: 71.7 °C
+                # for 67.6 °C under a plate of 30 mm 14 mm above the cup.)
+                passes = HOLE_PASS * film[at] * cover["opening"] if math.isfinite(cover["opening"]) else math.inf
                 g_each[at] = (1.0 - cover["through"]) * below_part + min(
-                    beside + cover["through"] * below_part, HOLE_PASS * beside)
+                    beside + cover["through"] * below_part, passes)
             drives = area * np.maximum(e_each - e_above, 0.0)
             drives = drives if drives.sum() > 0.0 else area
             g_up = float((drives * film).sum() / drives.sum()) * dew["area"][mine]
@@ -8214,25 +8210,28 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                 carried = AIR_DENSITY * EVAPORATION_HEAT * PIT_FLOW * pits["opening"] * take * np.sqrt(
                     GRAVITY * pits["height"] * (pits["lift"] + VAPOUR_LIFT * take))
                 # what the rim holds back falls with the size of the surface that the air
-                # sweeps over: that of the liquid that gives off the most per area, and that
-                # of all the liquids of the space together as far as the others give off as
-                # much. (With the extent of all of them, an unheated liquid beside a warm
-                # one, which gives little, took away most of what the rim holds back for the
-                # warm one: 3.5 K in an open container, where the Airflow solver finds 0.5 K.
-                # With that of each liquid alone, two liquids with 5 W each in one open
-                # container read 61.5 °C, and 57.9 °C as one bath condition: Airflow 57.8 °C.)
+                # sweeps over. For every liquid of the space: that of its own extent, and that
+                # of the extent of all the liquids together as far as the others give off as
+                # much per area as it does; of these the mean, by what each liquid gives off.
+                # (With the extent of all of them, an unheated liquid beside a warm one, which
+                # gives little, took away most of what the rim holds back for the warm one:
+                # 3.5 K in an open container, where the Airflow solver finds 0.5 K. With that
+                # of each liquid alone, two liquids with 5 W each in one open container read
+                # 61.1 and 61.8 °C, and 57.9 °C as one bath condition: Airflow 57.8 °C. And
+                # with that of the liquid that gives off the most per area alone, the result
+                # jumped by 1 K where another of three unequal liquids took its place.)
                 each = np.bincount(pits["piece"], extra[faces] * face_area[faces] *
                                    np.maximum(face_t[faces] - ambient, 0.5), len(pits["piece_of"]))
                 ground = np.bincount(pits["piece"], face_area[faces], len(pits["piece_of"]))
-                strength = each / np.maximum(ground, 1e-30)
-                order = np.lexsort((strength, pits["piece_of"]))
-                lead = np.zeros(count, np.int64)
-                lead[pits["piece_of"][order]] = order          # (the last one of each space stays)
-                others = (np.bincount(pits["piece_of"], each, count) - each[lead]) / np.maximum(
-                    np.bincount(pits["piece_of"], ground, count) - ground[lead], 1e-30)
-                narrow, together = (1.0 / (1.0 + (np.maximum(size, PIT_RIM_FITTED) / PIT_RIM_SIZE) ** 4)
-                                    for size in (pits["own"][lead], pits["joint"]))
-                narrow = narrow + (together - narrow) * np.clip(others / np.maximum(strength[lead], 1e-30), 0.0, 1.0)
+                others = (np.bincount(pits["piece_of"], each, count)[pits["piece_of"]] - each) / np.maximum(
+                    np.bincount(pits["piece_of"], ground, count)[pits["piece_of"]] - ground, 1e-30)
+                alone, together = (1.0 / (1.0 + (np.maximum(size, PIT_RIM_FITTED) / PIT_RIM_SIZE) ** 4)
+                                   for size in (pits["own"], pits["joint"][pits["piece_of"]]))
+                held = alone + (together - alone) * np.clip(others * ground / np.maximum(each, 1e-30), 0.0, 1.0)
+                share = np.where(np.bincount(pits["piece_of"], each, count) > 0.0, 1.0, 0.0)[pits["piece_of"]]
+                share = share * each + (1.0 - share) * ground          # (by area where none gives off anything)
+                narrow = np.bincount(pits["piece_of"], share * held, count) / np.maximum(
+                    np.bincount(pits["piece_of"], share, count), 1e-30)
                 above = np.maximum(h * pits["depth"], 1e-9) / PIT_RIM_DEPTH
                 hold = PIT_RIM_HOLD * narrow * np.minimum(
                     pits["opening"], np.bincount(of, giving * bare, count)) / area * np.minimum(

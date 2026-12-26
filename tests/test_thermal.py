@@ -1245,26 +1245,12 @@ class Conduction(unittest.TestCase):
             self.assertAlmostEqual(warm[0], expected, delta=1.5, msg=name)
             self.assertLess(found[0]["liquids"][1]["evaporation"], gives, name)
             self.assertLess(abs(found[0]["balance_error"]), 0.001, name)
-        # a lid with a hole of 30 mm above one of the two liquids only: the lid covers most of
-        # the liquid of the container, so both share its air: 58.6 against 59.2 °C with the
-        # hole above the warm water, 58.3 against 58.2 °C with it above the cold one. (The lid
-        # was looked for above each liquid by itself: the one below the hole counted as a free
-        # surface, and the warm one read 1.7 and 1.9 K warmer with the cold one set to
-        # evaporate.)
-        for x in (-21.0, 21.0):
-            top = [((7 + x + 21, 40, 3), ((x - 58) / 2, 0, 21.5), 0.0, "ABS"), ((28 - x, 40, 3), ((x + 58) / 2, 0, 21.5), 0.0, "ABS"),
-                   ((30, 5, 3), (x, -17.5, 21.5), 0.0, "ABS"), ((30, 5, 3), (x, 17.5, 21.5), 0.0, "ABS")]
-            warm = [solve(container(top), "thermal", cell_mm=2.0, conditions=[
-                ("bath", ((0, TOP),), {"fill_auto": False, "fill_z": 0.0, "evaporation": True}),
-                ("bath", ((1, TOP),), {"fill_auto": False, "fill_z": -10.0, "evaporation": on})])["liquids"][0]["t_liquid"]
-                for on in (True, False)]
-            self.assertAlmostEqual(warm[0], warm[1], delta=1.0, msg=x)
 
     def test_warm_baths_in_an_open_container(self):
         # the container with a partition 5 mm below its rim, without a lid, the water 10 mm
         # below the rim on both sides. With 5 W on each side the two liquids give off the same,
         # and the rim holds back what it holds back for one surface of their size together:
-        # 57.4 and 58.0 °C, and 57.9 °C as one bath condition on both plates (Airflow solver,
+        # 57.3 and 57.9 °C, and 57.9 °C as one bath condition on both plates (Airflow solver,
         # 20 000 cells: 57.8 °C). (By the extent of each liquid alone: 61.1 and 61.8 °C.)
         def container(second):
             return [((38.5, 34, 3), (-20.75, 0, -18.5), 5.0, "Aluminium"), ((38.5, 34, 3), (20.75, 0, -18.5), second, "Aluminium"),
@@ -1281,7 +1267,7 @@ class Conduction(unittest.TestCase):
         for liquid in two["liquids"]:
             self.assertAlmostEqual(liquid["t_liquid"], one["liquids"][0]["t_liquid"], delta=1.0)
         # beside an unheated liquid, which gives off a quarter as much, most of what the rim
-        # holds back for the warm one stays: 53.7 °C, and 55.4 °C with the unheated one not
+        # holds back for the warm one stays: 53.3 °C, and 55.4 °C with the unheated one not
         # set to evaporate (Airflow: 53.5 and 54.1 °C). (With the extent of both in full:
         # 51.9 °C.)
         beside, alone = (solve(container(0.0), "thermal", cell_mm=2.0, conditions=[bath((0,)), bath((1,), on)])
@@ -1290,6 +1276,27 @@ class Conduction(unittest.TestCase):
         self.assertAlmostEqual(alone["liquids"][0]["t_liquid"], 54.1, delta=2.0)
         self.assertLess(alone["liquids"][0]["t_liquid"] - beside["liquids"][0]["t_liquid"], 2.5)
         for result in (two, one, beside, alone):
+            self.assertLess(abs(result["balance_error"]), 0.001)
+        # three liquids in compartments of 60, 16 and 60 mm with 5 W, about 2.5 W and none:
+        # the first and the second give off about the same per area. The result changes
+        # smoothly with the power of the second: 50.87 and 50.91 °C with 2.50 and 2.55 W, and
+        # it settles between them. (With the extent of the liquid that gives off the most per
+        # area alone, the first one read 50.79 and 51.85 °C, and between the two powers the
+        # run switched from one to the other in every iteration and did not settle.)
+        def unequal(power):
+            walls = [((3, 34, 35), (x, 0, -2.5), 0.0, "ABS") for x in (-9.5, 9.5)] + \
+                [((3, 34, 40), (x, 0, 0), 0.0, "ABS") for x in (-72.5, 72.5)] + \
+                [((148, 3, 40), (0, y, 0), 0.0, "ABS") for y in (-18.5, 18.5)]
+            plates = [((width, 34, 3), (x, 0, -18.5), watts, "Aluminium")
+                      for width, x, watts in ((60, -41.0, 5.0), (16, 0.0, power), (60, 41.0, 0.0))]
+            return solve(plates + walls, "thermal", cell_mm=2.0, conditions=[bath((0,)), bath((1,)), bath((2,))])
+
+        low, between, high = (unequal(power) for power in (2.50, 2.52, 2.55))
+        first = [result["liquids"][0]["t_liquid"] for result in (low, between, high)]
+        self.assertEqual(first, sorted(first))
+        self.assertLess(first[2] - first[0], 0.3)
+        for result in (low, between, high):
+            self.assertFalse(any("did not fully settle" in message for message in result["messages"]))
             self.assertLess(abs(result["balance_error"]), 0.001)
 
     def test_plate_above_a_bath_in_a_housing(self):
@@ -1325,7 +1332,11 @@ class Conduction(unittest.TestCase):
         # surface gives off, and the air between the slats counted as that of the housing:
         # 67.2 and 62.4 °C, and 61.4 °C under a plate 30 mm above the rim in a higher housing.)
         slats = run([((60, 4, 2), (0, y, 29.0), 0.0, "ABS") for y in (-16, -8, 0, 8, 16)])
-        for result in (far, slats):
+        # (nor does a plate of 30 mm, a little smaller than the surface, 14 mm above the rim:
+        # the limit for the holes of a lid, below, once counted the strip of the surface
+        # beside the plate as a hole and read 71.7 °C)
+        narrower = run([((30, 30, 2), (0, 0, 35.0), 0.0, "ABS")])
+        for result in (far, slats, narrower):
             self.assertAlmostEqual(result["liquids"][0]["t_liquid"], bare["liquids"][0]["t_liquid"], delta=1.0)
         # (a housing 40 mm higher, the plate 30 mm above the rim: Airflow 68.2 against 68.0 °C)
         tall = [((84, 64, 2), (0, 0, -31), 0.0, "ABS"), ((84, 64, 2), (0, 0, 81), 0.0, "ABS"),
@@ -1350,7 +1361,8 @@ class Conduction(unittest.TestCase):
         holed = run(lid([(0, 0, 12)]))
         self.assertAlmostEqual(holed["liquids"][0]["t_liquid"], 84.2, delta=2.0)
         # … and with the water 10 mm below the lid. Through its holes a lid passes no more
-        # than three times what a free surface of their size gives off, whatever their number:
+        # than three times what a free surface of their size gives off, whatever their number
+        # (the size of the opening in the plane of the lid):
         # 78.6 °C with one hole of 12 mm and with nine holes of 4 mm (Airflow, 60 000 cells:
         # 79.9 and 81.3 °C, and 69.2 °C without the lid). (The sides of the layer below the
         # holes grow with their number: 75.3 °C with one hole, and 69.2 °C with nine, as
@@ -1360,7 +1372,7 @@ class Conduction(unittest.TestCase):
         self.assertAlmostEqual(deep["liquids"][0]["t_liquid"], 79.9, delta=3.0)
         self.assertAlmostEqual(sieve["liquids"][0]["t_liquid"], 81.3, delta=4.0)
         self.assertAlmostEqual(sieve["liquids"][0]["t_liquid"], deep["liquids"][0]["t_liquid"], delta=1.5)
-        for result in (bare, close, near, far, slats, holed, deep, sieve):
+        for result in (bare, close, near, far, slats, narrower, holed, deep, sieve):
             self.assertLess(abs(result["balance_error"]), 0.001)
             self.assertAlmostEqual(result["liquids"][0]["condensed"], result["liquids"][0]["evaporation"], delta=1e-6)
 

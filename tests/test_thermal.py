@@ -1166,8 +1166,10 @@ class Conduction(unittest.TestCase):
 
         # a cup with 5 W and an unheated one in one closed plastic housing: the cold water
         # gives off next to nothing, so the warm water reads the same with and without the
-        # evaporation of the cold one, 66.2 °C (the Airflow solver: 0.07 K apart). (One film
-        # from the mean of both surfaces: the cold water weakened it, 68.1 °C.)
+        # evaporation of the cold one, 66.2 °C. (One film from the mean of both surfaces: the
+        # cold water weakened it, 68.1 °C. The Airflow solver, for cups with 8 and 1 W in an
+        # aluminium housing held at 25 °C: 73.55 °C with and 73.62 °C without the evaporation
+        # of the cool one.)
         blocks = shifted(cup(40, 40, 40, 3, 5.0), -30.0) + shifted(cup(40, 40, 40, 3, 0.0), 30.0) + housing(144)
         both = solve(blocks, "thermal", cell_mm=2.0, conditions=[bath((0, TOP)), bath((5, TOP))])
         alone = solve(blocks, "thermal", cell_mm=2.0, conditions=[bath((0, TOP)), bath((5, TOP), evaporation=False)])
@@ -1175,9 +1177,18 @@ class Conduction(unittest.TestCase):
         self.assertAlmostEqual(both["liquids"][0]["t_liquid"], 66.2, delta=1.5)
         self.assertLess(both["liquids"][1]["condensed"], 0.05)
         self.assertLess(abs(both["balance_error"]), 0.001)
+        # the same with the cold water 20 mm lower: 66.2 °C both ways. (The film of every
+        # surface took the mean height of the air above all surfaces of the space: 67.2 °C
+        # with the evaporation of the cold water, which gives off 0.01 W.)
+        low, low_alone = (solve(blocks, "thermal", cell_mm=2.0, conditions=[
+            bath((0, TOP)), bath((5, TOP), fill_z=-10.0, evaporation=on)]) for on in (True, False))
+        self.assertAlmostEqual(low["liquids"][0]["t_liquid"], low_alone["liquids"][0]["t_liquid"], delta=0.3)
+        self.assertAlmostEqual(low["liquids"][0]["t_liquid"], 66.2, delta=1.5)
         # three cups with 0.5, 3 and 8 W in one housing: the run settles in 23 iterations.
-        # (Faces of the housing near the dew point swung between two states: all 60
-        # iterations, and a warning for 0.06 K that did not settle.)
+        # (With one film for all surfaces, faces of the housing near the dew point swung
+        # between two states: all 60 iterations, and a warning for 0.06 K that did not
+        # settle. It settles by the film of every surface; the smaller shares in which the
+        # solver takes the condensation when the change stalls are not needed for it.)
         blocks = sum((shifted(cup(40, 40, 40, 3, power), 50.0 * (k - 1)) for k, power in enumerate((0.5, 3.0, 8.0))),
                      []) + housing(184)
         three = solve(blocks, "thermal", cell_mm=2.0, conditions=[bath((5 * k, TOP)) for k in range(3)])
@@ -2002,6 +2013,39 @@ class Airflow(unittest.TestCase):
         self.assertAlmostEqual(on_parts, warm["evaporation"] + cool["evaporation"], delta=0.01 * on_parts)
         self.assertAlmostEqual(warm["condensed"], warm["evaporation"], delta=0.01 * warm["evaporation"])
         self.assertAlmostEqual(warm["condensed"] + cool["condensed"], on_parts, delta=0.01 * on_parts)
+
+    def test_bath_over_two_air_spaces(self):
+        # one bath condition over two cups with 5 W each: one closed by its own lid, the other
+        # open under an aluminium plate 3 mm above its rim, where a third cup with a bath of
+        # its own stands beside it. The first liquid lies under two air spaces, the closed cup
+        # and the open air. Of its vapour 0.66 W condense on the lid and 0.94 W on the plate,
+        # of the other liquid's 1.62 W on the plate, and the liquids' figures add up to the
+        # line Condensation, whichever of the two cups comes first along x. (The air space of
+        # a liquid was that of its first cell: the 0.66 W on the lid belonged to no liquid,
+        # and in the mirror image of the model the first liquid read 1.85 W for 1.62 W.)
+        def shifted(blocks, dx):
+            return [(size, (at[0] + dx, at[1], at[2]), power, material) for size, at, power, material in blocks]
+
+        found = []
+        for side in (1.0, -1.0):
+            blocks = shifted(cup(40, 40, 40, 3, 5.0), -70.0 * side) + cup(40, 40, 40, 3, 5.0) + \
+                shifted(cup(40, 40, 40, 3, 5.0) + [((40, 40, 3), (0, 0, 21.5), 0.0, "ABS")], 70.0 * side) + \
+                [((150, 60, 3), (-35.0 * side, 0, 24.5), 0.0, "Aluminium")]
+            result = solve(blocks, "airflow", flow_max_cells=20000, flow_space=25.0, flow_above=60.0, flow_below=15.0,
+                           conditions=[("bath", (TOP, (10, TOP)), {"fill_auto": False, "fill_z": 10.0, "evaporation": True}),
+                                       ("bath", ((5, TOP),), {"fill_auto": False, "fill_z": 20.0, "evaporation": True})])
+            self.assertTrue(result["converged"], result["messages"])
+            parts = {entry["name"]: entry["heat"] for entry in result["condensation"]}
+            self.assertEqual(sorted(parts), ["B15", "B16"])
+            double, single = result["liquids"]
+            self.assertAlmostEqual(double["condensed"] + single["condensed"], sum(parts.values()),
+                                   delta=0.01 * sum(parts.values()))
+            # (the lid is reached by the vapour of its own cup alone)
+            self.assertGreater(double["condensed"], parts["B15"] + 0.5)
+            self.assertLess(double["condensed"], double["evaporation"])
+            found.append((double["condensed"], single["condensed"]))
+        self.assertAlmostEqual(found[0][0], found[1][0], delta=0.05 * found[0][0])
+        self.assertAlmostEqual(found[0][1], found[1][1], delta=0.05 * found[0][1])
 
     def test_baths_under_a_lid_and_open(self):
         # two cups in one room, 70 mm apart: one with 1 W under a plastic lid with a hole of

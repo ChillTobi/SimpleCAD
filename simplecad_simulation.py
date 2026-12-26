@@ -7629,10 +7629,9 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                            # per surface: its liquid, its space, the open faces …
                            "body": top_body, "group": group, "share": evaporation_share[top_body],
                            "surface": surface, "wet": wet_faces,
-                           # per space: the height of the air above its surfaces, and whether no
-                           # liquid has an open face in it (sealed, see _surface_vapour)
-                           "height": np.bincount(group, surface * heights[kept], spaces) /
-                           np.bincount(group, surface, spaces),
+                           "height": np.asarray(heights, float)[kept],     # (of the air above it)
+                           # per space: whether no liquid has an open face in it (sealed, see
+                           # _surface_vapour)
                            "sealed": np.bincount(group, [len(faces) for faces in wet_faces], spaces) == 0,
                            "dry": np.zeros(spaces, bool),
                            "c": np.zeros(len(pair_of)), "load": np.zeros(len(pair_of)), "started": False,
@@ -7705,17 +7704,19 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
             if not len(mine) or e_each.max() <= bottom:
                 continue
             # the layer of air above the surfaces: warm and humid air below colder and drier
-            # air turns over. Every surface has the film of its own temperature and vapour,
-            # and the faces that of the surfaces by the vapour that each holds more than the
-            # air at the faces. (With one film from the mean of all surfaces, an unheated
-            # liquid that gave off nothing weakened the film of the warm one beside it: 69.6 °C
-            # for 66.1 °C in a cup beside a tray of cold water in one housing.)
+            # air turns over. Every surface has the film of its own temperature and vapour and
+            # of the height of air above it, and the faces that of the surfaces by the vapour
+            # that each holds more than the air at the faces. (With one film from the mean of
+            # all surfaces, an unheated liquid that gave off nothing weakened the film of the
+            # warm one beside it: 69.6 °C for 66.1 °C in a cup beside a tray of cold water in
+            # one housing, and with the mean height alone still 67.3 °C where the tray's water
+            # stood 20 mm lower.)
             area = dew["surface"][surfaces]
             above = dew["area"][mine] * (dew["ceiling"][mine] if dew["ceiling"][mine].any() else 1.0)
             t_above = float((above * t_up[mine]).sum() / above.sum())
             e_above = float((above * e_up[mine]).sum() / above.sum())
             mean_k = 0.5 * (t_each[surfaces] + t_above) + 273.15
-            height = max(dew["height"][position], h)
+            height = np.maximum(dew["height"][surfaces], h)
             film = 2.0 * AIR_CONDUCTIVITY * _layer_nusselt(
                 t_each[surfaces] - t_above + VAPOUR_LIFT * (e_each - e_above) * mean_k, height, mean_k) / \
                 height / (AIR_HEAT_CAPACITY * VAPOUR_LEWIS)                          # kg/(m²·s)
@@ -8289,9 +8290,10 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
             if change > previous_change:          # oscillating: damp the coefficient update
                 relaxation = max(0.3, relaxation * 0.6)
             # (faces near the dew point of the air above a liquid can swing between two states
-            # with a change that neither grows nor falls: three cups of 0.5, 3 and 8 W in one
-            # housing took all 60 iterations with 0.06 K left. The condensation is taken in
-            # smaller shares then.)
+            # with a change that neither grows nor falls; the condensation is taken in smaller
+            # shares then. A safeguard: three cups of 0.5, 3 and 8 W in one housing took all 60
+            # iterations with 0.06 K left while their surfaces shared one film, and 20 with
+            # this. With the film of every surface no case is known that needs it.)
             stalled = stalled + 1 if dew is not None and 0.9 * previous_change < change < 1.0 else 0
             if stalled >= 3:
                 stalled, dew_share = 0, max(0.25, 0.5 * dew_share)
@@ -13328,21 +13330,33 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
         total = np.maximum(sum(gives), 1e-30)
         for item, given in zip(evaporation, gives):
             item["condensed"] = float((per_space * given / total).sum())
-        sharing = np.bincount([int(air_space[item["above"]][0]) for item in evaporation
-                               if item["rate"] is not None and len(item["above"])], minlength=len(per_space))
+        # (per liquid and air space: one bath condition can lie over two containers, whose
+        # surfaces are under different air spaces. Counted by the first cell of a liquid alone,
+        # what condensed on the lid of its closed cup belonged to no liquid where its other
+        # cup shared the open air with a second liquid.)
+        present = [np.unique(air_space[item["above"]]) if item["rate"] is not None and len(item["above"])
+                   else np.zeros(0, np.int64) for item in evaporation]
+        sharing = np.bincount(np.concatenate(present + [np.zeros(0, np.int64)]).astype(np.int64),
+                              minlength=len(per_space))
         if (sharing > 1).any() and "matrix" in vapour_system:
             face_space = air_space[condensing["air"]]
+            credit = {id(item): per_space * given / total for item, given in zip(evaporation, gives)}
             own, among = [], []
             for item, g, excess in vapour_system["surfaces"]:
-                space = int(air_space[item["above"]][0]) if len(item["above"]) else -1
-                if space < 0 or sharing[space] < 2 or item["rate"] is None:
+                if item["rate"] is None or not len(item["above"]):
+                    continue
+                at = air_space[item["above"]]
+                if not (sharing[at] > 1).any():
                     continue
                 # (counted from the driest face of the space where it is sealed: only the
                 # differences of the vapour mean anything there)
-                levels = vapour_system["levels"][vapour_system["spaces"] == space]
-                least = float(levels.min()) if item["floor"] < 0.0 and len(levels) else 0.0
+                least = np.zeros(len(per_space))
+                if item["floor"] < 0.0:
+                    for space in np.unique(at[sharing[at] > 1]):
+                        levels = vapour_system["levels"][vapour_system["spaces"] == space]
+                        least[space] = float(levels.min()) if len(levels) else 0.0
                 rhs = np.zeros(T.size)
-                np.add.at(rhs, item["above"], g * np.maximum(excess - least, 0.0))
+                np.add.at(rhs, item["above"], np.where(sharing[at] > 1, g * np.maximum(excess - least[at], 0.0), 0.0))
                 rhs[vapour_system["hold"].ravel()] = 0.0
                 size = float(np.linalg.norm(rhs))
                 trace = np.zeros(T.size)
@@ -13352,27 +13366,35 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
                     if np.all(np.isfinite(found)):
                         trace = np.maximum(found, 0.0)
                 own.append(trace[condensing["air"]]); among.append(item)
-            if own:
-                every = np.maximum(sum(own), 1e-300)
-                for item, mine in zip(among, own):
-                    here = face_space == air_space[item["above"]][0]
-                    if float(sum(other[here].sum() for other in own)) > 0.0:
-                        item["condensed"] = float((condensing["heat"] * mine / every)[here].sum())
+            every = np.maximum(sum(own), 1e-300) if own else None
+            for space in np.nonzero(sharing > 1)[0] if own else []:
+                here = face_space == space
+                group = [n for n, item in enumerate(among) if space in air_space[item["above"]]]
+                if not group or float(sum(own[n][here].sum() for n in group)) <= 0.0:
+                    continue
+                traced = np.array([float((condensing["heat"] * own[n] / every)[here].sum()) for n in group])
                 # (the vapour of each counts in full there, what a liquid gives off less what
                 # it takes from the others does not: in a sealed space the cooler of two
                 # liquids was credited with many times what it evaporates. It keeps what it
-                # evaporates, and the rest goes to the others of its space by what they
-                # evaporate beyond their own share.)
-                for space in {int(air_space[item["above"]][0]) for item in among}:
-                    group = [item for item in among if int(air_space[item["above"]][0]) == space]
-                    net = np.array([max(float(item.get("heat", 0.0)), 0.0) for item in group])
-                    traced = np.array([item["condensed"] for item in group])
-                    kept = np.minimum(traced, net)
-                    spare, more = float((traced - kept).sum()), net - kept
-                    if spare > 0.0 and more.sum() > 0.0:
-                        kept = kept + min(spare, float(more.sum())) * more / more.sum()
-                    for item, value in zip(group, kept):
-                        item["condensed"] = float(value)
+                # evaporates into this space, and the rest goes to the others of the space
+                # by what they evaporate beyond their own share.)
+                net = []
+                for n in group:
+                    item = among[n]
+                    each = np.bincount(air_space[item["above"]], surface_vapour(item, flat_T[item["cells"]]),
+                                       len(per_space))
+                    whole = float(each.sum())
+                    net.append(max(float(item.get("heat", 0.0)) * float(each[space]) / whole
+                                   if whole != 0.0 else 0.0, 0.0))
+                net = np.array(net)
+                kept = np.minimum(traced, net)
+                spare, more = float((traced - kept).sum()), net - kept
+                if spare > 0.0 and more.sum() > 0.0:
+                    kept = kept + min(spare, float(more.sum())) * more / more.sum()
+                for n, value in zip(group, kept):
+                    credit[id(among[n])][space] = float(value)
+            for item in among:
+                item["condensed"] = float(credit[id(item)].sum())
         if condensation_results:
             names = ", ".join(f"'{entry['name']}' {entry['heat']:.3g} W" for entry in condensation_results[:4])
             summary.append(

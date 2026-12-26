@@ -35,12 +35,16 @@ import numpy as np
 
 import SimpleCAD as cad        # the running application (SimpleCAD.load_addon registers it)
 
-PATH_VERSION = 4               # part of every key: a changed algorithm makes stored paths outdated
+PATH_VERSION = 5               # part of every key: a changed algorithm makes stored paths outdated
 CHORD = 0.002                  # mm, largest chord error of the polygons offsets are made with
 SNAP = 0.0035                  # mm, distance of an offset polygon from the circle it belongs to
 SLACK = 0.006                  # mm, the part may come this much closer than the tool radius
 WALL = 0.05                    # mm of material beside a contour that have to stay, else its wall is gone
 WALL_SEEN = 0.3                # mm beside a contour the checks look at, see _keep
+TRACED = 0.041                 # mm, a wall this close to a drawn contour is the one it was drawn along
+                               # (the checks report what goes more than 0.05 mm into the part; they walk an
+                               # arc in chords, 0.005 mm, and its path may be SNAP off: that has to fit in)
+MOST_PASSES = 2000             # more passes than this are a slip of the pen, not a job
 ON_EDGE = 0.1                  # mm, a line may run this far inside the part and is still on its edge
 MAX_SAG = 0.2                  # mm, a bore whose facets reach in farther is no bore
 REST_AREA = 0.05               # mm2, uncut patches smaller than this are not worth a message
@@ -831,6 +835,10 @@ def sketch_loops(sketch):
     for edges in sketch.profile_loop_edges():
         if edges[0]["kind"] == "line" and "a" not in edges[0]:              # an ellipse
             segs = fit_loop([e["pts"][0] for e in edges], 0.005)
+            if len(segs) == 1 and segs[0]["kind"] == "arc":     # one arc all around: it is nearly a circle
+                c, r, _ = _circle(np.array([e["pts"][0] for e in edges], float))
+                a = (c[0] + r, c[1])
+                segs = [{"kind": "circle", "c": c, "r": r, "ccw": True, "a": a, "b": a}]
         else:
             segs = []
             for e in edges:
@@ -881,6 +889,31 @@ def sketch_snapshot(entry):
     frame, loops, points, signature = _plain_sketch(entry["sketch"])
     return {"name": entry["name"], "frame": frame, "loops": loops, "points": points,
             "signature": signature}
+
+
+def snapshot_damage(snapshot):
+    """What is wrong with a sketch snapshot from a file, "" when it is what sketch_snapshot has made. It
+    must not be milled when it is not: a scaled frame or a moved corner looks like any other sketch."""
+    frame, loops = np.asarray(snapshot["frame"], float), snapshot["loops"]
+    if frame.shape != (4, 3) or not np.isfinite(frame).all():
+        return "its plane is not valid"
+    if np.abs(frame[1:] @ frame[1:].T - np.eye(3)).max() > 1e-6:
+        return "the axes of its plane are not at right angles or not of the length 1"
+    plain = lambda value: json.loads(json.dumps(value, default=cad._json_default))
+    if plain(snapshot.get("signature")) != plain(_snapshot_signature(snapshot["frame"], loops, snapshot["points"])):
+        return "its contours are not those that were stored"
+    fresh = []
+    for loop in loops:
+        pts = _polygon(loop["segs"], cad.CURVE_CHORD_TOL)
+        fresh.append({"pts": [tuple(p) for p in pts.tolist()], "area": _signed_area(pts)})
+        known = np.asarray(loop["pts"], float).reshape(-1, 2)
+        if known.shape != pts.shape or not np.allclose(known, pts, atol=1e-5) or \
+                not math.isclose(float(loop["area"]), fresh[-1]["area"], rel_tol=1e-5, abs_tol=1e-5):
+            return "its contours are not those that were stored"
+    if [(loop.get("depth"), loop.get("parent")) for loop in loops] != \
+            [(loop["depth"], loop["parent"]) for loop in nest_loops(fresh)]:
+        return "which of its contours are islands is not what was stored"
+    return ""
 
 
 def sketch_signature(entry):
@@ -1020,6 +1053,7 @@ class PartGeometry:
         up = self._normal[:, 2] if self.closed else np.abs(self._normal[:, 2])
         self._seen = np.flatnonzero(up > 1e-9)                    # triangles a view from above needs
         self._span = (P[self._seen, :, 2].min(1), P[self._seen, :, 2].max(1))
+        self._covered = None                       # see covered
         self._above, self._rounded, self._grown, self._signatures = OrderedDict(), OrderedDict(), OrderedDict(), {}
         self._levels = self._holes = None
 
@@ -1139,6 +1173,13 @@ class PartGeometry:
     def silhouette(self):
         """Region of the whole part seen from the spindle."""
         return self.region_above(self.low[2] - 1.0)
+
+    def covered(self):
+        """The silhouette without its holes: everything inside of the outline of the part."""
+        region = self.silhouette()
+        if self._covered is None or self._covered[0] is not region:
+            self._covered = region, region.filled()
+        return self._covered[1]
 
     def outline(self):
         """Loops of the silhouette (through holes are loops of depth 1)."""
@@ -1447,6 +1488,10 @@ class PartGeometry:
         snapshot = next((s for s in sketches if s["name"] == ref["name"]), None)
         if snapshot is None:
             raise CamError(f"The sketch '{ref['name']}' is not in the job.")
+        if snapshot.get("damaged"):
+            raise CamError(f"The copy of the sketch '{ref['name']}' in this job is damaged ({snapshot['damaged']}): "
+                           "press Update to read it again. If the project does not have the sketch any more, take it "
+                           "out of the operation and choose another one.")
         O, u, v, w = (np.asarray(vector, float) for vector in snapshot["frame"])
         if abs(float(w @ self.axes[2])) < 1 - 1e-6:
             raise CamError(f"The sketch '{ref['name']}' is not parallel to the table: it cannot be used "
@@ -1705,14 +1750,16 @@ def operation_key(job, op):
     tool = _job_tool(job, op.get("tool"))
     setup = job["setup"]
     names = {ref.get("name") for ref in op.get("geometry", ()) if ref.get("kind") == "sketch"}
-    sketches = [[s["name"], s.get("signature") or _snapshot_signature(s["frame"], s["loops"], s.get("points", ()))]
+    sketches = [[s["name"], bool(s.get("damaged")),
+                 s.get("signature") or _snapshot_signature(s["frame"], s["loops"], s.get("points", ()))]
                 for s in job.get("sketches", ()) if s["name"] in names]
     machine = job.get("machine")
     data = cutting_data(op, tool, job.get("material"), machine)
     faces = [_value(other, "depth") if other.get("depth") is not None else None
              for other in _faces_before(job, op)] if op.get("top", "auto") in ("auto", "part") else []
     return _digest([PATH_VERSION, geometry_key(job),
-                    {k: v for k, v in op.items() if k not in ("uid", "name", "enabled", "moved") and not k.startswith("_")},
+                    {k: v for k, v in op.items() if k not in ("uid", "name", "enabled", "moved", "confirmed") and
+                     not k.startswith("_")},
                     {k: v for k, v in (tool or {}).items() if k not in ("data",) and not k.startswith("_")},
                     data, sketches, faces, job.get("material") in METALS, _value(setup, "clearance", 10.0), _value(setup, "retract", 2.0)])
 
@@ -1734,6 +1781,7 @@ class _Builder:
     def __init__(self, retract, cancelled=None):
         self.retract, self.cancelled = float(retract), cancelled
         self.allowed, self.tabs, self.keeps = [], [], []       # see _allow, _tab_place, _keep
+        self.lines = []                # like allowed: what a contour cut on its line takes of the part
         self.moves, self.start, self.pos = [], None, None
 
     def check(self):
@@ -2006,7 +2054,11 @@ class _Way:
 
 def _levels(top, bottom, stepdown):
     """Heights of the passes: equal steps, the last one exactly at the bottom."""
-    n = max(1, int(math.ceil((top - bottom) / stepdown - 1e-6)))
+    n = (top - bottom) / stepdown
+    if not n <= MOST_PASSES:
+        raise CamError(f"{top - bottom:g} mm in steps of {stepdown:g} mm are {n:.4g} passes, more than the "
+                       f"{MOST_PASSES} that can be made: check the depth and the step.")
+    n = max(1, int(math.ceil(n - 1e-6)))
     return [top - (top - bottom) * k / n for k in range(1, n)] + [bottom]
 
 
@@ -2267,28 +2319,77 @@ def _is_solid(region, bottom, g):
     return bool(_patches(g.region_above(bottom + 1e-3).meet(region.offset(-0.02))))
 
 
-def _allow(b, log, region, bottom, g, sketch, deep=None, tip=None):
+def _to_edges(points, edges):
+    """Distance of every point from the nearest edge of an outline."""
+    p, d = edges[:, :2], edges[:, 2:] - edges[:, :2]
+    long, out = np.maximum((d * d).sum(1), 1e-30), np.zeros(len(points))
+    step = max(1, int(2e6 // max(len(edges), 1)))
+    for k in range(0, len(points), step):
+        w = points[k:k + step, None] - p
+        t = np.clip((w * d).sum(2) / long, 0.0, 1.0)
+        out[k:k + step] = np.sqrt(((w - d * t[:, :, None]) ** 2).sum(2).min(1))
+    return out
+
+
+def _gap(a, b):
+    """Distance of two regions that do not overlap: one end of it is always a corner."""
+    return min(float(_to_edges(a.edges[:, :2], b.edges).min()), float(_to_edges(b.edges[:, :2], a.edges).min()))
+
+
+def _off_part(cut, g, drawn=None):
+    """(distance from the part, whether some of it is in the stock) when what a sketch cuts lies completely
+    beside the part, seen from the spindle; None when it touches the part or runs around a body of it (and in a
+    window of the part, which is inside of its outline). drawn: the region of the sketch itself."""
+    outline, drawn = g.covered(), cut if drawn is None else drawn
+    if cut.empty or outline.empty:
+        return None
+    least = min(REST_AREA, 0.25 * cut.area)
+    around = cut.filled()
+    if _patches(cut.meet(outline), least) or any(
+            body.minus(around).area < max(least, 1e-3 * body.area) for body in outline.pieces(least) or [outline]):
+        return None
+    (x0, y0), (x1, y1) = g.stock_low[:2], g.stock_high[:2]
+    stock = Region(_cross_section([np.array([(x0, y0), (x1, y0), (x1, y1), (x0, y1)], float)]))
+    return _gap(drawn, outline) if drawn.meet(outline).empty else 0.0, bool(_patches(cut.meet(stock), least))
+
+
+def _off_message(log, what, distance, in_stock, error=None, where=""):
+    """Says that something drawn is not on the part. error: whether it is one, by default outside of the stock.
+    where: the place, for messages"""
+    far = f"{distance:.2f} mm away from it" if distance > 0.005 else "directly at its edge"
+    place = "in the stock: only stock is cut there, nothing of the part" if in_stock else \
+        "and outside of the stock: there is nothing to cut"
+    log.add("error" if (not in_stock if error is None else error) else "warning", "beside",
+            f"{what} completely beside the part, {far}{where}, {place}. Check whether it is in the right place: an "
+            "imported file can have other coordinates than the sketch, or the sketch or the part was moved.")
+
+
+def _allow(b, log, region, bottom, g, sketch, deep=None, tip=None, note=""):
     """The user's sketch and depth say that the solid part is cut in this region down to `bottom`:
     the toolpath carries it for the checks, and a warning tells it. The region has to come from the
     sketch, never from the path. deep: how deep that is in the part; tip: (centre, height of the tip
-    of a drill per mm of radius)."""
+    of a drill per mm of radius); note: what else the warning says."""
     if deep is None:
         deep = _region_floor(region, g) - max(bottom, float(g.low[2]))
+        if deep < 1e-3:                                    # (only a narrow strip of it is in the part)
+            deep = _region_floor(region.meet(g.region_above(bottom + 1e-3)), g) - max(bottom, float(g.low[2]))
     log.add("warning", "solid", f"cuts {deep:.2f} mm deep into the solid part where the sketch '{sketch}' says so" +
-            (" (through the part)" if bottom < g.low[2] + 1e-3 else "") + f", from the side {g.up}.")
+            (" (through the part)" if bottom < g.low[2] + 1e-3 else "") + f", from the side {g.up}.{note}")
     item = {"region": [[(float(x), float(y)) for x, y in p] for p in region.cs.to_polygons()], "bottom": float(bottom)}
     if tip is not None:
         item["tip"] = {"c": [float(x) for x in tip[0]], "slope": float(tip[1])}
     b.allowed.append(item)
 
 
-def _keep(b, region, side, label):
+def _keep(b, region, side, label, bottom, drawn=True):
     """What stands beside a contour or the outline of a pocket when it is cut, as a narrow strip along it:
-    the check looks whether another operation takes it away."""
+    the check looks whether another operation takes it away. bottom: how deep the cut beside it goes;
+    drawn: whether it comes from a sketch, not from the part."""
+    polygons = lambda area: [[(float(x), float(y)) for x, y in p] for p in area.cs.to_polygons()]
     strip = region.minus(region.offset(-WALL_SEEN)) if side == "outside" else region.offset(WALL_SEEN).minus(region)
     if not strip.empty:
-        b.keeps.append({"region": [[(float(x), float(y)) for x, y in p] for p in strip.cs.to_polygons()],
-                        "label": label})
+        b.keeps.append({"region": polygons(strip), "contour": polygons(region), "label": label, "side": side,
+                        "bottom": float(bottom), "drawn": bool(drawn)})
 
 
 def _swath(region, side, r, leave, finish):
@@ -2311,8 +2412,39 @@ class _Contour:
 
     def __init__(self, region, side, bottom=None, name="", sketch=None, label=""):
         self.region, self.side, self.bottom, self.name = region, side, bottom, name
-        self.sketch, self.own, self.keep = sketch, None, Region(_cross_section([]))
+        self.sketch, self.own, self.keep, self.leave = sketch, None, Region(_cross_section([])), 0.0
         self.label, self.near = label or name or "the outline", []
+        self.traced, self._barriers = False, {}
+
+    def barrier(self, g, z, size):
+        """Where the centre of the tool may not go for the part above z, `size` its distance from the part.
+        A sketch drawn along a wall of the part may be a little off: with .traced set, what stands not more
+        than TRACED into the cut belongs to the wall."""
+        if not self.traced:
+            return g.region_grown(z, size)
+        part = g.region_above(z)
+        known = self._barriers.get((id(part), size))
+        if known is None or known[0] is not part:
+            known = self._barriers[id(part), size] = (part, self.others(part).offset(size))
+        return known[1]
+
+    def others(self, part):
+        """The part without the wall the contour was drawn along."""
+        edge = self.leave + TRACED
+        return part.minus(self.region.offset(edge)) if self.side == "outside" else \
+            part.meet(self.region.offset(-edge))
+
+    def wall_past(self, part, path, size):
+        """Of what stops the tool on the path of a .traced contour: (how far the wall it was drawn along stands
+        past it, 0 when that does not stop it, whether anything else does). size: as for barrier()."""
+        past, rest = 0.0, Region(_cross_section([]))
+        for piece in self.others(part).pieces(0.0):
+            far = float(_to_edges(piece.edges[:, :2], self.region.edges).max())
+            if far > WALL_SEEN + self.leave:
+                rest = rest.plus(piece)
+            elif far > past and _blocked(path, piece.offset(size)):
+                past = far
+        return past, bool(_blocked(path, rest.offset(size)))
 
 
 def _sketch_label(ref):
@@ -2357,7 +2489,9 @@ def _allowance(op, key):
 
 
 def _value_bottom(op, g):
-    depth = _value(op, "depth")
+    depth = _value(op, "depth", math.nan)
+    if math.isnan(depth):
+        raise CamError("The depth is not a number: enter it again.")
     if depth <= 0.0:
         raise CamError("The depth is zero: nothing to cut.")
     return float(g.high[2]) - depth
@@ -2416,7 +2550,7 @@ def _solid_along(path, contour, bottom, g, r, leave):
     if contour.side == "on":
         solid = g.region_above(bottom + 1e-3).offset(-ON_EDGE)
         return not solid.empty and sum(e - a for a, e in _blocked(path, solid)) > ON_EDGE
-    blocked = _blocked(path, g.region_grown(bottom + 1e-3, r + leave - SLACK))
+    blocked = _blocked(path, contour.barrier(g, bottom + 1e-3, r + leave - SLACK))
     return sum(e - a for a, e in blocked) > 0.99 * path.length
 
 
@@ -2628,6 +2762,12 @@ def _generate_profile(job, op, g, tool, b, log, stepdown, progress):
     jobs = []                                   # (outer path?, path of the wall, contour, ...)
     for contour in contours:
         M, side = contour.region, contour.side
+        contour.leave = leave
+        if contour.sketch is not None:
+            cut = M if side == "inside" else M.plus(_swath(M, side, r, leave, finish if side == "outside" else 0.0))
+            off = _off_part(cut, g, M)
+            if off is not None:
+                _off_message(log, f"{contour.label[0].upper() + contour.label[1:]} lies", *off)
         if side == "on":
             wall, rough, finish_here = M, None, 0.0
         else:
@@ -2651,7 +2791,16 @@ def _generate_profile(job, op, g, tool, b, log, stepdown, progress):
             _rest_message(log, rest, d, lambda size: sum(p.area for p in _patches(left(size))))
         if value is not None and contour.sketch is not None:
             swath = _swath(M, side, r, leave, finish_here).minus(contour.keep)
-            contour.own = swath if _is_solid(swath, value, g) else None
+            # (all of the part in there that is not the wall the contour was drawn along)
+            # (on the line there is none: a narrow strip counts as soon as the checks could call it a cut)
+            # (a groove as wide as the tool: the film the polygons of its arcs leave there does not count, and it
+            # does not stop the tool either, as it is thinner than SLACK, see barrier; with stock to leave, which
+            # the barrier keeps on every wall, it would)
+            film = 0.8 * SLACK if leave <= 0.0 else 0.0
+            solid = _is_solid(swath, value, g) or not g.region_above(value + 1e-3).meet(
+                swath.offset(-TRACED)).empty if side == "on" else \
+                not contour.others(g.region_above(value + 1e-3)).meet(swath.offset(-film)).empty
+            contour.own = swath if solid else None
         # the material is on the right for climb: outlines run clockwise when it is inside of them
         turn_round = (side != "inside") == climb
         def oriented(region):
@@ -2680,6 +2829,7 @@ def _generate_profile(job, op, g, tool, b, log, stepdown, progress):
             group.remove(best); order.append(best)
             here = best["path"].point(0.0)
     lost = lost_entry = lost_near = 0.0
+    past, other_places = {}, False              # sketches a little inside of their wall, see _Contour.wall_past
     near, missed, kept = [], [], []             # contours in each other's way, those not cut at all for it
     done, limits, stock, told = 0, {}, None, []
     for number, item in enumerate(order):
@@ -2695,7 +2845,9 @@ def _generate_profile(job, op, g, tool, b, log, stepdown, progress):
         if bottom > top - 1e-6:
             log.add("error", "depth", "The bottom of the cut is not below the top of the material: nothing to cut.")
             continue
-        levels = _levels(top, bottom, stepdown)
+        levels, grow = _levels(top, bottom, stepdown), r + leave - SLACK
+        if contour.sketch is not None and side != "on" and contour.own is None and not contour.traced:
+            contour.traced = any(_blocked(p, g.region_grown(levels[-1] + 1e-3, grow)) for p in [path] + item["rough"])
         if value is None and (contour.sketch is not None or side == "on") and \
                 _solid_along(path, contour, bottom, g, r, leave):
             where = f"the sketch '{contour.sketch}'" if contour.sketch is not None else contour.label
@@ -2716,7 +2868,6 @@ def _generate_profile(job, op, g, tool, b, log, stepdown, progress):
                 places = _tab_stretches(path.length, _tab_places(path, count, width, d, stock.holds(
                     number, item, free, width)), 0.5 * d)
                 _tab_message(log, item, len(room), len(places), count, r, leave)
-        grow = r + leave - SLACK
         others = contour.keep.offset(r - SLACK)
         def stop_at(path):
             beside = _blocked(path, others)
@@ -2724,18 +2875,22 @@ def _generate_profile(job, op, g, tool, b, log, stepdown, progress):
                 return [beside for _ in levels]
             out, before = [], None
             for z in levels:
-                region = g.region_grown(z + 1e-3, grow)
+                region = contour.barrier(g, z + 1e-3, grow)
                 if region is not before:             # (the part is mostly the same at all levels)
                     found, before = _merge(_blocked(path, region) + beside), region
                 out.append(found)
             return out
         if side == "on" and contour.own is None and _blocked(path, g.region_grown(levels[-1] + 1e-3, r - SLACK)):
             log.add("warning", "on", "The tool centre runs on the outline: it cuts into the part by up to its radius.")
+            if contour.sketch is None or value is None:
+                b.lines.append({"region": [[(float(x), float(y)) for x, y in p] for p in
+                                           _swath(contour.region, side, r, 0.0, 0.0).cs.to_polygons()],
+                                "bottom": float(bottom)})
         keep_out = None
         if contour.own is not None:                # the arcs to the wall stay in the cut as well
             keep_out = g.region_above(levels[-1] + 1e-3).minus(contour.own).offset(r - SLACK)
         elif side != "on":
-            keep_out = g.region_grown(levels[-1] + 1e-3, grow)
+            keep_out = contour.barrier(g, levels[-1] + 1e-3, grow)
         if keep_out is not None:
             keep_out = keep_out.plus(others)
         wall = item["wall"]
@@ -2773,7 +2928,15 @@ def _generate_profile(job, op, g, tool, b, log, stepdown, progress):
                                       f"y {path.point(0)[1]:.1f} is left out.")
             continue
         beside = sum(e - a for a, e in _blocked(path, others))
-        lost = max(lost, sum(e - a for a, e in _merge([p for level in last.blocked for p in level])) - beside)
+        stopped = sum(e - a for a, e in _merge([p for level in last.blocked for p in level])) - beside
+        if stopped > 0.05:
+            far, other = 0.0, True
+            if contour.traced:
+                far, other = contour.wall_past(g.region_above(levels[-1] + 1e-3), path, grow)
+            other_places |= other or not far
+            if far:
+                past[contour.sketch] = max(far, past.get(contour.sketch, 0.0))
+        lost = max(lost, stopped)
         lost_entry = max(lost_entry, last.lost)
         if beside > 0.05:
             lost_near += beside
@@ -2783,7 +2946,7 @@ def _generate_profile(job, op, g, tool, b, log, stepdown, progress):
         done += last.cut_any
         if last.cut_any and side != "on" and contour not in kept:
             kept.append(contour)
-            _keep(b, contour.region, side, contour.label)
+            _keep(b, contour.region, side, contour.label, bottom, contour.sketch is not None)
         if last.cut_any:
             b.tabs += [_tab_place(path, place, r, width, free, item["finish"] if item["rough"] else 0.0, tab_top, height)
                        for place in places]
@@ -2798,7 +2961,11 @@ def _generate_profile(job, op, g, tool, b, log, stepdown, progress):
                 f"{what}: the cut along one contour would go into what another one leaves standing ({names}). The tool "
                 f"cuts {d + leave:g} mm wide there. Take a smaller tool, or draw the contours farther apart.")
     if lost > 0.05:
-        text = f"{lost:.1f} mm of the outline are left out: other places of the part are in the way of the tool."
+        why = ["other places of the part are in the way of the tool."] if other_places else []
+        why += [f"the sketch '{sketch}' runs up to {far:.2f} mm inside the wall of the part it was drawn along, and "
+                f"the tool stops where the wall stands more than about {leave + TRACED:.2f} mm past it. Move the "
+                "sketch onto the wall, or choose Depth and enter how deep to cut." for sketch, far in past.items()]
+        text = f"{lost:.1f} mm of the outline are left out: {' Also, '.join(why)}"
         log.add("warning" if done else "error", "blocked", text)
     if lost_entry > 0.05:
         log.add("warning", "entry", f"{lost_entry:.1f} mm of the outline are left out: pieces too short to ramp "
@@ -3107,7 +3274,8 @@ def _region_floor(region, g):
     inner = region.offset(-0.05)
     if inner.empty:
         inner = region
-    covered = lambda z: g.region_above(z).meet(inner).area > 1e-3
+    least = min(1e-3, 0.25 * inner.area)        # (a very small piece has a height as well)
+    covered = lambda z: g.region_above(z).meet(inner).area > least
     low, high = float(g.low[2]) - 1.0, float(g.high[2]) + 1.0
     if not covered(low):
         return -math.inf
@@ -3218,6 +3386,9 @@ def _generate_pocket(job, op, g, tool, b, log, stepdown, progress):
     here, done = None, 0
     for number, plan in enumerate(plans):
         b.check()
+        off = _off_part(plan.floor, g) if plan.drawn else None
+        if off is not None:
+            _off_message(log, f"{plan.name[0].upper() + plan.name[1:]} lies", *off)
         bottom = plan.bottom + _allowance(op, "floor_allowance")
         if bottom > top - 1e-6:
             log.add("error", "depth", f"Nothing to cut: {plan.name}, is not below the top of the material. Pick the "
@@ -3307,7 +3478,7 @@ def _generate_pocket(job, op, g, tool, b, log, stepdown, progress):
         if own is not None and done > before:
             _allow(b, log, own, bottom, g, plan.sketch)
         if plan.drawn and done > before:
-            _keep(b, plan.floor, "inside", plan.name)
+            _keep(b, plan.floor, "inside", plan.name, bottom)
     if not done and not any(item[0] == "error" for item in log.items):
         log.add("error", "empty", "Nothing can be cut.")
 
@@ -3352,7 +3523,7 @@ def _drill_targets(job, op, g, tool, log, b):
     """[(x, y, z of the tip)]"""
     d, tip, over = float(tool["diameter"]), _tip_length(tool), max(0.0, _value(op, "breakthrough", 0.5))
     depth = _value_bottom(op, g) if op.get("bottom") == "value" else None
-    out, wrong = [], {}
+    out, wrong, deeper, less = [], {}, [], []
 
     def hole(found):
         c = found["c"]
@@ -3366,6 +3537,8 @@ def _drill_targets(job, op, g, tool, log, b):
             # the tip stays above the floor of the hole, its edge above the cone of the floor
             floor = found["tip"] if found["tip"] is not None else found["bottom"]
             z = max(floor, floor + (found["bottom"] - floor) * min(1.0, d / found["d"]) - tip)
+        if depth is not None and abs(z - depth) > HOLE_TOL:      # the part tells the depth, not the entered value
+            (deeper if z < depth else less).append((c[0], c[1], z))
         out.append((c[0], c[1], z))
 
     if not op.get("geometry"):
@@ -3382,37 +3555,83 @@ def _drill_targets(job, op, g, tool, log, b):
         if found["kind"] != "sketch":
             log.add("error", "geometry", "Only holes and sketches can be drilled: a picked face or outline is skipped.")
             continue
-        solid = []
+        solid, off, on, opened = [], [], 0, {}
+        name = f"the sketch '{ref.get('name')}'"
         spots = [(circle["c"], circle["d"]) for circle in found["circles"]] + [(p, None) for p in found["points"]]
         if not spots:
             log.add("error", "geometry", f"The sketch '{ref.get('name')}' has no circles or points.")
         for c, size in spots:
-            near = [h for h in g.holes() if math.dist(h["c"], c) < 0.05]
-            if near and size is not None:
-                near.sort(key=lambda h: abs(h["d"] - size))
-                # drawn larger than the hole of the part, with a depth: it is to be drilled open
-                if depth is not None and min(size, d) > near[0]["d"] + HOLE_TOL:
+            near, note = [h for h in g.holes() if math.dist(h["c"], c) < 0.05], ""
+            if near:
+                wide = d if size is None else size           # (a point: as wide as the drill makes it)
+                near.sort(key=lambda h: abs(h["d"] - wide))
+                # wider than the hole of the part, with a depth: it is to be drilled open
+                if depth is not None and min(wide, d) > near[0]["d"] + HOLE_TOL:
+                    if near[0]["bottom"] < depth - HOLE_TOL:
+                        note = f" The hole of {near[0]['d']:.4g} mm that is there goes deeper: it is opened only down " \
+                               "to the entered depth."
                     near = []
             if near:
+                on += 1
                 hole(near[0])
                 continue
             x, y = float(c[0]), float(c[1])
+            beside = None if g.covered().contains([(x, y)])[0] else _off_part(Region.from_circles([(x, y, d / 2.0)]), g)
+            if beside is None:
+                on += 1
+            else:
+                off.append((*beside, x, y))
             ring = np.linspace(0.0, math.tau, 24, endpoint=False)
             under = g.top_heights(np.r_[x, x + d / 2.0 * np.cos(ring)], np.r_[y, y + d / 2.0 * np.sin(ring)])
             if size is not None and abs(size - d) > HOLE_TOL:
                 wrong.setdefault(round(size, 2), []).append(c)
             if depth is not None:
-                out.append((x, y, depth))
                 if (under > depth + 1e-3).any():
                     solid.append((x, y, float(under.max()) - max(depth, float(g.low[2]))))
+                    opened[note] = opened.get(note, 0) + 1
+                else:
+                    post = _post(g, x, y, d / 2.0, depth, 2.0 * tip / d)
+                    if post is not None:
+                        area, px, py, high, rim = post
+                        what, advice = ("an edge of the part reaches a little into the hole from the side",
+                                        "Move the hole, or take a smaller drill.") if rim else \
+                            ("a small piece of the part stands beside its centre",
+                             "Move the hole, or mill the piece away with a Pocket.")
+                        log.add("error", "post", f"Under the {d:g} mm drill at x {x:.2f} y {y:.2f} {what}: "
+                                                 f"{max(area, 0.01):.2f} mm² near x {px:.2f} y {py:.2f}, {high:.2f} mm above the "
+                                                 f"depth. A drill runs off its centre there: the hole is left out. {advice}")
+                        continue
+                out.append((x, y, depth))
             elif not np.isfinite(under).any():         # beside the part, through the stock
                 out.append((x, y, float(g.stock_low[2]) - over - tip))
             else:
                 log.add("error", "no-hole", f"The part has no hole at x {x:.2f} y {y:.2f}, so the depth is not known: "
                                             f"{_ENTER_DEPTH}")
+        for in_stock in (True, False):
+            some = sorted(item for item in off if item[1] == in_stock)
+            if some:
+                far, _, x, y = some[-1]
+                what = f"{name[0].upper() + name[1:]} lies" if len(spots) == 1 else \
+                    f"{len(some)} of {len(spots)} places of {name} {'lies' if len(some) == 1 else 'lie'}"
+                # (with others on the part the sketch is where it belongs: then it is a question only)
+                _off_message(log, what, far, in_stock, not in_stock and not on,
+                             f" ({'the farthest at ' if len(some) > 1 else ''}x {x:.2f} y {y:.2f})")
+        opened.pop("", None)
+        note = "" if not opened else next(iter(opened)) if sum(opened.values()) == 1 else \
+            f" {sum(opened.values())} smaller holes that are there go deeper: they are opened only down to the entered depth."
         for x, y, _ in solid:
             _allow(b, log, Region.from_circles([(x, y, d / 2.0)]), depth, g, ref.get("name"),
-                   max(deep for _, _, deep in solid), ((x, y), 2.0 * tip / d))
+                   max(deep for _, _, deep in solid), ((x, y), 2.0 * tip / d), note)
+    for places, what in ((deeper, "deeper"), (less, "less deep")):
+        if places:
+            top = float(g.high[2])
+            x, y, z = max(places, key=lambda p: abs(p[2] - depth))
+            many = len({round(p[2], 2) for p in places}) > 1
+            log.add("warning" if what == "deeper" else "info", "hole-depth",
+                    f"The part has {'a hole' if len(places) == 1 else f'{len(places)} holes'} where it is drilled, and the "
+                    f"depth of the part counts there, not the entered one: the tip goes {top - z:.2f} mm deep"
+                    f"{' at most' if many and what == 'deeper' else ''} (x {x:.2f} y {y:.2f}), {what} than the entered "
+                    f"{top - depth:.2f} mm.")
     for size, places in sorted(wrong.items()):
         log.add("warning", "diameter", f"{len(places)} hole{'s' if len(places) > 1 else ''} of {size:g} mm "
                                        f"{'are' if len(places) > 1 else 'is'} drilled with {d:g} mm (the first at "
@@ -3425,6 +3644,28 @@ def _drill_targets(job, op, g, tool, log, b):
         else:
             unique[same] = min(unique[same], target, key=lambda t: t[2])
     return unique
+
+
+def _post(g, x, y, r, depth, slope):
+    """(area, x, y, height above the depth, whether it comes in over the rim) of what stands in the way of a drill
+    beside its centre, None when nothing does. slope: how much higher the cone of the tip is per mm."""
+    before, found = None, []
+    if g.region_above(depth + HOLE_TOL).meet(Region.from_circles([(x, y, r)])).empty:
+        return None
+    for k in range(8):                              # the cone in steps, each as high as its rim
+        ring = Region.from_circles([(x, y, (r - HOLE_TOL) * (k + 1) / 8.0)])
+        here = ring if before is None else ring.minus(before)
+        before = ring
+        found += g.region_above(depth + slope * r * (k + 1) / 8.0 + HOLE_TOL).meet(here).pieces(1e-3)
+    if not found:
+        return None
+    piece = found[0]
+    for other in found[1:]:
+        piece = piece.plus(other)
+    largest = max(piece.pieces(0.0), key=lambda p: p.area)
+    x0, y0, x1, y1 = largest.cs.bounds()
+    rim = not largest.minus(Region.from_circles([(x, y, r - HOLE_TOL - 0.02)])).empty
+    return piece.area, (x0 + x1) / 2.0, (y0 + y1) / 2.0, _region_floor(largest, g) - depth, rim
 
 
 def _short_tour(points, start):
@@ -3513,10 +3754,12 @@ def generate(job, op, geometry, progress=None, cancelled=None):
          "moves": [("rapid", x, y, z) | ("line", x, y, z, feed) | ("arc", x, y, z, cx, cy, ccw, feed) |
                    ("dwell", seconds)], "messages": [(severity, code, text)], "key": operation_key,
          "allowed": [{"region": [[(x, y), ...], ...], "bottom": z, "tip": {"c", "slope"} of a drill}],
-         "tabs": [see _tab_place], "keeps": [see _keep]}
+         "tabs": [see _tab_place], "keeps": [see _keep], "lines": [{"region", "bottom"}]}
 
     "allowed" is there only when a sketch with a depth of the user goes into the solid part: outlines
-    (counter-clockwise, holes clockwise) and the height down to which the tool may cut there.
+    (counter-clockwise, holes clockwise) and the height down to which the tool may cut there. "lines" is
+    the same for contours of the part that are cut on their line: the tool goes into the part there by
+    definition, which is a warning; anywhere else it is an error.
 
     Raises Cancelled only; whatever cannot be made is a message, "error" when something is missing.
     progress(0 .. 1, text)."""
@@ -3583,7 +3826,7 @@ def generate(job, op, geometry, progress=None, cancelled=None):
         b.moves = []
     if b.moves:
         toolpath["moves"], toolpath["start"] = b.moves, b.start
-        for key, items in (("allowed", b.allowed), ("tabs", b.tabs), ("keeps", b.keeps)):
+        for key, items in (("allowed", b.allowed), ("tabs", b.tabs), ("keeps", b.keeps), ("lines", b.lines)):
             if items:
                 toolpath[key] = items
     elif not any(item[0] == "error" for item in log.items):

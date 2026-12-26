@@ -469,6 +469,44 @@ def _ref_from_data(data):
     return None
 
 
+def _entry_from_data(data):
+    """An entry of op["confirmed"] (see mark_moved), None when it cannot be one (its mark stays)."""
+    def numbers(values, *shape):
+        array = np.asarray(values, float).reshape(shape)
+        if not np.isfinite(array).all():
+            raise ValueError("not finite")
+        return array.tolist()
+    try:
+        kind = data["source"]
+        entry = {"source": kind, "text": str(data.get("text") or "")}
+        if data.get("old"):
+            entry["old"] = str(data["old"])
+        if kind == "face":
+            if data.get("now") is not None:
+                entry["now"] = numbers(data["now"], 7)
+            return dict(entry, component=str(data["component"]), body=int(data["body"]), face=int(data["face"]),
+                        signature=numbers(data["signature"], 7))
+        entry.update(name=str(data["name"]), loop=None if data.get("loop") is None else int(data["loop"]))
+        if kind == "sketch":
+            loops = [{"pts": numbers(loop["pts"], -1, 2), "area": numbers(loop["area"], 1)[0]}
+                     for loop in data["loops"]]
+            if entry["loop"] is not None and len(loops) != 1 or not all(loop["pts"] for loop in loops):
+                return None
+            return dict(entry, only=None if entry["loop"] is None else 0, frame=numbers(data["frame"], 4, 3),
+                        loops=loops, points=numbers(data.get("points") or [], -1, 2))
+        if kind == "part" and data["up"] in UP_SIDES:
+            entry.update(up=data["up"], contours=numbers(data["contours"], -1, 5),
+                         boxes=numbers(data["boxes"], -1, 2, 3), wide=numbers(data["wide"], 1)[0],
+                         top=numbers(data["top"], 1)[0],
+                         heights=[[int(n), None if z is None else numbers(z, 1)[0]] for n, z in data["heights"]])
+            if entry["contours"] and all(n > 0 for n, _ in entry["heights"]) and \
+                    sum(n for n, _ in entry["heights"]) == len(_spots(entry["contours"], entry["wide"])):
+                return entry
+    except (KeyError, TypeError, ValueError, IndexError, OverflowError, AttributeError):
+        pass
+    return None
+
+
 def operation_from_data(data):
     """A validated operation; None when the kind is not known. Unknown keys are kept."""
     if not isinstance(data, dict) or data.get("kind") not in OPERATION_KINDS:
@@ -493,6 +531,11 @@ def operation_from_data(data):
     op.pop("moved", None)
     if isinstance(moved, dict) and moved:          # see mark_moved
         op["moved"] = {_text(key, "geometry"): _text(value, "changed") for key, value in moved.items()}
+    confirmed = data.get("confirmed")
+    op.pop("confirmed", None)
+    entries = [_entry_from_data(entry) for entry in confirmed] if isinstance(confirmed, (list, tuple)) else []
+    if any(entries):
+        op["confirmed"] = [entry for entry in entries if entry is not None]
     if kind == "profile":
         tabs = data.get("tabs") if isinstance(data.get("tabs"), dict) else {}
         op["tabs"] = {key: _number(tabs, key, *field) for key, field in TAB_FIELDS.items()}
@@ -516,7 +559,20 @@ def _plain(value):
 
 
 def _snapshot_from_data(data):
-    """A sketch snapshot with the points as tuples, as paths.sketch_snapshot makes it."""
+    """A sketch snapshot with the points as tuples, as paths.sketch_snapshot makes it. One that cannot be read
+    keeps its name, so that Update can read the sketch again."""
+    name = data["name"]
+    if not isinstance(name, str) or not name:
+        raise ValueError("no name")
+    try:
+        return _sketch_from_data(data)
+    except Exception as ex:                        # (whatever a damaged file holds, the job has to open)
+        cad._dbg(f"CAM sketch '{name}' could not be read: {ex}")
+        return {"name": name, "frame": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                "loops": [], "points": [], "signature": None, "damaged": "it cannot be read"}
+
+
+def _sketch_from_data(data):
     def pair(value):
         if not (math.isfinite(value[0]) and math.isfinite(value[1])):
             raise ValueError("not finite")
@@ -532,6 +588,10 @@ def _snapshot_from_data(data):
         loops.append(loop)
     snapshot["loops"] = loops
     snapshot["points"] = [list(pair(point)) for point in data.get("points") or []]
+    snapshot.pop("damaged", None)
+    damage = paths.snapshot_damage(snapshot)
+    if damage:                                     # kept, but nothing is milled with it: see PartGeometry
+        snapshot["damaged"] = damage
     return snapshot
 
 
@@ -584,6 +644,10 @@ def job_from_data(data):
     for item in items("sketches"):
         try:
             job["sketches"].append(_snapshot_from_data(item))
+            if job["sketches"][-1].get("damaged"):
+                notes.append(f"The copy of the sketch '{job['sketches'][-1]['name']}' in this job is damaged "
+                             f"({job['sketches'][-1]['damaged']}): press Update to read it again, or choose another "
+                             "sketch if the project does not have it any more.")
         except (TypeError, ValueError, KeyError, IndexError, AttributeError, OverflowError):
             notes.append("A sketch of the job could not be read: choose it again.")
     job["tools"] = _unique([tool_settings(tool) for tool in items("tools") if isinstance(tool, dict)])
@@ -637,9 +701,9 @@ def _freeze(value, shared=False):
     if shared or isinstance(value, np.ndarray):
         return ("shared", id(value))
     if isinstance(value, dict):
-        # ("moved" of an operation is a reminder, no setting: taking it away is no change of the job)
+        # ("moved" of an operation and "confirmed" are a reminder, no setting: taking it away is no change of the job)
         return tuple(sorted((key, _freeze(entry, key in _BODY_SHARED or key in _SKETCH_SHARED))
-                            for key, entry in value.items() if key != "moved"))
+                            for key, entry in value.items() if key not in ("moved", "confirmed")))
     if isinstance(value, (list, tuple)):
         return tuple(_freeze(item) for item in value)
     return value
@@ -724,11 +788,11 @@ def turn_setup(job, up, turn):
     if up != before[0]:
         for op in own_depth_operations(job):
             first = (op.get("moved") or {}).get(TURNED, before[0]).split(" ")[0]     # (over any turns)
-            op.get("moved", {}).pop(TURNED, None)
-            if first != up:
-                mark_moved(op, TURNED, f"{first} → {up}")
-            elif not op.get("moved"):
-                op.pop("moved", None)
+            mark_moved(op, TURNED, f"{first} → {up}" if first != up else "")
+        for op in job["operations"]:               # what lies below a sketch is known for each side by itself
+            below = [entry for entry in op.get("confirmed") or () if entry["source"] == "part"]
+            if below:
+                mark_moved(op, SHIFTED, _mark_of([entry for entry in below if entry["up"] == up]))
     change = new @ old.T                           # old setup coordinates -> new ones
     origin = job["setup"]["origin"]
     origin["point"] = [round(float(x), 6) + 0.0 for x in change @ np.asarray(origin["point"], float)]
@@ -752,7 +816,7 @@ def turn_setup(job, up, turn):
 
 def sketch_matches(snapshot, entry):
     """Was the sketch of a job made from this sketch of the project, as it is now?"""
-    return _plain(paths.sketch_signature(entry)) == _plain(snapshot.get("signature"))
+    return not snapshot.get("damaged") and _plain(paths.sketch_signature(entry)) == _plain(snapshot.get("signature"))
 
 
 def drop_unused(job):
@@ -766,6 +830,17 @@ def drop_unused(job):
 
 
 # ── faces of the part ─────────────────────────────────────────────────────────
+def _islands(loops, index):
+    """How many contours of a sketch stand as islands in one of its outer contours."""
+    if index is None or loops[index].get("depth", 0) % 2:
+        return 0
+    return sum(loop.get("parent") == index for loop in loops)
+
+
+def _islands_text(count):
+    return "its island is milled away" if count == 1 else f"its {count} islands are milled away"
+
+
 def segment_faces(vertices, triangles, angle_deg=30.0):
     """Face records of a plain triangle mesh (STL, OBJ): neighbouring triangles whose normals
     differ by less than `angle_deg` belong to one face, so single faces can be picked."""
@@ -811,37 +886,49 @@ def face_signature(body, face_index):
 def remap_faces(job, component, changed=None):
     """After Update: the picked faces of the part are found again by their signatures. Returns how
     many are gone; those stay in the operation, which then reports the missing face. The list
-    `changed` gets a text for every face that is at another height or of another size now: it may
-    be another one than the user picked."""
+    `changed` gets a text for every face that is at another height or of another size than the user
+    has seen it last: it may be another one than was picked."""
     lost, up = 0, job_axes(job)[2]
     signatures = {index: paths.face_signatures(body["vertices"], body["triangles"], body["faces"])
                   for index, body in enumerate(component["bodies"]) if not body.get("fused")}
     for op in job["operations"]:
-        for ref in op["geometry"]:
-            if ref["kind"] != "face" or ref["component"] != component["name"]:
+        entries, told = _confirmed(op, "face", FACE_SOURCE), []
+        # (each with its entry before any number changes: one face can get the number another one had)
+        known = _faces_seen(op, entries)
+        for ref, entry in known:
+            if ref["component"] != component["name"]:
                 continue
             found = paths.find_face(signatures, ref)
             if found is None:
                 lost += 1
                 continue
-            old, new = ref["signature"], signatures[found[0]][found[1]].tolist()
-            ref["body"], ref["face"] = found
-            ref["signature"] = new
+            if entry is None:
+                entry = {"source": "face", "component": ref["component"], "signature": ref["signature"], "text": ""}
+                entries.append(entry)
+            new = signatures[found[0]][found[1]].tolist()
+            entry["body"], entry["face"] = ref["body"], ref["face"] = found
+            ref["signature"] = entry["now"] = new
+            old, before = entry["signature"], entry["text"]
             way = np.array(new[:3]) - old[:3]
             move, ratio = float(up @ way), new[6] / max(old[6], 1e-12)
             aside = float(np.linalg.norm(way - move * up))
-            words = [f"{abs(move):.2f} mm {'higher' if move > 0 else 'lower'}"] * (abs(move) > 0.01) + \
-                [f"{aside:.2f} mm aside"] * (aside > MOVED) + \
-                [f"{old[6]:.4g} → {new[6]:.4g} mm²"] * (not 0.8 < ratio < 1.25)
-            if words:
-                mark_moved(op, FACE_SOURCE, ", ".join(words))
-                if changed is not None:
-                    changed.append(f"{op['name']} (face now {', '.join(words)})")
+            entry["text"] = ", ".join(
+                [f"{abs(move):.2f} mm {'higher' if move > 0 else 'lower'}"] * (abs(move) > 0.01) +
+                [f"{aside:.2f} mm aside"] * (aside > MOVED) +
+                [f"{old[6]:.4g} → {new[6]:.4g} mm²"] * (not 0.8 < ratio < 1.25))
+            if entry["text"] and entry["text"] != before and entry["text"] not in told:
+                told.append(entry["text"])
+            if np.allclose(new, old, rtol=1e-6, atol=1e-4) and not entry.get("old"):
+                entries[:] = [other for other in entries if other is not entry]          # back where it was
+        if told and changed is not None:
+            changed.append(f"{op['name']} (face now {'; '.join(told[:3])}{'; ...' * (len(told) > 3)})")
+        _keep_confirmed(op, "face", FACE_SOURCE, entries)
     return lost
 
 
 MOVED = 0.5             # mm, a sketch contour or a face that is farther away after Update is named
 FACE_SOURCE = "picked face"
+DAMAGED = "its copy in the job was damaged"
 TURNED, SHIFTED = "side on top", "part under the sketch"      # sources of marks, see own_depth_operations
 
 
@@ -857,39 +944,126 @@ def own_depth_operations(job):
 
 
 def moved_text(source, text):
-    """The warning a mark gives, "" when nothing is to be said."""
+    """The warning a mark gives."""
     if source == TURNED:
         old, _, new = text.partition(" → ")
         return f"The part was turned over (side on top {text}). This operation cuts a sketch to its own depth and now " \
                f"goes into the part from the side {new}, before it was {old}. Look at the toolpath: does it belong to " \
                "this side? If not, untick it."
+    since = "when this operation was last exported or its geometry was picked"
     if source == SHIFTED:
-        return f"The part does not lie below the sketch as it did before Update ({text}). The operation cuts to its own " \
+        return f"The part does not lie below the sketch as it did {since} ({text}). The operation cuts to its own " \
                "depth into whatever is there now. Look at the toolpath: is it still the place you mean?"
-    return f"The {source} is not what it was before Update ({text}). Look at the toolpath: is it still the place you " \
-           "mean? Have two sketches or parts exchanged their names?"
+    if source == FACE_SOURCE and "aside" not in text and "→" not in text:
+        return f"The {source} is not where it was {since}: it is {text} now, and the operation follows it. Look at " \
+               "the toolpath: is it still the place you mean?"
+    both = "parts" if source == FACE_SOURCE else "sketches"
+    return f"The {source} is not what it was {since} ({text}). Look at the toolpath: is it still the place you " \
+           f"mean? Have two {both} exchanged their names?"
 
 
+# Marks: what the geometry of an operation is taken from can change with an Update, with every reading of a
+# sketch and with the parts that are visible. op["confirmed"] keeps how it was when the user has seen it last
+# (picked it, or wrote a program after the warnings), one entry for each reference that has changed at all
+# since: {"source": "face", "sketch" or "part" (what lies below a sketch, for one side on top), "text": what is
+# different now, "" while it is little, "old": the text of a mark whose beginning is not known, "now": the
+# signature the face has since the last Update, ...}. What lies below a sketch is also kept while no part is
+# visible and while another side is on top, to be compared when it can be seen again. So many
+# small steps count together, and what is back in its place needs no question. op["moved"] = {source: text}
+# holds the marks themselves.
 def mark_moved(op, source, text):
-    """Keeps in the operation that its geometry is somewhere else since Update: said at every export
-    until the geometry is chosen again or a program was written after the warning."""
-    op.setdefault("moved", {})[source] = text
+    """Keeps in the operation that its geometry is somewhere else: said at every export until the geometry
+    is chosen again or a program was written after the warning."""
+    if text:
+        op.setdefault("moved", {})[source] = text
+    else:
+        op.get("moved", {}).pop(source, None)
+        if not op.get("moved", True):
+            del op["moved"]
 
 
-def forget_moved(op, everything=False):
-    """What was taken out of the operation (and chosen again perhaps) needs no reminder any more."""
-    there = set() if everything else {FACE_SOURCE if ref["kind"] == "face" else _sketch_source(ref["name"])
-                                      for ref in op["geometry"] if ref["kind"] in ("face", "sketch")}
-    if not everything and any(ref["kind"] == "sketch" for ref in op["geometry"]):
-        there |= {TURNED, SHIFTED}
-    moved = {source: text for source, text in op.pop("moved", {}).items() if source in there}
-    if moved:
-        op["moved"] = moved
+def _entry_ref(item):
+    """What tells the references of an operation (and their entries) apart."""
+    if "component" in item:
+        return item["component"], item["body"], item["face"]
+    return item["name"], item["loop"]
 
 
-def _contours(snapshot, ref, axes):
+def _faces_seen(op, entries):
+    """[(picked face of the operation, its entry or None)]. The number alone does not tell: a face that is gone
+    keeps its old one, which may belong to another picked face by now."""
+    out, free = [], [entry for entry in entries if not entry.get("mark")]
+    for ref in op["geometry"]:
+        if ref["kind"] == "face":
+            entry = next((entry for entry in free if _entry_ref(entry) == _entry_ref(ref) and
+                          entry.get("now", ref["signature"]) == ref["signature"]), None)
+            free = [other for other in free if other is not entry]
+            out.append((ref, entry))
+    return out
+
+
+def _confirmed(op, kind, source, match=lambda entry: True):
+    """The entries of a kind (a list of its own). A mark without entries comes from an older version."""
+    entries = [entry for entry in op.get("confirmed") or () if entry["source"] == kind and match(entry)]
+    if not entries and source in op.get("moved", {}):
+        entries = [{"source": kind, "text": "", "old": op["moved"][source], "mark": True}]
+    return entries
+
+
+def _mark_of(entries):
+    """The text of the mark a group of entries gives, "" for none."""
+    texts = list(dict.fromkeys(text for entry in entries for text in (entry.get("old"), entry["text"]) if text))
+    return "; ".join(texts[:3]) + (f"; {len(texts) - 3} more" if len(texts) > 3 else "")
+
+
+def _keep_confirmed(op, kind, source, entries, match=lambda entry: True):
+    """Puts the entries back and makes the mark of them."""
+    mark_moved(op, source, _mark_of(entries))
+    old = next((entry["old"] for entry in entries if entry.get("mark")), None)
+    entries = [entry for entry in entries if not entry.get("mark")]
+    if old and entries:
+        entries[0]["old"] = old
+    rest = [entry for entry in op.get("confirmed") or () if entry["source"] != kind or not match(entry)]
+    op["confirmed"] = rest + entries
+    if not op["confirmed"]:
+        del op["confirmed"]
+
+
+def forget_moved(op, up=None, everything=False):
+    """What was taken out of the operation (and chosen again perhaps) needs no reminder any more. up: side of
+    the part that is on top."""
+    if everything:
+        op.pop("moved", None); op.pop("confirmed", None)
+        return
+    refs = [ref for ref in op["geometry"] if ref["kind"] in ("face", "sketch")]
+    there, marks = {_entry_ref(ref) for ref in refs}, set()
+    for ref in refs:
+        marks |= {FACE_SOURCE} if ref["kind"] == "face" else {_sketch_source(ref["name"]), TURNED, SHIFTED}
+    for source in [source for source in op.get("moved") or () if source not in marks]:
+        mark_moved(op, source, "")
+    groups = {}
+    for entry in op.get("confirmed") or ():
+        kind = entry["source"]
+        groups.setdefault((kind, entry["name"] if kind == "sketch" else entry.get("up")), []).append(entry)
+    left, faces = [], {id(entry) for _ref, entry in _faces_seen(op, [
+        entry for entry in op.get("confirmed") or () if entry["source"] == "face"])}
+    for (kind, of), entries in groups.items():
+        stay = [entry for entry in entries if (id(entry) in faces if kind == "face" else _entry_ref(entry) in there)]
+        old = next((entry["old"] for entry in entries if entry.get("old")), None)
+        if old and stay:
+            stay[0].setdefault("old", old)
+        left += stay
+        if len(stay) < len(entries) and (kind != "part" or of == up):
+            mark_moved(op, {"face": FACE_SOURCE, "part": SHIFTED}.get(kind) or _sketch_source(of), _mark_of(stay))
+    if "confirmed" in op:
+        op["confirmed"] = left
+        if not left:
+            del op["confirmed"]
+
+
+def _contours(snapshot, ref, axes, outlines=None):
     """[x, y of the middle, width, height, area] in the table plane of what a reference takes of a
-    sketch; None when the contour is gone."""
+    sketch; None when the contour is gone. The list `outlines` gets the points of the contours."""
     origin, u, v = (np.asarray(vector, float) for vector in snapshot["frame"][:3])
     place = lambda points: (origin + np.asarray(points, float).reshape(-1, 2) @ np.array([u, v])) @ axes[:2].T
     loops = snapshot["loops"]
@@ -897,6 +1071,8 @@ def _contours(snapshot, ref, axes):
         if not 0 <= ref["loop"] < len(loops):
             return None
         loops = [loops[ref["loop"]]]
+    if outlines is not None:
+        outlines += [place(loop["pts"]) for loop in loops]
     out = []
     for loop in loops:
         low, high = (f(place(loop["pts"]), 0) for f in (np.min, np.max))
@@ -906,11 +1082,37 @@ def _contours(snapshot, ref, axes):
     return np.array(out, float).reshape(-1, 5)
 
 
+def _reshaped(a, b, old, new):
+    """What is different about a contour (points b, box and area new) of the same size and place as the one it
+    was (a, old), "" when they have the same shape: mirrored, another corner cut out ..."""
+    if len(a) == len(b) and np.allclose(a, b, atol=1e-6) or min(len(a), len(b)) < 3:
+        return "", 0.0
+    def points(p):                                 # all along the outline
+        way = np.roll(p, -1, 0) - p
+        long = np.hypot(*way.T)
+        n = np.maximum(np.ceil(long / max(float(long.sum()) / 400.0, 1e-9)), 1).astype(int)
+        k = np.repeat(np.arange(len(p)), n)
+        return p[k] + way[k] * ((np.arange(len(k)) - np.repeat(np.cumsum(n) - n, n)) / n[k])[:, None]
+    def apart(a, b):
+        edges = lambda p: np.hstack((p, np.roll(p, -1, 0)))
+        return max(float(paths._to_edges(points(a), edges(b)).max()), float(paths._to_edges(points(b), edges(a)).max()))
+    # (a little larger or moved is no other shape)
+    fitted = (b - new[:2]) * (old[2:4] / np.maximum(new[2:4], 1e-9)) + old[:2]
+    if apart(a, fitted) <= MOVED:
+        return "", 0.0
+    far, area = apart(a, b), 0.0
+    one, two = (paths.Region(paths._cross_section([p if paths._signed_area(p) > 0 else p[::-1]])) for p in (a, b))
+    area = max(one.area + two.area - 2.0 * one.meet(two).area, 0.0)
+    return f"another shape, {area:.4g} mm² differ, up to {far:.2f} mm", far
+
+
 def sketch_moved(job, old, new, ref):
     """What is clearly different about the contours an operation takes from a sketch: a text, "" when they
     are where they were. Sketches that exchanged their names show up here."""
     axes = job_axes(job)
-    before, now = _contours(old, ref, axes), _contours(new, ref, axes)
+    was, are = [], []
+    before = _contours(old, dict(ref, loop=old.get("only", ref["loop"])), axes, was)
+    now = _contours(new, ref, axes, are)
     if before is None or now is None or not len(before) and not len(now):
         return ""                                  # (a contour that is gone is an error of the operation)
     if not len(before) or not len(now):
@@ -928,52 +1130,76 @@ def sketch_moved(job, old, new, ref):
         aside, sizes = math.dist(a[:2], b[:2]), np.abs(a[2:4] - b[2:4])
         larger = bool((sizes > np.maximum(MOVED, 0.1 * a[2:4])).any()) or \
             a[4] > 0.0 and not 0.8 < b[4] / a[4] < 1.25
-        if (aside > MOVED or larger) and (worst is None or apart[i, j] > worst[0]):
+        shape, far = ("", 0.0) if larger or i >= len(was) or j >= len(are) else _reshaped(was[i], are[j], a, b)
+        far = max(far, float(apart[i, j]))
+        if (aside > MOVED or larger or shape) and (worst is None or far > worst[0]):
             words = [f"{aside:.2f} mm aside"] * (aside > MOVED) + \
-                [f"{a[2]:.4g} × {a[3]:.4g} → {b[2]:.4g} × {b[3]:.4g} mm"] * larger
-            worst = float(apart[i, j]), ", ".join(words)
+                [f"{a[2]:.4g} × {a[3]:.4g} → {b[2]:.4g} × {b[3]:.4g} mm"] * larger + [shape] * bool(shape)
+            worst = far, ", ".join(words)
     words = [] if worst is None else [worst[1]]
     if len(before) != len(now):
         words.append(f"{len(before)} → {len(now)} contours and points")
     return ", ".join(words)
 
 
-def places_below(job):
-    """Where the operations with a sketch and a depth of their own cut the part, for part_shifted:
-    ([(low, high) of every visible body], {operation uid: (low, high, points all over the place)})."""
-    axes, boxes, places = job_axes(job), [], {}
+def _spots(contours, wide):
+    """Points all over the place where a tool of this width cuts along or inside of contours."""
+    points = []
+    for x, y, w, h, _area in np.asarray(contours, float).reshape(-1, 5)[:200].tolist():
+        n = int(min(60, max(8, (max(w, h) + 2.0 * wide) / 0.5)))
+        side = np.arange(n) / (n - 1) * 1.0137 - 0.5131           # (never just along a wall)
+        gx, gy = np.meshgrid(x + (w + 2.0 * wide) * side, y + (h + 2.0 * wide) * side)
+        points.append(np.column_stack((gx.ravel(), gy.ravel())))
+    return np.concatenate(points)
+
+
+def places_below(job, geometry):
+    """How the part lies below the sketches of the operations with a depth of their own now, {(operation uid,
+    reference): entry of op["confirmed"]}. In the table plane before it is turned round (setup "turn"), so
+    that does not matter. geometry: paths.PartGeometry, None when nothing is visible."""
+    places, up = {}, job["setup"]["up"]
+    if geometry is None or geometry.empty:
+        return places
+    axes, boxes = np.asarray(paths.setup_axes(up, 0), float), []
     for component in job["components"]:
         for body in component["bodies"] if component["visible"] else ():
             points = np.asarray(body["vertices"], float).reshape(-1, 3) @ axes.T
-            boxes.append((points.min(0), points.max(0)) if len(points) else (np.zeros(3), np.zeros(3)))
+            if len(points):
+                boxes.append([np.round(points.min(0), 4).tolist(), np.round(points.max(0), 4).tolist()])
     sketches = {sketch["name"]: sketch for sketch in job["sketches"]}
     for op in own_depth_operations(job):
-        found = [_contours(sketches[ref["name"]], ref, axes) for ref in op["geometry"]
-                 if ref["kind"] == "sketch" and ref["name"] in sketches]
-        if not found or any(contours is None for contours in found) or not sum(map(len, found)):
-            continue                                   # (a contour that is gone is an error of the operation)
-        contours, tool, points = np.concatenate(found), job_tool(job, op["tool"]), []
-        wide = tool["diameter"] if tool else 1.0
-        for x, y, w, h, _area in contours[:200].tolist():
-            n = int(min(60, max(8, (max(w, h) + 2.0 * wide) / 0.5)))
-            side = np.arange(n) / (n - 1) * 1.0137 - 0.5131       # (never just along a wall)
-            gx, gy = np.meshgrid(x + (w + 2.0 * wide) * side, y + (h + 2.0 * wide) * side)
-            points.append(np.column_stack((gx.ravel(), gy.ravel())))
-        places[op["uid"]] = ((contours[:, :2] - 0.5 * contours[:, 2:4]).min(0),
-                             (contours[:, :2] + 0.5 * contours[:, 2:4]).max(0), np.concatenate(points))
-    return boxes, places
+        tool = job_tool(job, op["tool"])
+        for ref in op["geometry"]:
+            sketch = sketches.get(ref["name"]) if ref["kind"] == "sketch" else None
+            contours = None if sketch is None or sketch.get("damaged") else _contours(sketch, ref, axes)
+            if contours is None or not len(contours):
+                continue                               # (a contour that is gone is an error of the operation)
+            entry = {"source": "part", "up": up, "name": ref["name"], "loop": ref["loop"], "text": "",
+                     "wide": float(tool["diameter"]) if tool else 1.0, "contours": np.round(contours, 4).tolist(),
+                     "boxes": boxes, "top": round(float(geometry.high[2]), 4)}
+            entry["heights"] = _heights(job, geometry, _spots(entry["contours"], entry["wide"]))
+            places[op["uid"], _entry_ref(ref)] = entry
+    return places
 
 
-def part_shifted(old, new, before, after, uid):
-    """What is different about the part under the sketch of an operation since Update, "" when nothing is. old,
-    new: paths.PartGeometry; before, after: places_below. The depth counts from the top of the part, so that
-    matters as much as the place."""
-    if uid not in before[1] or uid not in after[1] or old.empty or new.empty:
-        return ""
-    (low, high, spots), (low2, high2, spots2) = before[1][uid], after[1][uid]
+def _heights(job, geometry, spots):
+    """[[number of points, height of the part there or None], ...] at points as in places_below."""
+    turn = (job_axes(job) @ np.asarray(paths.setup_axes(job["setup"]["up"], 0), float).T)[:2, :2]
+    top = np.round(geometry.top_heights(*(spots @ turn.T).T), 3)
+    cuts = np.flatnonzero(top[1:] != top[:-1]) + 1
+    return [[len(run), float(run[0]) if np.isfinite(run[0]) else None] for run in np.split(top, cuts)]
+
+
+def part_shifted(job, geometry, old, new):
+    """What is different about the part under a sketch, "" when nothing is: `old` and `new` are entries of
+    places_below, geometry that of the part now. The depth counts from the top of the part, so that matters as
+    much as the place."""
+    (low, high), (low2, high2) = (((c[:, :2] - 0.5 * c[:, 2:4]).min(0), (c[:, :2] + 0.5 * c[:, 2:4]).max(0))
+                                  for c in (np.asarray(entry["contours"], float) for entry in (old, new)))
     carry = 0.5 * (low2 + high2 - low - high)          # (what has moved along with the sketch lies as before)
-    words, top, aside = [], float(new.high[2] - old.high[2]), 0.0
-    for (a, b), (c, d) in zip(*(places[0] for places in (before, after))) if len(before[0]) == len(after[0]) else ():
+    words, top, aside = [], new["top"] - old["top"], 0.0
+    before, after = (np.asarray(entry["boxes"], float).reshape(-1, 2, 3) for entry in (old, new))
+    for (a, b), (c, d) in zip(before, after) if len(before) == len(after) else ():
         if (a[:2] > high).any() or (b[:2] < low).any():
             continue                                   # not under the sketch
         # both sides have gone the same way: moved; else it has become larger or smaller
@@ -985,26 +1211,83 @@ def part_shifted(old, new, before, after, uid):
         words.append(f"{aside:.2f} mm aside")
     if abs(top) > 0.01:
         words.append(f"its top {abs(top):.2f} mm {'higher' if top > 0 else 'lower'}")
-    if not words and len(spots) == len(spots2):        # is it the same surface under the sketch?
-        floor = float(min(old.low[2], new.low[2])) - 1.0
-        was, now = old.top_heights(*spots.T), new.top_heights(*(spots + carry).T)
-        apart = np.abs(np.where(np.isfinite(was), was, floor) - np.where(np.isfinite(now), now, floor)) > 0.05
+    if not words and len(old["contours"]) == len(new["contours"]):     # is it the same surface under the sketch?
+        def heights(entry):
+            return np.concatenate([np.full(n, -1e6 if z is None else z) for n, z in entry])
+        now = heights(_heights(job, geometry, _spots(old["contours"], old["wide"]) + carry))
+        apart = np.abs(heights(old["heights"]) - now) > 0.05
         if apart.sum() > 2:
             words.append(f"another surface on {max(1, round(100.0 * float(apart.mean())))} % of the place")
     return ", ".join(words)
 
 
+def mark_shifted(job, geometry, before):
+    """After a change of the part: marks the operations that would cut another place of it now, or deeper or
+    less deep, and takes the mark away where the part lies as it was seen last. before: places_below as it
+    was. geometry: None when nothing is visible any more (or another side comes on top); what was seen last is
+    kept then for the time something is. Returns a text for each operation that got another mark."""
+    out, up, after = [], job["setup"]["up"], places_below(job, geometry)
+    here = lambda entry: entry["up"] == up
+    for op in own_depth_operations(job):
+        entries = _confirmed(op, "part", SHIFTED, here)
+        known = {_entry_ref(entry) for entry in entries if not entry.get("mark")}
+        entries += [entry for (uid, ref), entry in before.items() if uid == op["uid"] and ref not in known]
+        was = (op.get("moved") or {}).get(SHIFTED)
+        for entry in [entry for entry in entries if not entry.get("mark")]:
+            new = after.get((op["uid"], _entry_ref(entry)))
+            if new is None:
+                continue                               # (nothing to compare with yet)
+            entry["text"] = part_shifted(job, geometry, entry, new)
+            if not entry["text"] and not entry.get("old") and \
+                    all(entry[key] == new[key] for key in ("contours", "boxes", "top", "heights")):
+                entries[:] = [other for other in entries if other is not entry]
+        _keep_confirmed(op, "part", SHIFTED, entries, here)
+        text = (op.get("moved") or {}).get(SHIFTED)
+        if text and text != was:
+            out.append(f"{op['name']} (part under the sketch: {text})")
+    return out
+
+
 def replace_sketch(job, index, snapshot):
-    """A sketch of the job as it is now. Returns the texts of the operations whose contours are somewhere else
-    or of another size since, and marks them."""
-    old, job["sketches"][index], out = job["sketches"][index], snapshot, []
+    """A sketch of the job as it is now. Marks the operations whose contours are somewhere else, or of another
+    size or shape, than the user has seen them last. Returns a text for each that got another mark."""
+    old, job["sketches"][index], out, name = job["sketches"][index], snapshot, [], snapshot["name"]
+    mine = lambda entry: entry["name"] == name
+    def seen(sketch, loop):
+        if loop is not None and not 0 <= loop < len(sketch["loops"]):
+            return None
+        loops = sketch["loops"] if loop is None else [sketch["loops"][loop]]
+        return _plain({"source": "sketch", "name": name, "loop": loop, "only": None if loop is None else 0, "text": "",
+                       "frame": sketch["frame"], "loops": [{key: item[key] for key in ("pts", "area")} for item in loops],
+                       "points": (sketch.get("points") or []) if loop is None else []})
+    def same(a, b):
+        lists = [[entry["frame"], entry["points"], *(loop["pts"] for loop in entry["loops"])] for entry in (a, b)]
+        return len(lists[0]) == len(lists[1]) and all(
+            len(p) == len(q) and np.allclose(p, q, rtol=0.0, atol=1e-5) for p, q in zip(*lists))
     for op in job["operations"]:
-        for ref in op["geometry"]:
-            if ref["kind"] == "sketch" and ref["name"] == snapshot["name"]:
-                text = sketch_moved(job, old, snapshot, ref)
-                if text:
-                    mark_moved(op, _sketch_source(ref["name"]), text)
-                    out.append(f"{op['name']} (sketch {ref['name']} now {text})")
+        refs = [ref for ref in op["geometry"] if ref["kind"] == "sketch" and ref["name"] == name]
+        if not refs:
+            continue
+        entries = _confirmed(op, "sketch", _sketch_source(name), mine)
+        was = (op.get("moved") or {}).get(_sketch_source(name))
+        for ref in refs:
+            entry = next((e for e in entries if not e.get("mark") and _entry_ref(e) == _entry_ref(ref)), None)
+            if entry is None and old.get("damaged"):   # (nobody knows what the user has seen)
+                entries.append({"source": "sketch", "text": "", "mark": True, "old": DAMAGED})
+                continue
+            if entry is None:
+                entry = seen(old, ref["loop"])
+                if entry is None:
+                    continue                           # (it was gone already)
+                entries.append(entry)
+            entry["text"], now = sketch_moved(job, entry, snapshot, ref), seen(snapshot, ref["loop"])
+            if not entry["text"] and not entry.get("old") and now is not None and same(entry, now):
+                entries.remove(entry)                  # back where it was
+        _keep_confirmed(op, "sketch", _sketch_source(name), entries, mine)
+        text = (op.get("moved") or {}).get(_sketch_source(name))
+        if text and text != was:
+            out.append(f"{op['name']} (sketch {name}: {text})" if text.startswith(DAMAGED) else
+                       f"{op['name']} (sketch {name} now {text})")
     return out
 
 
@@ -1681,9 +1964,14 @@ def _drawn_icon(name):
 
 class _WheelGuard(QObject):
     """Number fields and lists change with the mouse wheel only while they have the focus: the
-    wheel that scrolls a page must not change a feed or a depth on its way."""
+    wheel that scrolls a page must not change a feed or a depth on its way. And Ctrl+E is Export
+    in text and number fields as well: on Linux they would take it as "to the end of the line"."""
 
     def eventFilter(self, obj, event):
+        if event.type() == QEvent.ShortcutOverride and event.key() == Qt.Key_E and \
+                event.modifiers() == Qt.ControlModifier:
+            event.ignore()                 # (not wanted by the field: the shortcut gets it)
+            return True
         if event.type() == QEvent.Wheel and not obj.hasFocus():
             event.ignore()                 # goes on to the scroll area
             return True
@@ -1697,6 +1985,8 @@ def _guard_wheel(root):
         for widget in root.findChildren(kind):
             widget.setFocusPolicy(Qt.StrongFocus)
             widget.installEventFilter(guard)
+    for widget in root.findChildren(QLineEdit):    # (also those inside of the number fields)
+        widget.installEventFilter(guard)
     return guard
 
 
@@ -2543,8 +2833,8 @@ class CamDialog(QDialog):
         row.addWidget(self.btn_update_part)
         row.addStretch(1)
         layout.addLayout(row)
-        layout.addWidget(_hint("The part keeps the coordinates it has in the project. Which side looks to "
-                               "the spindle is set under Stock."))
+        self.lbl_part_place = _hint("")
+        layout.addWidget(self.lbl_part_place)
         layout.addStretch(1)
         return page
 
@@ -2695,7 +2985,7 @@ class CamDialog(QDialog):
                         "Circles and points of a sketch where the part has no hole need a depth; they are "
                         "drilled into the solid part then, with a warning")
             form.number("depth", "Depth:", 0.0, 10000.0, " mm", 1.0,
-                        tip="Of the drill tip below the top of the part, where the part has no hole")
+                        tip="Of the drill tip below the top of the part, where the part has no hole or a smaller one")
         if kind != "drill":
             form.number("stepdown", "Step down:", 0.0, 1000.0, " mm", 0.1, special=_AUTO,
                         tip="Depth of one pass; 0 = half the diameter, never more than the flute length")
@@ -2766,7 +3056,9 @@ class CamDialog(QDialog):
         self._sketch_state = {}
         for sketch in self.job["sketches"]:
             live = self._live_sketch(sketch)
-            if live is None:
+            if sketch.get("damaged"):
+                state = "damaged"
+            elif live is None:
                 state = "missing"
             else:
                 try:
@@ -3104,7 +3396,7 @@ class CamDialog(QDialog):
             return
         key, on = item.data(0, Qt.UserRole), item.checkState(0) == Qt.Checked
         if key.startswith("part:"):
-            self.job["components"][int(key[5:])]["visible"] = on
+            self._show_parts([self.job["components"][int(key[5:])]], on)
             self._rebuild_scene()
             self._refresh_setup_view()
         elif key.startswith("op:"):
@@ -3162,9 +3454,17 @@ class CamDialog(QDialog):
         name = entry["_cam_body"][0]
         self._select(f"part:{next(i for i, c in enumerate(self.job['components']) if c['name'] == name)}")
 
+    def _show_parts(self, components, on):
+        """Shows or hides parts. The depth of a sketch counts from the top of the visible ones."""
+        before = self._parts_below()
+        for component in components:
+            component["visible"] = on
+        note = self._shifted_note(self._mark_shifted(before)).strip()
+        if note:
+            self._set_status(note)
+
     def _show_all(self):
-        for component in self.job["components"]:
-            component["visible"] = True
+        self._show_parts(self.job["components"], True)
         self._refresh_all()
         self._changed()
         self.view.fit_all()
@@ -3202,6 +3502,14 @@ class CamDialog(QDialog):
         escape = lambda text: str(text).replace("&", "&amp;").replace("<", "&lt;")
         self.lbl_part.setText(f"<b>{escape(component['name'])}</b><br>{size[0]:.3f} × {size[1]:.3f} × "
                               f"{size[2]:.3f} mm on the table<br>from {escape(source)}<br>{state}")
+        if component["kind"] == "project" or component.get("file_root") is not None:
+            place = "The part keeps the coordinates it has in the project."
+        elif component.get("file_coordinates"):
+            place = "The part keeps the coordinates of its file. Sketches of the project have to fit to them."
+        else:
+            place = "This part was imported by an older version: the middle of its box lies at the zero point of the " \
+                    "project, also after Update. Import the file again to get the coordinates of the file."
+        self.lbl_part_place.setText(place + " Which side looks to the spindle is set under Stock.")
 
     def _show_stock(self):
         form, job = self.forms["stock"], self.job
@@ -3241,14 +3549,20 @@ class CamDialog(QDialog):
         job, setup = self.job, self.job["setup"]
         turned = key in ("setup.up", "setup.turn")
         if turned:
-            lost = turn_setup(job, value if key == "setup.up" else setup["up"],
-                              value if key == "setup.turn" else setup["turn"])
+            up = value if key == "setup.up" else setup["up"]
+            if up != setup["up"]:                  # what is on top now is compared again when it comes back
+                mark_shifted(job, None, self._parts_below()[1])
+            lost = turn_setup(job, up, value if key == "setup.turn" else setup["turn"])
+            shifted = self._mark_shifted((None, {})) if any(
+                entry["source"] == "part" and entry["up"] == up for op in job["operations"]
+                for entry in op.get("confirmed") or ()) else []
             self._picked = []
             cuts = [op["name"] for op in own_depth_operations(job) if TURNED in (op.get("moved") or {})]
             notes = [f"{lost} picked hole(s) now stand across the spindle: pick others"] * bool(lost) + \
                 [f"{', '.join(cuts)} cut{'s' * (len(cuts) == 1)} a sketch to {'its' if len(cuts) == 1 else 'their'} own "
                  f"depth, now from the side {setup['up']}: untick what does not belong to this side"] * bool(cuts)
-            self._set_status("   ".join(notes) if notes else f"{setup['up']} looks to the spindle now")
+            self._set_status(("   ".join(notes) if notes else f"{setup['up']} looks to the spindle now") +
+                             self._shifted_note(shifted))
         elif key == "material":
             old, job["material"] = job["material"], value
             for op in job["operations"]:
@@ -3546,7 +3860,7 @@ class CamDialog(QDialog):
         try:
             for path in files:
                 try:
-                    added += cad.assembly_add_file_components({"components": []}, path, self._window)
+                    added += cad.assembly_add_file_components({"components": []}, path, self._window, centred=False)
                 except Exception as ex:
                     failed.append(f"{os.path.basename(path)}: {ex}")
         finally:
@@ -3559,6 +3873,7 @@ class CamDialog(QDialog):
         added = [component for component in added if any(len(b["triangles"]) for b in component["bodies"])]
         if not added:
             return
+        before = self._parts_below()
         for component in added:
             # parts keep the coordinates of their source: the Assembly's side by side placement goes
             for key in ("position", "rotation", "pivot"):
@@ -3570,12 +3885,12 @@ class CamDialog(QDialog):
             component["visible"] = True
             _split_plain_meshes(component)
             self.job["components"].append(component)
-        self._picked = []
+        self._picked, shifted = [], self._mark_shifted(before)
         self._refresh_all()
         self._changed()
         self.view.fit_all()
         self._set_status(f"Imported {', '.join(component['name'] for component in added)}" +
-                         self._keep_in_project())
+                         self._keep_in_project() + self._shifted_note(shifted))
 
     def _keep_in_project(self):
         """The first part makes the job an item of the project; returns a note for the status."""
@@ -3650,7 +3965,9 @@ class CamDialog(QDialog):
             for index, sketch in enumerate(list(sketches)):
                 live = self._live_sketch(sketch)
                 if live is None:
-                    failed.append(f"sketch {sketch['name']}: no longer in the project")
+                    failed.append(f"sketch {sketch['name']}: no longer in the project" +
+                                  (", and its copy is damaged: take it out of the operation and choose another one"
+                                   if sketch.get("damaged") else ""))
                     continue
                 if self._sketch_state.get(sketch["name"]) != "ok" and self._several(sketch["name"], "sketch"):
                     failed.append(self._several(sketch["name"], "sketch"))
@@ -3672,27 +3989,29 @@ class CamDialog(QDialog):
         self._set_status((f"Updated {', '.join(updated)}" if updated else "") +
                          (f"   Check the picked face of {'; '.join(moved)}" if moved else "") +
                          (f"   Check the sketch contour of {'; '.join(drawn)}" if drawn else "") +
-                         (f"   Check the place of {'; '.join(shifted)}" if shifted else "") +
+                         self._shifted_note(shifted) +
                          ("   Not updated — " + "; ".join(failed) if failed else ""))
 
     def _parts_below(self):
-        """Before Update: the part and where the operations with a sketch and a depth of their own cut it."""
-        geometry = self._part_geometry() if own_depth_operations(self.job) else None
-        return None if geometry is None else (paths.geometry_key(self.job), geometry, places_below(self.job))
+        """Before the part changes: how it lies below the operations with a sketch and a depth of their own."""
+        if not own_depth_operations(self.job) or job_part_box(self.job) is None:
+            return None, {}
+        return paths.geometry_key(self.job), places_below(self.job, self._part_geometry())
 
     def _mark_shifted(self, before):
-        """After Update: marks those of them that would cut another place of the part now, or deeper or less
-        deep. Returns a text for each."""
-        out = []
-        if before is None or before[0] == paths.geometry_key(self.job):
-            return out                                 # the part is the same
-        geometry, after = self._part_geometry(), places_below(self.job)
-        for op in own_depth_operations(self.job) if geometry is not None else ():
-            text = part_shifted(before[1], geometry, before[2], after, op["uid"])
-            if text:
-                mark_moved(op, SHIFTED, text)
-                out.append(f"{op['name']} (part under the sketch: {text})")
-        return out
+        """After it (Update, a part that came, went or was hidden): marks those of them that would cut another
+        place of the part now, or deeper or less deep. Returns a text for each."""
+        if not own_depth_operations(self.job):
+            return []
+        key, places = before
+        if job_part_box(self.job) is None:             # (the marks wait for a part, what was seen last is kept)
+            return mark_shifted(self.job, None, places)
+        # (the same part: only what is marked already can be right again, by a sketch that has followed)
+        return mark_shifted(self.job, self._part_geometry(), places if key != paths.geometry_key(self.job) else {})
+
+    @staticmethod
+    def _shifted_note(shifted):
+        return f"   Check the place of {'; '.join(shifted)}" if shifted else ""
 
     def _refresh_holes(self):
         """After Update: the picked holes get the depth they have now, for the list and the marks in
@@ -3710,7 +4029,7 @@ class CamDialog(QDialog):
     def _remove_selected(self):
         if self._worker is not None:
             return
-        op, component = self._operation(), self._component()
+        op, component, shifted = self._operation(), self._component(), []
         if op is not None:
             index = self.job["operations"].index(op)
             self.job["operations"].remove(op)
@@ -3722,13 +4041,14 @@ class CamDialog(QDialog):
             if QMessageBox.question(self, "Remove", f"Remove '{name}' from the job?",
                                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
                 return
+            before = self._parts_below()
             self.job["components"] = [c for c in self.job["components"] if c is not component]
-            self._selected, self._picked = "stock", []
+            self._selected, self._picked, shifted = "stock", [], self._mark_shifted(before)
         else:
             return
         self._refresh_all()
         self._changed()
-        self._set_status(f"Removed {name}")
+        self._set_status(f"Removed {name}" + self._shifted_note(shifted))
 
     # ── operations ────────────────────────────────────────────────────────────
     def _part_geometry(self):
@@ -3846,7 +4166,7 @@ class CamDialog(QDialog):
         if ref["kind"] == "outline":
             return "Outline of the part"
         if ref["kind"] == "sketch":
-            state = {"outdated": "  (outdated)", "missing": "  (missing in the project)"}.get(
+            state = {"outdated": "  (outdated)", "missing": "  (missing in the project)", "damaged": "  (damaged)"}.get(
                 self._sketch_state.get(ref["name"]), "")
             return f"Sketch {ref['name']}, " + ("all contours" if ref["loop"] is None
                                                 else f"contour {ref['loop'] + 1}") + state
@@ -3889,7 +4209,7 @@ class CamDialog(QDialog):
         if op is None or op["kind"] == "face":
             self._refresh_geometry_view()
             return
-        forget_moved(op)
+        forget_moved(op, self.job["setup"]["up"])
         self._changed()
         self._refresh_operation_items()
         self._show_page()
@@ -3919,12 +4239,13 @@ class CamDialog(QDialog):
         op["tool"] = self._use_tool(best["uid"])["uid"]
         return f" — tool: {best['name']}"
 
-    def _toggle_ref(self, ref):
+    def _toggle_ref(self, ref, note=""):
+        """note: what else the status has to say."""
         target = self._geometry_target()
         for index, other in enumerate(target):
             if self._same_ref(other, ref):
                 del target[index]
-                self._set_status(f"Taken out: {self._ref_text(ref)}")
+                self._set_status(f"Taken out: {self._ref_text(ref)}{note}")
                 break
         else:
             op = self._operation()
@@ -3932,7 +4253,7 @@ class CamDialog(QDialog):
                 target[:] = [other for other in target if other["kind"] != "outline"]
             target.append(ref)
             fitted = self._fit_drill(op) if op is not None and op["kind"] == "drill" and len(target) == 1 else ""
-            self._set_status(f"Picked: {self._ref_text(ref)}{fitted}")
+            self._set_status(f"Picked: {self._ref_text(ref)}{fitted}{note}")
         self._geometry_changed()
 
     def _remove_geometry(self):
@@ -3980,7 +4301,7 @@ class CamDialog(QDialog):
     def _fill_sketch_menu(self, menu):
         menu.clear()
         sketches = [entry for entry in self._window.state["objects"] if entry.get("type") == "sketch"]
-        up = job_axes(self.job)[2]
+        up, op = job_axes(self.job)[2], self._operation()
         for entry in sketches:
             try:
                 snapshot = paths.sketch_snapshot(entry)
@@ -4004,7 +4325,9 @@ class CamDialog(QDialog):
             sub.addSeparator()
             for index, loop in enumerate(loops[:40]):
                 size = np.ptp(_outline(loop), axis=0)
-                sub.addAction(f"Contour {index + 1}   {size[0]:.4g} × {size[1]:.4g} mm",
+                count = _islands(loops, index) if op is not None and op["kind"] == "pocket" else 0
+                sub.addAction(f"Contour {index + 1}   {size[0]:.4g} × {size[1]:.4g} mm" +
+                              (f"   ({_islands_text(count)})" if count else ""),
                               lambda e=entry, i=index: self._add_sketch(e, i))
         if not sketches:
             menu.addAction("The project has no sketches").setEnabled(False)
@@ -4023,15 +4346,20 @@ class CamDialog(QDialog):
             QMessageBox.warning(self, "Sketch", f"'{entry['name']}' cannot be used: {ex}")
             return
         place = next((i for i, other in enumerate(self.job["sketches"]) if other["name"] == entry["name"]), None)
+        note = ""
         if place is None:
             self.job["sketches"].append(snapshot)
         else:
             changed = replace_sketch(self.job, place, snapshot)      # (other operations may use it as well)
             changed = [text for text in changed if not text.startswith(op["name"] + " (")]
             if changed:
-                self._set_status(f"The sketch was read again. Check the contour of {'; '.join(changed)}")
+                note = f"   The sketch was read again. Check the contour of {'; '.join(changed)}"
         self._sketch_state[entry["name"]] = "ok"
-        self._toggle_ref({"kind": "sketch", "name": entry["name"], "loop": loop})
+        ref = {"kind": "sketch", "name": entry["name"], "loop": loop}
+        count = _islands(snapshot["loops"], loop) if op["kind"] == "pocket" else 0
+        if count and not any(self._same_ref(other, ref) for other in op["geometry"]):
+            note = f" — {_islands_text(count)}, All contours keeps {'it' if count == 1 else 'them'}" + note
+        self._toggle_ref(ref, note)
 
     def _refresh_geometry_view(self):
         """Orange: what the selected operation works on (else the free picks); marked lines of its
@@ -4538,6 +4866,9 @@ class CamDialog(QDialog):
             elif state == "missing":
                 out.append(issue("info", "source", f"Sketch '{name}' is not there any more; the job works on its "
                                  "copy."))
+            elif state == "damaged":
+                out.append(issue("warning", "source", f"The copy of the sketch '{name}' in this job is damaged: Update "
+                                 "reads it again. Until then nothing can be milled with it."))
         for op in enabled_operations(self.job):
             for source, text in (op.get("moved") or {}).items():
                 if source not in (TURNED, SHIFTED) or op in own_depth_operations(self.job):
@@ -4798,7 +5129,7 @@ class CamDialog(QDialog):
             QMessageBox.critical(self, "Export failed", text + "Export again before you cut.")
             return
         for op in enabled_operations(self.job):    # said, confirmed and written
-            forget_moved(op, True)
+            forget_moved(op, everything=True)
         self._refresh_messages()
         self._set_status(f"Exported {len(files)} file(s) to {os.path.dirname(files[0]) or '.'}")
         QMessageBox.information(self, "Export G-code", self._export_text(path, files))
@@ -4826,10 +5157,13 @@ class CamDialog(QDialog):
                      f"• {gcode.zero_place(self.job)}\n\n")
         # somebody who touches the faced surface and calls it 0 cuts too deep by what was taken off
         faced = [(os.path.basename(name), program["surface"]) for name, program in zip(files, self._programs)
-                 if program["faced"]]
+                 if program["faced"]] + \
+            [(f"at the stop for {tool_label(stop['tool'])}", stop["surface"]) for program in self._programs
+             for stop in program["stops"] if stop["faced"]]
         if faced:
-            text += ("Careful with Z: the Face operation removes the top of the stock. When these files start, the "
-                     "surface you can touch is not where it was; set Z to this value there:\n" +
+            text += ("Careful with Z: the Face operation removes the top of the stock. "
+                     f"{'At these stops' if pauses else 'When these files start'}, the surface you can touch is not "
+                     "where it was; set Z to this value there:\n" +
                      "\n".join(f"• {name}: that surface is Z {level:.2f}" + (", not 0" if abs(level) > 0.005 else "")
                                for name, level in faced) + "\n\n")
         stale = self._stale_files(path, files)

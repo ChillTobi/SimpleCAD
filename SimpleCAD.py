@@ -496,8 +496,8 @@ class PumpCurvePlot(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setMouseTracking(True)
-        self.setFixedHeight(190)
-        self.setMinimumWidth(200)
+        self.setFixedHeight(ui_px(190))
+        self.setMinimumWidth(ui_px(200))
         self._data, self._hover = None, None
 
     def set_data(self, data):
@@ -676,7 +676,7 @@ def _apply_dark_theme(app):
     palette.setColor(QPalette.Disabled, QPalette.Text, QColor("#858b95"))
     palette.setColor(QPalette.Disabled, QPalette.ButtonText, QColor("#858b95"))
     app.setPalette(palette)
-    app.setStyleSheet(app.styleSheet() + """
+    app.setStyleSheet(app.styleSheet() + scale_qss("""
         QWidget { color: #e2e5e9; }
         QMainWindow, QDialog, QMenuBar, QMenu, QToolBar, QDockWidget,
         QStatusBar, QFrame, QTabWidget::pane, QScrollArea {
@@ -779,7 +779,7 @@ def _apply_dark_theme(app):
             color: #f2f4f7; background-color: #303640; border: 1px solid #596473;
             padding: 0px 2px; margin: 0; min-width: 0; min-height: 0;
         }
-    """)
+    """))
 
 
 class ExplorerTree(QTreeWidget):
@@ -805,7 +805,7 @@ class ExplorerTree(QTreeWidget):
 
 
 def _style_checkbox_like_explorer(checkbox):
-    checkbox.setStyleSheet("""
+    checkbox.setStyleSheet(scale_qss("""
         QCheckBox::indicator {
             width: 15px; height: 15px; border: 2px solid rgb(28, 198, 251);
             border-radius: 3px; background-color: #171a1f;
@@ -817,10 +817,41 @@ def _style_checkbox_like_explorer(checkbox):
         QCheckBox::indicator:unchecked:hover { background-color: #263744; }
         QCheckBox::indicator:disabled { border-color: #3d5866; background-color: #1d2228; }
         QCheckBox::indicator:checked:disabled { background-color: #3d5866; }
-    """)
+    """))
 
 
-def _fit_spinbox_width(spin, largest=9999.0):
+def ui_scale():
+    """Screen DPI relative to 96. The app does not use Qt's high-DPI scaling: fonts grow with
+    the DPI but pixel sizes do not, so fixed sizes go through ui_px / scale_qss."""
+    screen = QApplication.primaryScreen()
+    return max(1.0, screen.logicalDotsPerInch() / 96.0) if screen is not None else 1.0
+
+
+def ui_px(pixels):
+    """A size designed for 96 dpi, in pixels of this screen."""
+    return int(round(pixels * ui_scale()))
+
+
+def scale_qss(style):
+    """A style sheet written for 96 dpi with its pixel sizes scaled (hairlines stay)."""
+    return re.sub(r"(?<![\w.#])(\d+)px\b",
+                  lambda m: m.group() if int(m.group(1)) <= 1 else "%dpx" % ui_px(int(m.group(1))), style)
+
+
+def ui_resize(window, width, height):
+    """Start size of a window (designed for 96 dpi), never larger than the screen."""
+    screen = QApplication.primaryScreen().availableGeometry()
+    window.resize(min(ui_px(width), int(screen.width() * 0.95)),
+                  min(ui_px(height), int(screen.height() * 0.9)))
+
+
+def ui_min_size(window, width, height):
+    screen = QApplication.primaryScreen().availableGeometry()
+    window.setMinimumSize(min(ui_px(width), int(screen.width() * 0.9)),
+                          min(ui_px(height), int(screen.height() * 0.85)))
+
+
+def _fit_spinbox_width(spin, largest=9999.0, smallest=0):
     """Fixed width of a spin box that shows its widest number with prefix and unit (the theme
     caps spin boxes at 63 px, which cuts off "0.000 mm"). Values beyond `largest` are rare and
     only scroll."""
@@ -830,11 +861,26 @@ def _fit_spinbox_width(spin, largest=9999.0):
     high = min(float(spin.maximum()), largest)
     texts = [spin.prefix() + spin.textFromValue(
                  int(value) if isinstance(spin, QSpinBox) else value) + spin.suffix()
-             for value in (low, high)]
+             for value in (low, high)] + [spin.specialValueText()]
     # + the arrow column (the edit field loses it once more inside the padded content) + margins
-    width = max(metrics.horizontalAdvance(text) for text in texts) + 16 + 10
+    width = max(smallest, max(metrics.horizontalAdvance(text) for text in texts)
+                + ui_px(16) + ui_px(16))
     # the style sheet widths are the content width (padding and border come on top)
     spin.setStyleSheet(f"QAbstractSpinBox {{ min-width: {width}px; max-width: {width}px; }}")
+
+
+def ui_spin_width(spin):
+    """Spin box wide enough for number and unit, never below the theme's usual width. A style
+    rule is needed: the theme's max-width overrides setFixedWidth / setMinimumWidth."""
+    _fit_spinbox_width(spin, largest=9999.0, smallest=ui_px(63))
+
+
+def ui_fit_scroll(area, width=0):
+    """A side panel's scroll area never narrower than its content."""
+    content = area.widget()
+    content.ensurePolished()
+    area.setMinimumWidth(max(area.minimumWidth(), width, content.minimumSizeHint().width())
+                         + area.style().pixelMetric(QStyle.PM_ScrollBarExtent) + 2 * area.frameWidth())
 
 
 def _style_dialog_widgets(widget):
@@ -14783,7 +14829,7 @@ class View3D(QGLWidget):
         self._blink_timer.timeout.connect(self._blink_tick)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
-        self.setMinimumSize(600, 500)
+        ui_min_size(self, 600, 500)
 
     BLINK_MS = 5000
 
@@ -18497,12 +18543,12 @@ class View3D(QGLWidget):
         if self._mode==MODE_SKETCH:
             f=1.15 if e.angleDelta().y()>0 else 1/1.15
             mp=QPointF(e.pos()); mb=self.to_mm(mp)
-            self.scale=max(0.5,min(self.scale*f,50.0))
+            self.scale=max(0.5,min(self.scale*f,500.0))
             ma=self.to_mm(mp)
             self.offset+=QPointF((ma[0]-mb[0])*self.scale,-(ma[1]-mb[1])*self.scale)
             self.update(); return
         self.zoom*=(0.9 if e.angleDelta().y()>0 else 1.1)
-        self.zoom=max(10,min(self.zoom,5000)); self.update()
+        self.zoom=max(1,min(self.zoom,5000)); self.update()
 
     def keyPressEvent(self, e):
         if self._main_window is not None and (
@@ -20662,7 +20708,7 @@ def tool_group(caption, widgets, bg="#292e36", icon=None, framed=True):
         cap=QLabel()
         cap.setAlignment(Qt.AlignCenter)
         if icon:
-            cap.setPixmap(QIcon(os.path.join(_LOG_DIR, "icons", icon)).pixmap(QSize(24, 24)))
+            cap.setPixmap(QIcon(os.path.join(_LOG_DIR, "icons", icon)).pixmap(QSize(ui_px(24), ui_px(24))))
             cap.setToolTip(caption)
             cap.setAccessibleName(caption)
         else:
@@ -20776,7 +20822,7 @@ class ToolbarGroupScroll(QScrollArea):
         self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.setWidget(group)
-        self.setMinimumWidth(120)
+        self.setMinimumWidth(ui_px(120))
         self.setMaximumWidth(max(120, group.sizeHint().width()))
         self.setFixedHeight(group.sizeHint().height() + self.horizontalScrollBar().sizeHint().height())
 
@@ -20795,7 +20841,7 @@ class _PatternPreview(QWidget):
         self._placements = []
         self._center = (0.0, 0.0)
         self._support = []             # support geometry as polylines [[(x, y), ...]] in mm
-        self.setMinimumSize(320, 240)
+        ui_min_size(self, 320, 240)
 
     def set_placements(self, placements, center, support=()):
         self._placements = list(placements); self._center = center
@@ -20901,7 +20947,7 @@ class SketchPatternDialog(QDialog):
         add_row(f2, "Radius:", self.sp_radius)
         f2.addWidget(self.cb_rotate, f2.rowCount(), 0, 1, 3, Qt.AlignRight)
         #hint = QLabel("Objects point with their center always to the rotation center.")
-        #hint.setWordWrap(True); hint.setStyleSheet("color:#909098;font-size:12px;")
+        #hint.setWordWrap(True); hint.setStyleSheet("color:#909098;font-size:9pt;")
         #f2.addWidget(hint, f2.rowCount(), 0, 1, 3)
 
         fields = [self.sp_rows, self.sp_cols, self.sp_dx, self.sp_dy, self.sp_count,
@@ -20936,7 +20982,7 @@ class SketchPatternDialog(QDialog):
         self._refresh()
         # start larger than the layout minimum (a size below it makes Windows reject the
         # window geometry); the extra height goes to the preview
-        self.setMinimumWidth(420)
+        self.setMinimumWidth(ui_px(420))
         hint = self.sizeHint()
         self.resize(max(440, hint.width()), hint.height() + 160)
 
@@ -21058,7 +21104,7 @@ class SketchPanel(QFrame):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFrameShape(QFrame.StyledPanel); self.setMaximumWidth(280)
+        self.setFrameShape(QFrame.StyledPanel)
         self._con_sig = None; self._con_ids = []
         lay=QVBoxLayout(self); lay.setContentsMargins(6,6,6,6); lay.setSpacing(4)
         lay.addWidget(QLabel("<b>Sketch</b>"))
@@ -21071,7 +21117,7 @@ class SketchPanel(QFrame):
             b=QToolButton(); b.setToolTip(tip); b.setCheckable(checkable)
             if icon:
                 b.setIcon(QIcon(os.path.join(_LOG_DIR, "icons", icon)))
-                b.setIconSize(QSize(32, 32))
+                b.setIconSize(QSize(ui_px(32), ui_px(32)))
                 b.setAccessibleName(text)
                 b.setToolButtonStyle(Qt.ToolButtonIconOnly)
             else:
@@ -21188,7 +21234,7 @@ class SketchPanel(QFrame):
             tool_group("", draw_btns + [self.btn_multiple, self.btn_constr], framed=False),
             tool_group("", con_btns, framed=False)]
         lay.addWidget(QLabel("Constraints:"))
-        self.lst_con=ToggleListWidget(); self.lst_con.setMinimumHeight(220)
+        self.lst_con=ToggleListWidget(); self.lst_con.setMinimumHeight(ui_px(220))
         self.lst_con.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.lst_con.setToolTip("Select to highlight the constrained geometry.\n"
                                 "Ctrl+click selects several constraints.\n"
@@ -21207,9 +21253,9 @@ class SketchPanel(QFrame):
         row.addWidget(self.btn_con_del); row.addWidget(self.btn_con_edit); lay.addLayout(row)
         lay.addWidget(self._sep())
         self.lbl_issues=QLabel(""); self.lbl_issues.setWordWrap(True)
-        self.lbl_issues.setStyleSheet("color:#ff6060;font-size:10px;"); lay.addWidget(self.lbl_issues)
+        self.lbl_issues.setStyleSheet("color:#ff6060;font-size:7.5pt;"); lay.addWidget(self.lbl_issues)
         self.lbl_sel=QLabel(""); self.lbl_sel.setWordWrap(True)
-        self.lbl_sel.setStyleSheet("color:#80c8ff;font-size:10px;"); lay.addWidget(self.lbl_sel)
+        self.lbl_sel.setStyleSheet("color:#80c8ff;font-size:7.5pt;"); lay.addWidget(self.lbl_sel)
         # Accept / Cancel sit at the bottom of the panel (the constraint list stretches above)
         lay.addWidget(self._sep())
         buttons=QHBoxLayout()
@@ -21227,13 +21273,13 @@ class SketchPanel(QFrame):
         self.ed_name.setPlaceholderText(sk.name)
         blocking = sk.blocking_issues(); dof = sk.total_dof()
         if blocking:
-            self.lbl_issues.setStyleSheet("color:#ff6060;font-size:10px;")
+            self.lbl_issues.setStyleSheet("color:#ff6060;font-size:7.5pt;")
             self.lbl_issues.setText("\n".join(f"• {i}" for i in sk.open_issues()))
         elif dof > 0:
-            self.lbl_issues.setStyleSheet("color:#ffc850;font-size:10px;")
+            self.lbl_issues.setStyleSheet("color:#ffc850;font-size:7.5pt;")
             self.lbl_issues.setText("\n".join(f"• {i}" for i in sk.open_issues()))
         else:
-            self.lbl_issues.setStyleSheet("color:#60ff80;font-size:10px;")
+            self.lbl_issues.setStyleSheet("color:#60ff80;font-size:7.5pt;")
             self.lbl_issues.setText("✔ Fully constrained (DOF 0)")
         self.btn_accept.setEnabled(not blocking)
         self._refresh_constraints(sk)
@@ -30655,11 +30701,11 @@ class TechnicalDrawingCanvas(QWidget):
     HOT_COL = QColor(255, 255, 255)               # hovered / dragged dimension
     SELECT_COL = QColor(255, 120, 0)              # sketcher selection
     GLOW_COL = QColor(255, 255, 255, 70)          # sketcher hover glow
-    ZOOM_RANGE = (0.3, 20.0)
+    ZOOM_RANGE = (0.3, 80.0)
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setMinimumSize(720, 510)
+        ui_min_size(self, 720, 510)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
         self._pixmap = QPixmap()
@@ -34302,7 +34348,7 @@ class FitCalculatorDialog(QDialog):
         layout.addLayout(form)
         self.report = QLabel()
         self.report.setTextFormat(Qt.PlainText)
-        self.report.setMinimumWidth(380)
+        self.report.setMinimumWidth(ui_px(380))
         self.report.setWordWrap(True)
         layout.addWidget(self.report)
         buttons = QHBoxLayout()
@@ -34370,7 +34416,7 @@ class BearingDialog(QDialog):
         self.info = QLabel()
         self.info.setTextFormat(Qt.PlainText)
         self.info.setWordWrap(True)
-        self.info.setMinimumWidth(430)
+        self.info.setMinimumWidth(ui_px(430))
         form.addRow("Type:", self.kind)
         form.addRow("Size:", self.size)
         form.addRow("Load case:", self.load)
@@ -34508,7 +34554,7 @@ class SpringDialog(QDialog):
         self.info = QLabel()
         self.info.setTextFormat(Qt.PlainText)
         self.info.setWordWrap(True)
-        self.info.setMinimumWidth(470)
+        self.info.setMinimumWidth(ui_px(470))
         layout.addWidget(self.info)
         note = QLabel("Strength values are typical for cold-drawn wire and a load that does not "
                       "change; check them against the wire's data sheet. Fatigue is not checked.")
@@ -34558,7 +34604,7 @@ class GearPumpCurve(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setMinimumSize(360, 170)
+        ui_min_size(self, 360, 170)
         self._rows, self._point = None, None
 
     def set_curve(self, rows, point=None):
@@ -34603,7 +34649,7 @@ class FanCurvePlot(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setMinimumSize(360, 190)
+        ui_min_size(self, 360, 190)
         self._rows, self._point, self._labels, self._limit, self._signed = None, None, ("", ""), None, False
 
     def set_curve(self, rows, point=None, labels=("flow m³/h", "pressure Pa"), limit=None, signed=False):
@@ -34716,7 +34762,7 @@ class FanDialog(QDialog):
         self.blades.setRange(2, 80); self.blades.setValue(int(p["blades"])); self.blades.setKeyboardTracking(False)
         self.blades.valueChanged.connect(self._update)
         self.table = QPlainTextEdit(p["table"])
-        self.table.setFixedHeight(90)
+        self.table.setFixedHeight(ui_px(90))
         self.table.setPlaceholderText("r/R  c/R  angle°   (one section per line)")
         self.table.setToolTip("Blade sections from the hub to the tip: radius and chord as shares of the "
                               "tip radius, blade angle in degrees from the plane of rotation")
@@ -34771,7 +34817,7 @@ class FanDialog(QDialog):
         self.info = QLabel()
         self.info.setTextFormat(Qt.PlainText)
         self.info.setWordWrap(True)
-        self.info.setMinimumWidth(480)
+        self.info.setMinimumWidth(ui_px(480))
         self.info.setAlignment(Qt.AlignTop | Qt.AlignLeft)
         right.addWidget(self.info, 1)
         note = QLabel("Blade element momentum theory with a simple model of the airfoils' lift and "
@@ -34902,7 +34948,7 @@ class TurbineDialog(QDialog):
         self.blades.setRange(1, 60); self.blades.setValue(int(p["blades"])); self.blades.setKeyboardTracking(False)
         self.blades.valueChanged.connect(self._update)
         self.table = QPlainTextEdit(p["table"])
-        self.table.setFixedHeight(90)
+        self.table.setFixedHeight(ui_px(90))
         self.table.setPlaceholderText("r/R  c/R  angle°  [thickness %]   (one section per line)")
         self.table.setToolTip("Blade sections from the hub to the tip: radius and chord as shares of the tip "
                               "radius, blade angle in degrees from the plane of rotation and, if you like, the "
@@ -34964,7 +35010,7 @@ class TurbineDialog(QDialog):
         self.info = QLabel()
         self.info.setTextFormat(Qt.PlainText)
         self.info.setWordWrap(True)
-        self.info.setMinimumWidth(480)
+        self.info.setMinimumWidth(ui_px(480))
         self.info.setAlignment(Qt.AlignTop | Qt.AlignLeft)
         right.addWidget(self.info, 1)
         note = QLabel("Blade element momentum theory with a simple model of the airfoils' lift and drag: "
@@ -35129,7 +35175,7 @@ class WingDialog(QDialog):
         self.info = QLabel()
         self.info.setTextFormat(Qt.PlainText)
         self.info.setWordWrap(True)
-        self.info.setMinimumWidth(480)
+        self.info.setMinimumWidth(ui_px(480))
         self.info.setAlignment(Qt.AlignTop | Qt.AlignLeft)
         right.addWidget(self.info, 1)
         note = QLabel("Lifting line with horseshoe vortices along the quarter-chord line and a simple model "
@@ -35195,7 +35241,7 @@ class MagnetCurve(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setMinimumSize(360, 190)
+        ui_min_size(self, 360, 190)
         self._gaps = self._forces = self._spring = None
         self._log = False
 
@@ -35290,7 +35336,7 @@ class MagnetDialog(QDialog):
                                  for key, limit in MAGNET_INSULATION.items()], p["insulation"])
         self.turns = QSpinBox()
         self.turns.setRange(0, 1000000); self.turns.setSpecialValueText("as many as fit")
-        self.turns.setMinimumWidth(130)
+        self.turns.setMinimumWidth(ui_px(130))
         self.turns.setValue(p["turns"]); self.turns.setKeyboardTracking(False)
         self._core_label, self._frame_label = QLabel("Core diameter:"), QLabel("Frame thickness:")
         form.addRow("Shape:", self.shape)
@@ -35340,7 +35386,7 @@ class MagnetDialog(QDialog):
         self.info = QLabel()
         self.info.setTextFormat(Qt.PlainText)
         self.info.setWordWrap(True)
-        self.info.setMinimumWidth(480)
+        self.info.setMinimumWidth(ui_px(480))
         self.info.setAlignment(Qt.AlignTop | Qt.AlignLeft)
         right.addWidget(self.info, 1)
         note = QLabel("A magnetic circuit, not a field simulation: expect about ±20–30 % on the force "
@@ -35559,7 +35605,7 @@ class FastenerDialog(QDialog):
         self.info = QLabel()
         self.info.setTextFormat(Qt.PlainText)
         self.info.setWordWrap(True)
-        self.info.setMinimumWidth(480)
+        self.info.setMinimumWidth(ui_px(480))
         layout.addWidget(self.info)
         note = QLabel("Sizes follow the ISO standards named; heat-set inserts are typical sizes. "
                       "Check them against the parts you buy.")
@@ -35743,7 +35789,7 @@ class JointCheckDialog(QDialog):
         self.info = QLabel()
         self.info.setTextFormat(Qt.PlainText)
         self.info.setWordWrap(True)
-        self.info.setMinimumWidth(520)
+        self.info.setMinimumWidth(ui_px(520))
         self.info.setAlignment(Qt.AlignTop | Qt.AlignLeft)
         self.info.setTextInteractionFlags(Qt.TextSelectableByMouse)
         right.addWidget(self.info, 1)
@@ -35824,7 +35870,7 @@ class StackupDialog(QDialog):
     def __init__(self, parent, dimensions, general, stackup=None):
         super().__init__(parent)
         self.setWindowTitle("Tolerance stack-up")
-        self.resize(760, 520)
+        ui_resize(self, 760, 520)
         self.dimensions, self.general = dimensions, general
         stackup = stackup or {"name": "Gap", "rows": [], "min": 0.0, "max": None, "show": False}
         layout = QVBoxLayout(self)
@@ -35978,7 +36024,7 @@ class AnnotationDialog(QDialog):
         if kind == "note":
             self.note_text = QPlainTextEdit(annotation["text"] if annotation else "")
             self.note_text.setPlaceholderText("Text of the note (several lines possible)")
-            self.note_text.setMinimumSize(320, 110)
+            ui_min_size(self.note_text, 320, 110)
             self.note_leader = QCheckBox("Leader with an arrow to the clicked feature")
             self.note_leader.setChecked(annotation["leader"] if annotation else True)
             self.note_frame = QCheckBox("Frame around the text")
@@ -36078,7 +36124,7 @@ class AnnotationDialog(QDialog):
             for index, edit in enumerate(self.datums):
                 edit.setMaxLength(2)
                 edit.setPlaceholderText("A")
-                edit.setMaximumWidth(48)
+                edit.setMaximumWidth(ui_px(48))
             datum_row = QHBoxLayout()
             for edit in self.datums:
                 datum_row.addWidget(edit)
@@ -36227,8 +36273,8 @@ class TechnicalDrawingDialog(QDialog):
                             Qt.WindowCloseButtonHint | Qt.WindowSystemMenuHint)
         self.setWindowIcon(QIcon(os.path.join(_LOG_DIR, "icons", "technical_drawing.png")))
         self.setWindowTitle("Technical Drawing")
-        self.setMinimumSize(1120, 780)
-        self.resize(1400, 900)
+        ui_min_size(self, 1120, 780)
+        ui_resize(self, 1400, 900)
         # project solids a sheet can show (extrusions and imported models, chosen by name)
         self.source_entries = list(source_entries or [])
         self.current_source_entry = None
@@ -36361,14 +36407,15 @@ class TechnicalDrawingDialog(QDialog):
         self.sp_grid.setRange(1, 100)
         self.sp_grid.setSuffix(" mm")
         self.sp_grid.setToolTip("Grid spacing on the sheet (mm)")
-        self.sp_grid.setMinimumWidth(112)
+        self.sp_grid.setMinimumWidth(ui_px(112))
         self.sp_grid.setValue(min(100.0, max(1.0, float(self._options.get("grid_mm", DEFAULT_GRID)))))
         self.sp_snap = QDoubleSpinBox()
         self.sp_snap.setRange(0.1, 50)
         self.sp_snap.setSuffix(" mm")
         self.sp_snap.setToolTip("Snap step on the sheet (mm)")
-        self.sp_snap.setMinimumWidth(112)
+        self.sp_snap.setMinimumWidth(ui_px(112))
         self.sp_snap.setValue(min(50.0, max(0.1, float(self._options.get("snap_mm", DEFAULT_SNAP)))))
+        for spin in (self.sp_grid, self.sp_snap): _fit_spinbox_width(spin)
         self._snap_icon = QIcon(os.path.join(icon_dir, "snap_to_grid.png"))
         self.act_snap = action(self._snap_icon, "Snap to Grid",
                                "Snap placing and dragging views and dimensions to the grid",
@@ -36376,7 +36423,7 @@ class TechnicalDrawingDialog(QDialog):
         self.act_snap.setChecked(bool(self._options.get("snap", True)))
         self._update_snap_icon(self.act_snap.isChecked())
         grid_icon = QLabel()
-        grid_icon.setPixmap(QIcon(os.path.join(icon_dir, "grid.png")).pixmap(QSize(32, 32)))
+        grid_icon.setPixmap(QIcon(os.path.join(icon_dir, "grid.png")).pixmap(QSize(ui_px(32), ui_px(32))))
         grid_icon.setToolTip("Grid")
 
         self.rotation = []
@@ -36406,7 +36453,7 @@ class TechnicalDrawingDialog(QDialog):
         # the model whose views the sheet shows: a solid of the project (an extrusion or a STEP /
         # STL part imported in the 3-D construction) or none; each sheet has its own
         self.model_combo = QComboBox()
-        self.model_combo.setMinimumWidth(160)
+        self.model_combo.setMinimumWidth(ui_px(160))
         self.model_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.model_combo.setToolTip("Model whose views are placed on this sheet: an extrusion or "
                                     "a part imported in the 3-D construction (File → Import)")
@@ -36442,7 +36489,7 @@ class TechnicalDrawingDialog(QDialog):
                 if record.get("name") == "section":
                     record["name"] = f"section-{self.sections[0]['letter']}"
         self.section_list = QListWidget()
-        self.section_list.setMaximumHeight(120)
+        self.section_list.setMaximumHeight(ui_px(120))
         self.section_list.setToolTip("Cut sections of the part. Drag a cutting line on the sheet "
                                      "to move it; right-click it to rotate it by 90° or delete it.")
         self.section_list.currentRowChanged.connect(self._on_section_row)
@@ -36456,7 +36503,7 @@ class TechnicalDrawingDialog(QDialog):
         self.cut_offset.setRange(-100000, 100000)
         self.cut_offset.setDecimals(2)
         self.cut_offset.setSuffix(" mm")
-        self.cut_offset.setMinimumWidth(110)
+        self.cut_offset.setMinimumWidth(ui_px(110))
         self.cut_offset.setToolTip("Distance of the selected cut from the centre of the part")
         self.section_plane.currentIndexChanged.connect(self._on_section_edited)
         self.cut_offset.valueChanged.connect(self._on_section_edited)
@@ -36562,7 +36609,7 @@ class TechnicalDrawingDialog(QDialog):
         self.notes = QPlainTextEdit(str(self._options.get("notes", "") or ""))
         self.notes.setPlaceholderText("General notes, printed above the title block\n"
                                       "e.g. 1. Deburr all edges")
-        self.notes.setMaximumHeight(110)
+        self.notes.setMaximumHeight(ui_px(110))
         self.parts_list = QCheckBox("Parts list above the title block")
         self.parts_list.setChecked(bool(self._options.get("parts_list")))
         self.parts_list.setToolTip("Item, name, quantity and material of the sheet's model and its "
@@ -36780,7 +36827,7 @@ class TechnicalDrawingDialog(QDialog):
         self.dimension_value.setDecimals(2)
         self.dimension_value.setSuffix(" mm")
         self.dimension_value.setReadOnly(True)
-        self.dimension_value.setMinimumWidth(100)
+        self.dimension_value.setMinimumWidth(ui_px(100))
         self.dimension_value.setToolTip("Measured value of the selected drawing geometry")
         dimension_row.addWidget(self.dimension_label, 1)
         dimension_row.addWidget(self.dimension_value)
@@ -36874,7 +36921,7 @@ class TechnicalDrawingDialog(QDialog):
         add_sheet = QToolButton()
         add_sheet.setDefaultAction(self.act_add_sheet)
         add_sheet.setAutoRaise(True)
-        add_sheet.setIconSize(QSize(18, 18))
+        add_sheet.setIconSize(QSize(ui_px(18), ui_px(18)))
         tab_strip = QWidget()
         tab_strip.setObjectName("drawing_tab_strip")
         tab_strip.setStyleSheet("QWidget#drawing_tab_strip{background:#202329;}")
@@ -36903,7 +36950,7 @@ class TechnicalDrawingDialog(QDialog):
             bar.setFloatable(True)
             bar.setAllowedAreas(Qt.TopToolBarArea | Qt.BottomToolBarArea)
             bar.setContentsMargins(0, 0, 0, 0)
-            bar.setIconSize(QSize(32, 32))
+            bar.setIconSize(QSize(ui_px(32), ui_px(32)))
             bar.setToolButtonStyle(Qt.ToolButtonIconOnly)
             bar.setStyleSheet(f"QToolBar#{name}{{margin:0;padding:2px 4px;border:0;spacing:4px;}}"
                               "QToolButton:checked{background:#315f94;border:1px solid #548ac2;"
@@ -37028,10 +37075,10 @@ class TechnicalDrawingDialog(QDialog):
         status_bar = QStatusBar(workspace)
         status_bar.setSizeGripEnabled(False)
         self.drawing_status = QLabel("Ready")
-        self.drawing_status.setStyleSheet("color:#80c8ff;font-size:10px;")
+        self.drawing_status.setStyleSheet("color:#80c8ff;font-size:7.5pt;")
         status_bar.addWidget(self.drawing_status, 1)
         self.object_info = QLabel()          # the extrusion being drawn, with its size
-        self.object_info.setStyleSheet("color:#aab2bd;font-size:10px;padding:0 8px;")
+        self.object_info.setStyleSheet("color:#aab2bd;font-size:7.5pt;padding:0 8px;")
         status_bar.addPermanentWidget(self.object_info)
         self._update_object_info()
         finish = QPushButton("✔ Finish Drawing")
@@ -38016,7 +38063,7 @@ class TechnicalDrawingDialog(QDialog):
     def _update_snap_icon(self, enabled):
         """Greyed snap icon while snapping is off, as in the sketcher toolbar."""
         mode = QIcon.Normal if enabled else QIcon.Disabled
-        self.act_snap.setIcon(QIcon(self._snap_icon.pixmap(QSize(64, 64), mode)))
+        self.act_snap.setIcon(QIcon(self._snap_icon.pixmap(QSize(ui_px(64), ui_px(64)), mode)))
 
     def _on_snap_toggled(self, enabled):
         self._update_snap_icon(enabled)
@@ -40132,7 +40179,7 @@ class AssemblyCheckDialog(QDialog):
         super().__init__(assembly_window)
         self.window_ = assembly_window
         self.setWindowTitle("Fits and clearances")
-        self.resize(900, 560)
+        ui_resize(self, 900, 560)
         layout = QVBoxLayout(self)
         tabs = QTabWidget()
         layout.addWidget(tabs, 1)
@@ -40202,6 +40249,7 @@ class AssemblyCheckDialog(QDialog):
         close = QDialogButtonBox(QDialogButtonBox.Close)
         close.rejected.connect(self.reject)
         layout.addWidget(close)
+        _style_dialog_widgets(self)
         self._fit_rows, self._clear_rows = [], []
         self._check_fits()
 
@@ -41286,7 +41334,7 @@ class AssemblyDialog(QDialog):
         self.setWindowIcon(QIcon(os.path.join(_LOG_DIR, "icons", "assembly.png")))
         self.setWindowFlags(Qt.Window | Qt.WindowMinimizeButtonHint | Qt.WindowMaximizeButtonHint |
                             Qt.WindowCloseButtonHint | Qt.WindowSystemMenuHint)
-        self.resize(1400, 860)
+        ui_resize(self, 1400, 860)
         self._motion = None
         self._build_ui()
         addon = load_addon("simplecad_motion")      # Motion mode (optional add-on)
@@ -41337,7 +41385,7 @@ class AssemblyDialog(QDialog):
                 "QLabel { color:#e2e5e9; font-weight:bold; }"
                 "QToolButton { padding:0; margin:0; min-width:16px; max-width:16px; "
                 "min-height:16px; max-height:16px; }")
-            title_bar.setFixedHeight(24)
+            title_bar.setFixedHeight(ui_px(24))
             title_bar.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
             title_layout = QHBoxLayout(title_bar)
             title_layout.setContentsMargins(6, 1, 4, 1)
@@ -41346,7 +41394,7 @@ class AssemblyDialog(QDialog):
             title.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
             title_layout.addWidget(title)
             button = QToolButton(title_bar)
-            button.setFixedSize(18, 18)
+            button.setFixedSize(ui_px(18), ui_px(18))
             button.setAutoRaise(True)
             button.setArrowType(Qt.DownArrow)
             button.setToolTip("Collapse panel")
@@ -41366,7 +41414,7 @@ class AssemblyDialog(QDialog):
 
         toolbar = QToolBar(self)
         toolbar.setMovable(False)
-        toolbar.setIconSize(QSize(32, 32))
+        toolbar.setIconSize(QSize(ui_px(32), ui_px(32)))
         toolbar.setToolButtonStyle(Qt.ToolButtonIconOnly)
         toolbar.setStyleSheet("QToolButton:checked{background:#315f94;border:1px solid #548ac2;"
                               "border-radius:3px;}")
@@ -41501,23 +41549,23 @@ class AssemblyDialog(QDialog):
                   context=Qt.WidgetShortcut)
 
         self.lbl_source = QLabel("—"); self.lbl_source.setWordWrap(True)
-        self.lbl_source.setFixedWidth(180)
+        self.lbl_source.setFixedWidth(ui_px(180))
         self.lbl_state = QLabel("—"); self.lbl_state.setWordWrap(True)
-        self.lbl_state.setFixedWidth(180)
+        self.lbl_state.setFixedWidth(ui_px(180))
         self.lbl_body_name = QLabel("—")
         self.lbl_body_name.setWordWrap(True)
-        self.lbl_body_name.setFixedWidth(180)
+        self.lbl_body_name.setFixedWidth(ui_px(180))
         self.sl_body_transparency = QSlider(Qt.Horizontal)
         self.sl_body_transparency.setRange(0, 100)
-        self.sl_body_transparency.setFixedWidth(130)
+        self.sl_body_transparency.setFixedWidth(ui_px(130))
         self.sl_body_transparency.setToolTip("Transparency of the selected assembly object (all of "
                                              "its bodies)")
         self.sl_body_transparency.valueChanged.connect(self._on_body_transparency)
         self.sl_body_transparency.sliderReleased.connect(self._commit_body_appearance)
         self.lbl_body_transparency = QLabel("0%")
-        self.lbl_body_transparency.setFixedWidth(36)
+        self.lbl_body_transparency.setFixedWidth(ui_px(36))
         self.btn_body_color = QPushButton("Choose color")
-        self.btn_body_color.setFixedWidth(140)
+        self.btn_body_color.setFixedWidth(ui_px(140))
         self.btn_body_color.setToolTip("Colour of the selected assembly object (all of its bodies)")
         self.btn_body_color.clicked.connect(self._choose_body_color)
         self.sp_pos = [self._spin(-100000.0, 100000.0, " mm", 1.0, f"{axis} ") for axis in "XYZ"]
@@ -41525,7 +41573,7 @@ class AssemblyDialog(QDialog):
         for spin in self.sp_pos + self.sp_rot:
             spin.valueChanged.connect(self._on_placement_edited)
         props = QWidget()
-        props.setMaximumWidth(340)
+        props.setMaximumWidth(ui_px(340))
         grid = QGridLayout(props)
         grid.setContentsMargins(6, 6, 6, 6)
         grid.addWidget(QLabel("<b>Selected part</b>"), 0, 0, 1, 3)
@@ -41647,7 +41695,7 @@ class AssemblyDialog(QDialog):
                               "cutting; until then it is only a view (Export writes the cut "
                               "view). Rotations apply X, then Y, then Z.")
         section_note.setWordWrap(True)
-        section_note.setStyleSheet("color:#aab2bd;font-size:9px;")
+        section_note.setStyleSheet("color:#aab2bd;font-size:6.75pt;")
         section_layout.addWidget(section_note)
         section_layout.addStretch(1)
         self._section_timer = QTimer(self)
@@ -41664,7 +41712,7 @@ class AssemblyDialog(QDialog):
                             "active_sketch": None, "sketch_view_state": {}}
         self.view = AssemblyView3D(self._view_state)
         self.view.section_editor = self
-        self.view.setMinimumSize(480, 360)
+        ui_min_size(self.view, 480, 360)
         self.view.bodyClicked.connect(self._on_body_clicked)
         self.view.sigMeasureChanged.connect(self._on_reference_changed)
         self.view.gizmoStarted.connect(self._on_gizmo_started)
@@ -41693,7 +41741,7 @@ class AssemblyDialog(QDialog):
                   "Moving the attached part by hand breaks the fit; Apply restores it. "
                   "Untick to release, or Delete to unlink without changing placement.")
         hint.setWordWrap(True)
-        hint.setStyleSheet("color:#aab2bd;font-size:9px;")
+        hint.setStyleSheet("color:#aab2bd;font-size:6.75pt;")
         right = QWidget()
         right_layout = QVBoxLayout(right)
         right_layout.setContentsMargins(6, 6, 6, 6)
@@ -41713,7 +41761,7 @@ class AssemblyDialog(QDialog):
         split = QSplitter(Qt.Horizontal)
         split.addWidget(self._component_panel); split.addWidget(view_area); split.addWidget(self._alignments_panel)
         split.setStretchFactor(0, 0); split.setStretchFactor(1, 1); split.setStretchFactor(2, 0)
-        split.setSizes([320, 780, 300])
+        split.setSizes([ui_px(320), ui_px(780), ui_px(300)])
         self._panel_splitter = split
         self._panel_view = view_area
         self._component_panel_state["button"].clicked.connect(
@@ -41723,7 +41771,7 @@ class AssemblyDialog(QDialog):
 
         self.status = QLabel()
         self.status.setWordWrap(True)
-        self.status.setStyleSheet("color:#80c8ff;font-size:10px;")
+        self.status.setStyleSheet("color:#80c8ff;font-size:7.5pt;")
         close = QPushButton("Close")
         close.clicked.connect(self.close)
         bottom = QHBoxLayout()
@@ -41787,7 +41835,7 @@ class AssemblyDialog(QDialog):
         spin.setKeyboardTracking(False)
         spin.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         displayed_value = prefix + "-999.999" + suffix
-        spin.setFixedWidth(max(150, int(spin.fontMetrics().horizontalAdvance(displayed_value) + 48)))
+        spin.setFixedWidth(max(ui_px(150), int(spin.fontMetrics().horizontalAdvance(displayed_value) + ui_px(48))))
         return spin
 
     def _set_status(self, text):
@@ -42887,7 +42935,7 @@ class AssemblyDialog(QDialog):
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.accepted.connect(dialog.accept); buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
-        dialog.resize(380, 360)
+        ui_resize(dialog, 380, 360)
         if dialog.exec_() != QDialog.Accepted:
             return
         chosen = [roots[row] for row in range(listing.count())
@@ -43193,7 +43241,7 @@ class AssemblyDialog(QDialog):
                 listing.item(i).checkState() == Qt.Checked for i in range(listing.count())))
         listing.itemChanged.connect(update_ok)
         update_ok()
-        dialog.resize(380, 360)
+        ui_resize(dialog, 380, 360)
         if dialog.exec_() != QDialog.Accepted:
             return None
         return [component for i, component in enumerate(components)
@@ -43566,7 +43614,7 @@ class MainWindow(QMainWindow):
             except OSError:
                 pass
         _dbg("=== APP START ===")
-        self.resize(1400,860)
+        ui_resize(self, 1400, 860)
         self.state={"objects":[],"selected":None,"mode":MODE_NORMAL,
                     "active_sketch":None,"sketch_view_state":{}}
         self._file=None; self._dirty=False
@@ -43603,6 +43651,9 @@ class MainWindow(QMainWindow):
     def _align_extrusion_feature_controls(self):
         feature_fields = (self.cb_feat_mode, self.sp_feat_size, self.sp_feat_len2, self.sp_feat_angle)
         feature_width = max(field.sizeHint().width() for field in feature_fields)
+        # the longest number with a unit of these panels: the thread's "turns/mm"
+        feature_width = max(feature_width, self.sp_feat_size.fontMetrics().horizontalAdvance(
+            "00.000 turns/mm") + ui_px(32))
         self._editor_field_width = feature_width     # every editor panel uses this width
         extrusion_form = self._dock_ext.widget().layout().itemAt(1).layout()
         ring_form = self.w_ring.layout()
@@ -43645,17 +43696,17 @@ class MainWindow(QMainWindow):
                 field.setStyleSheet(width_rule)
                 layout.setAlignment(field, Qt.AlignLeft | Qt.AlignVCenter)
         for layout in (self._gear_form, self._thread_form):
-            layout.setColumnMinimumWidth(0, 120)
+            layout.setColumnMinimumWidth(0, ui_px(120))
             for row in range(layout.rowCount()):
                 label_item = layout.itemAtPosition(row, 0)
                 label = label_item.widget() if label_item is not None else None
                 if isinstance(label, QLabel):
                     label.setWordWrap(True)
                     if layout is self._thread_form and label is self.lbl_thread_fit_info:
-                        label.setMaximumWidth(229)
+                        label.setMaximumWidth(ui_px(229))
                         label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
                     else:
-                        label.setMaximumWidth(120)
+                        label.setMaximumWidth(ui_px(120))
                         label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         for dock in (self._dock_ext, self._dock_gear, self._dock_thread, self._dock_pump):
             self._refresh_dock_minimum(dock)
@@ -43890,7 +43941,7 @@ class MainWindow(QMainWindow):
 
     def _update_sel_snap_icon(self, enabled):
         mode = QIcon.Normal if enabled else QIcon.Disabled
-        pixmap = self._snap_toggle_icon.pixmap(QSize(64, 64), mode)     # sharp at the large size
+        pixmap = self._snap_toggle_icon.pixmap(QSize(ui_px(64), ui_px(64)), mode)     # sharp at the large size
         self.cb_sel_snap.setIcon(QIcon(pixmap))
 
     # ── UI construction ───────────────────────────────────────────────────────
@@ -43913,7 +43964,7 @@ class MainWindow(QMainWindow):
         tb.setContentsMargins(0, 0, 0, 0)
         tb.setStyleSheet("QToolBar#tb_main{margin:0;padding:2px 4px;border:0;spacing:4px;}")
         tb.setToolButtonStyle(Qt.ToolButtonIconOnly)
-        tb.setIconSize(QSize(32, 32))
+        tb.setIconSize(QSize(ui_px(32), ui_px(32)))
         icon_dir = os.path.join(_LOG_DIR, "icons")
         file_actions = (
             ("New", "new_file.png", self._file_new, "Start a new, empty project"),
@@ -43947,13 +43998,13 @@ class MainWindow(QMainWindow):
         self._tb_import_sketch_action.setVisible(False)
         self.addToolBarBreak()
         toolbar_gap=QToolBar(self); toolbar_gap.setObjectName("tb_toolbar_gap")
-        toolbar_gap.setMovable(False); toolbar_gap.setFloatable(False); toolbar_gap.setFixedHeight(10)
+        toolbar_gap.setMovable(False); toolbar_gap.setFloatable(False); toolbar_gap.setFixedHeight(ui_px(10))
         toolbar_gap.setStyleSheet("QToolBar#tb_toolbar_gap{background:#202329;border:0;padding:0;}")
         self.addToolBar(toolbar_gap)
         self.addToolBarBreak()
         tb2=QToolBar("Modelling / sketch tools",self); tb2.setObjectName("tb_model"); self.addToolBar(tb2)
         tb2.setToolButtonStyle(Qt.ToolButtonIconOnly)
-        tb2.setIconSize(QSize(32, 32))
+        tb2.setIconSize(QSize(ui_px(32), ui_px(32)))
         tb2.setStyleSheet("QToolButton:checked{background:#315f94;border:1px solid #548ac2;"
                           "border-radius:3px;}")
         self.act_new_sketch=QAction(QIcon(os.path.join(icon_dir, "sketch.png")), "New Sketch", self,
@@ -44096,15 +44147,16 @@ class MainWindow(QMainWindow):
             tb2.addAction(self.act_thermal)
         self.sp_grid=QDoubleSpinBox(); self.sp_grid.setRange(1,100); self.sp_grid.setValue(DEFAULT_GRID)
         self.sp_grid.setSuffix(" mm"); self.sp_grid.setToolTip("Grid spacing (mm)")
-        self.sp_grid.setMinimumWidth(100)
+        self.sp_grid.setMinimumWidth(ui_px(100))
         self.sp_grid.valueChanged.connect(self._on_grid_changed)
         self.sp_snap=QDoubleSpinBox(); self.sp_snap.setRange(0.1,50); self.sp_snap.setValue(DEFAULT_SNAP)
         self.sp_snap.setSuffix(" mm"); self.sp_snap.setToolTip("Snap step (mm)")
-        self.sp_snap.setMinimumWidth(100)
+        self.sp_snap.setMinimumWidth(ui_px(100))
         self.sp_snap.valueChanged.connect(self._on_snap_changed)
+        for spin in (self.sp_grid, self.sp_snap): _fit_spinbox_width(spin)   # before tool_group sizes
         self._snap_toggle_icon=QIcon(os.path.join(icon_dir, "snap_to_grid.png"))
         self.cb_sel_snap=QToolButton(); self.cb_sel_snap.setCheckable(True); self.cb_sel_snap.setChecked(True)
-        self.cb_sel_snap.setIconSize(QSize(32, 32)); self.cb_sel_snap.setAutoRaise(True)
+        self.cb_sel_snap.setIconSize(QSize(ui_px(32), ui_px(32))); self.cb_sel_snap.setAutoRaise(True)
         self.cb_sel_snap.setAccessibleName("Snap to grid")
         self.cb_sel_snap.setIcon(self._snap_toggle_icon)
         self.cb_sel_snap.setStyleSheet("QToolButton:checked{background:#315f94;border:1px solid #548ac2;"
@@ -44141,7 +44193,7 @@ class MainWindow(QMainWindow):
         self._tb_model=tb2
         self.addToolBarBreak()
         view_gap=QToolBar(self); view_gap.setObjectName("tb_view_gap")
-        view_gap.setMovable(False); view_gap.setFloatable(False); view_gap.setFixedHeight(12)
+        view_gap.setMovable(False); view_gap.setFloatable(False); view_gap.setFixedHeight(ui_px(12))
         view_gap.setStyleSheet("QToolBar#tb_view_gap{background:#202329;border:0;padding:0;}")
         self.addToolBar(view_gap)
 
@@ -44192,6 +44244,7 @@ class MainWindow(QMainWindow):
         props_scroll=QScrollArea(); props_scroll.setWidgetResizable(True)
         props_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         props_scroll.setWidget(self._build_props()); split.addWidget(props_scroll)
+        ui_fit_scroll(props_scroll)
         split.setStretchFactor(0, 3); split.setStretchFactor(1, 2)
         self._dock_obj.setWidget(split); self.addDockWidget(Qt.LeftDockWidgetArea,self._dock_obj)
 
@@ -44209,7 +44262,7 @@ class MainWindow(QMainWindow):
         dock_sk=QDockWidget("Sketch Status",self); dock_sk.setObjectName("dock_sketch_status")
         dock_sk.setFeatures(QDockWidget.DockWidgetMovable)
         sk_scroll=QScrollArea(); sk_scroll.setWidgetResizable(True); sk_scroll.setWidget(self.sketch_panel)
-        sk_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff); sk_scroll.setMinimumWidth(240)
+        sk_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff); sk_scroll.setMinimumWidth(ui_px(240))
         dock_sk.setWidget(sk_scroll); self.addDockWidget(Qt.RightDockWidgetArea,dock_sk)
         self._dock_sk=dock_sk; dock_sk.hide()
         self._dock_sketch_levels = QDockWidget("Sketch Explorer", self)
@@ -44551,7 +44604,7 @@ class MainWindow(QMainWindow):
         self.chk_feat_outside.toggled.connect(self._schedule_feat_preview)
         feat_lay.addWidget(self.chk_feat_outside)
         feat_lay.addWidget(QLabel("Selected edges (click edges in 3D view):"))
-        self.lst_feat_edges=QListWidget(); self.lst_feat_edges.setMaximumHeight(120)
+        self.lst_feat_edges=QListWidget(); self.lst_feat_edges.setMaximumHeight(ui_px(120))
         feat_lay.addWidget(self.lst_feat_edges)
         btn_feat_rem=QPushButton("Remove selected edge")
         btn_feat_rem.clicked.connect(self._feat_remove_edge); feat_lay.addWidget(btn_feat_rem)
@@ -44586,7 +44639,7 @@ class MainWindow(QMainWindow):
         angle_lay.addLayout(angle_form)
         self.lbl_angle_draft_info=QLabel("Select the pivot point on the extrusion.")
         self.lbl_angle_draft_info.setWordWrap(True); angle_lay.addWidget(self.lbl_angle_draft_info)
-        self.lst_angle_draft_faces=QListWidget(); self.lst_angle_draft_faces.setMaximumHeight(120)
+        self.lst_angle_draft_faces=QListWidget(); self.lst_angle_draft_faces.setMaximumHeight(ui_px(120))
         angle_lay.addWidget(self.lst_angle_draft_faces)
         angle_lay.addStretch()
         angle_buttons=QHBoxLayout()
@@ -45033,8 +45086,8 @@ class MainWindow(QMainWindow):
                                        "on drawings")
         self.lbl_thread_fit_info=QLabel("")
         self.lbl_thread_fit_info.setWordWrap(True)
-        self.lbl_thread_fit_info.setMaximumWidth(229)
-        self.lbl_thread_fit_info.setStyleSheet("color:#aab2bd;font-size:12px;")
+        self.lbl_thread_fit_info.setMaximumWidth(ui_px(229))
+        self.lbl_thread_fit_info.setStyleSheet("color:#aab2bd;font-size:9pt;")
         self.sp_thread_length=QDoubleSpinBox()
         self.sp_thread_length.setRange(0.1,1000.0)
         self.sp_thread_length.setDecimals(2); self.sp_thread_length.setSingleStep(0.1)
@@ -45196,8 +45249,8 @@ class MainWindow(QMainWindow):
         self._operation_progress_bar = QProgressBar(self)
         self._operation_progress_bar.setRange(0, 100)
         self._operation_progress_bar.setValue(0)
-        self._operation_progress_bar.setFixedWidth(160)
-        self._operation_progress_bar.setMaximumHeight(16)
+        self._operation_progress_bar.setFixedWidth(ui_px(160))
+        self._operation_progress_bar.setMaximumHeight(ui_px(16))
         self._operation_progress_bar.hide()
         status_bar.addPermanentWidget(self._operation_progress_bar)
         if _m3 is None:     # without it every cut / fillet / bridge uses the slow Python boolean
@@ -45224,8 +45277,8 @@ class MainWindow(QMainWindow):
         dock.windowTitleChanged.connect(title.setText)
 
         collapse_button = QToolButton(title_bar)
-        collapse_button.setFixedSize(18, 18)
-        collapse_button.setIconSize(QSize(12, 12))
+        collapse_button.setFixedSize(ui_px(18), ui_px(18))
+        collapse_button.setIconSize(QSize(ui_px(12), ui_px(12)))
         collapse_button.setAutoRaise(True)
         collapse_button.setArrowType(Qt.DownArrow)
         collapse_button.setToolTip("Collapse panel")
@@ -45236,8 +45289,8 @@ class MainWindow(QMainWindow):
         close_button = None
         if dock.features() & QDockWidget.DockWidgetClosable:
             close_button = QToolButton(title_bar)
-            close_button.setFixedSize(18, 18)
-            close_button.setIconSize(QSize(12, 12))
+            close_button.setFixedSize(ui_px(18), ui_px(18))
+            close_button.setIconSize(QSize(ui_px(12), ui_px(12)))
             close_button.setAutoRaise(True)
             close_button.setIcon(dock.style().standardIcon(QStyle.SP_TitleBarCloseButton))
             close_button.setToolTip("Close panel")
@@ -45351,18 +45404,18 @@ class MainWindow(QMainWindow):
         form.setHorizontalSpacing(8); form.setVerticalSpacing(0)
         form.setContentsMargins(0, 0, 0, 0)
         w.setStyleSheet("QLabel { padding-top: 3px; padding-bottom: 3px; }")
-        self.p_name=QLineEdit(); self.p_name.setMaximumWidth(200)
+        self.p_name=QLineEdit(); self.p_name.setMaximumWidth(ui_px(200))
         self.p_name.editingFinished.connect(self._on_prop_name)
         self.p_type=QLabel(); self.p_parent=QLabel(); self.p_pos=QLabel(); self.p_center=QLabel()
         self.p_size=QLabel(); self.p_extra=QLabel(); self.p_children=QLabel()
         self.lbl_prop_extra=QLabel("Details:")
-        self.p_pos.setMaximumWidth(220); self.p_extra.setMaximumWidth(220)
-        self.p_children.setMaximumWidth(220)
+        self.p_pos.setMaximumWidth(ui_px(220)); self.p_extra.setMaximumWidth(ui_px(220))
+        self.p_children.setMaximumWidth(ui_px(220))
         self.lbl_prop_surface_area=QLabel("Surface area:")
         self.p_surface_area=QLabel("—"); self.p_volume=QLabel("—"); self.p_weight=QLabel("—")
         self.lbl_prop_material=QLabel("Material:")
         self.cb_prop_material=QComboBox()
-        self.cb_prop_material.setMaximumWidth(200)
+        self.cb_prop_material.setMaximumWidth(ui_px(200))
         for material in MATERIAL_DENSITIES_G_CM3:
             self.cb_prop_material.addItem(material, material)
         self.cb_prop_material.setToolTip("Approximate material densities; actual grades and moisture content vary.")
@@ -45372,11 +45425,11 @@ class MainWindow(QMainWindow):
         pos_lay.setContentsMargins(0,0,0,0); pos_lay.setSpacing(3)
         for axis in "XYZ":
             spin=QDoubleSpinBox(); spin.setRange(-1000000000,1000000000)
-            spin.setDecimals(3); spin.setSingleStep(1.0); spin.setFixedWidth(88)
+            spin.setDecimals(3); spin.setSingleStep(1.0); spin.setFixedWidth(ui_px(88))
             spin.setToolTip(f"Imported object {axis} position in millimetres")
             spin.valueChanged.connect(self._on_import_transform_changed)
             self.import_position.append(spin); pos_lay.addWidget(QLabel(axis)); pos_lay.addWidget(spin)
-        self.w_import_position.setMaximumWidth(320)
+        self.w_import_position.setMaximumWidth(ui_px(320))
         self.lbl_import_position=QLabel("Position (mm):")
         self.w_import_position.hide(); self.lbl_import_position.hide()
         self.import_rotation=[]
@@ -45384,11 +45437,11 @@ class MainWindow(QMainWindow):
         rot_lay.setContentsMargins(0,0,0,0); rot_lay.setSpacing(3)
         for axis in "XYZ":
             spin=QDoubleSpinBox(); spin.setRange(-360000,360000)
-            spin.setDecimals(3); spin.setSingleStep(1.0); spin.setFixedWidth(88)
+            spin.setDecimals(3); spin.setSingleStep(1.0); spin.setFixedWidth(ui_px(88))
             spin.setToolTip(f"Imported object rotation around {axis} axis in degrees")
             spin.valueChanged.connect(self._on_import_transform_changed)
             self.import_rotation.append(spin); rot_lay.addWidget(QLabel(axis)); rot_lay.addWidget(spin)
-        self.w_import_rotation.setMaximumWidth(320)
+        self.w_import_rotation.setMaximumWidth(ui_px(320))
         self.lbl_import_rotation=QLabel("Rotation (deg):")
         self.lbl_import_rotation.setToolTip(
             "Applied around the model centre in X, then Y, then Z order")
@@ -45399,7 +45452,7 @@ class MainWindow(QMainWindow):
         for lbl in (self.p_type, self.p_parent, self.p_pos, self.p_center, self.p_size,
                     self.p_extra, self.p_children):
             lbl.setTextInteractionFlags(Qt.TextSelectableByMouse); lbl.setWordWrap(True)
-        self.p_color=QPushButton("Choose color"); self.p_color.setFixedWidth(140)   # as in Assembly
+        self.p_color=QPushButton("Choose color"); self.p_color.setFixedWidth(ui_px(140))   # as in Assembly
         self.p_color.setToolTip("Change the colour (extrusions and imported bodies). With several "
                                 "objects selected (Shift+click in the explorer) all selected "
                                 "bodies get it - not cut extrusions, sketches, assemblies or "
@@ -45426,7 +45479,7 @@ class MainWindow(QMainWindow):
         from PyQt5.QtWidgets import QSlider
         # shown as transparency (0 % = solid, as in the assembly); stored as "opacity" = 1 - it
         self.sl_prop_opacity=QSlider(Qt.Horizontal); self.sl_prop_opacity.setRange(0,90)
-        self.sl_prop_opacity.setMaximumWidth(100)
+        self.sl_prop_opacity.setMaximumWidth(ui_px(100))
         self.sl_prop_opacity.setValue(0)
         self.sl_prop_opacity.setToolTip("Transparency of the selected object (extrusions, imported "
                                         "bodies and sketches): 0 % = solid. With several objects "
@@ -45459,7 +45512,7 @@ class MainWindow(QMainWindow):
         self.txt_measure=QPlainTextEdit(); self.txt_measure.setReadOnly(True)
         self.txt_measure.setLineWrapMode(QPlainTextEdit.NoWrap)
         self.txt_measure.setFont(QFont("Consolas",9))
-        self.txt_measure.setMinimumWidth(260)
+        self.txt_measure.setMinimumWidth(ui_px(260))
         lay.addWidget(self.txt_measure, 1)
         return w
 
@@ -45644,7 +45697,7 @@ class MainWindow(QMainWindow):
         ]
         dialog = QDialog(self)
         dialog.setWindowTitle("Settings")
-        dialog.resize(540, 720)
+        ui_resize(dialog, 540, 720)
         layout = QVBoxLayout(dialog)
         tabs = QTabWidget(dialog)
         layout.addWidget(tabs)
@@ -45661,7 +45714,7 @@ class MainWindow(QMainWindow):
             table.setItem(row, 0, command)
             value = shortcuts.get(key, DEFAULT_SHORTCUTS.get(key, ""))
             editor = QKeySequenceEdit(QKeySequence(value), table)
-            editor.setFixedHeight(28)
+            editor.setFixedHeight(ui_px(28))
             table.setCellWidget(row, 1, editor)
             shortcut_editors[key] = editor
         table.resizeColumnToContents(0)
@@ -46801,15 +46854,15 @@ class MainWindow(QMainWindow):
         water_layout.addWidget(self.pump_curve_plot)
         self.lbl_pump_curve = QLabel(); self.lbl_pump_curve.setWordWrap(True)
         self.lbl_pump_curve.setTextFormat(Qt.RichText)
-        self.lbl_pump_curve.setStyleSheet("font-size:12px;")
+        self.lbl_pump_curve.setStyleSheet("font-size:9pt;")
         water_layout.addWidget(self.lbl_pump_curve)
         self.lbl_pump_estimate = QLabel(); self.lbl_pump_estimate.setWordWrap(True)
         self.lbl_pump_estimate.setTextFormat(Qt.RichText)
-        self.lbl_pump_estimate.setStyleSheet("font-size:12px;")
+        self.lbl_pump_estimate.setStyleSheet("font-size:9pt;")
         water_layout.addWidget(self.lbl_pump_estimate)
         self._build_gear_pump_page(layout)
         self.lbl_pump_info = QLabel(); self.lbl_pump_info.setWordWrap(True)
-        self.lbl_pump_info.setStyleSheet("color:#aab2bd;font-size:12px;")
+        self.lbl_pump_info.setStyleSheet("color:#aab2bd;font-size:9pt;")
         layout.addWidget(self.lbl_pump_info)
         layout.addStretch()
         self.btn_pump_ok = QPushButton("✔ Create")
@@ -47414,13 +47467,13 @@ class MainWindow(QMainWindow):
         self.lbl_gear_pump_info = QLabel()
         self.lbl_gear_pump_info.setTextFormat(Qt.PlainText)
         self.lbl_gear_pump_info.setWordWrap(True)
-        self.lbl_gear_pump_info.setStyleSheet("font-size:12px;")
+        self.lbl_gear_pump_info.setStyleSheet("font-size:9pt;")
         page_layout.addWidget(self.lbl_gear_pump_info)
         note = QLabel("The flow is the displacement × the speed, less a laminar leak through the "
                       "clearances: an estimate, typically within 10–20 %. Its curve can drive a Coolant "
                       "channel in a Thermal study.")
         note.setWordWrap(True)
-        note.setStyleSheet("color:#aab2bd;font-size:12px;")
+        note.setStyleSheet("color:#aab2bd;font-size:9pt;")
         page_layout.addWidget(note)
         page.hide()
         layout.addWidget(page)
@@ -57207,10 +57260,22 @@ class MainWindow(QMainWindow):
         self._st(f"STL → {path}")
 
 
+def set_taskbar_identity():
+    """Windows groups a script under python's taskbar button and icon; an own application id
+    gives SimpleCAD its own button with the window's icon."""
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("SimpleCAD.SimpleCAD")
+        except (AttributeError, OSError):
+            pass
+
+
 if __name__=="__main__":
     install_error_hook()
     install_crash_logging()
+    set_taskbar_identity()            # before the first window
     app=QApplication(sys.argv); app.setStyle("Fusion"); _apply_dark_theme(app)
+    app.setWindowIcon(QIcon(os.path.join(_LOG_DIR, "icons", "cad_app_dark.ico")))
     install_dark_title_bars(app)      # dark Windows title bar on every window and dialog
     install_decimal_point_keys(app)   # comma typed in a decimal field -> dot
     win=MainWindow(); win.show(); sys.exit(app.exec_())

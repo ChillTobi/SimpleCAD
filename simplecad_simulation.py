@@ -11849,7 +11849,7 @@ class TemperatureLegend(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedWidth(96)
+        self.setFixedWidth(cad.ui_px(96))
         self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
         self._range = None
         self._note = ""
@@ -11913,7 +11913,7 @@ class TimePlot(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setMinimumHeight(190)
+        self.setMinimumHeight(cad.ui_px(190))
         self.setCursor(Qt.CrossCursor)
         self._times = None
         self._curves = []                 # [(name, values, colour)]
@@ -12667,11 +12667,7 @@ def _spin(minimum, maximum, suffix="", step=1.0, decimals=3, prefix="", width=No
     spin.setSuffix(suffix)
     spin.setPrefix(prefix)
     spin.setKeyboardTracking(False)
-    if width:
-        spin.setFixedWidth(width)
-    else:
-        text = prefix + "-99999.999" + suffix
-        spin.setMinimumWidth(max(120, int(spin.fontMetrics().horizontalAdvance(text) + 44)))
+    cad.ui_spin_width(spin)
     return spin
 
 
@@ -12718,7 +12714,7 @@ def _header(text):
 def _hint(text):
     label = QLabel(text)
     label.setWordWrap(True)
-    label.setStyleSheet("color:#aab2bd; font-size:9px;")
+    label.setStyleSheet("color:#aab2bd; font-size:6.75pt;")
     return label
 
 
@@ -12735,7 +12731,7 @@ def _collapsible_panel(title_text, content):
         "QLabel { color:#e2e5e9; font-weight:bold; }"
         "QToolButton { padding:0; margin:0; min-width:16px; max-width:16px; "
         "min-height:16px; max-height:16px; }")
-    title_bar.setFixedHeight(24)
+    title_bar.setFixedHeight(cad.ui_px(24))
     title_layout = QHBoxLayout(title_bar)
     title_layout.setContentsMargins(6, 1, 4, 1)
     title_layout.setSpacing(4)
@@ -12743,7 +12739,7 @@ def _collapsible_panel(title_text, content):
     title.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
     title_layout.addWidget(title)
     button = QToolButton(title_bar)
-    button.setFixedSize(18, 18)
+    button.setFixedSize(cad.ui_px(18), cad.ui_px(18))
     button.setAutoRaise(True)
     button.setArrowType(Qt.DownArrow)
     button.setToolTip("Collapse panel")
@@ -13309,7 +13305,7 @@ class PropertyTable(QWidget):
         self.table.setHorizontalHeaderLabels(["T  [°C]", unit])
         self.table.verticalHeader().hide()
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        self.table.setFixedHeight(118)
+        self.table.setFixedHeight(cad.ui_px(118))
         self.table.itemChanged.connect(lambda _item: None if self._loading else self.changed.emit())
         layout.addWidget(self.table)
         buttons = QHBoxLayout()
@@ -13474,7 +13470,7 @@ class MaterialsDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Materials")
         self.setWindowIcon(_icon("objects.png"))
-        self.resize(860, 640)
+        cad.ui_resize(self, 860, 640)
         self._study = study
         self._library_names = set(USER_MATERIALS)
         self._user = copy.deepcopy(USER_MATERIALS)
@@ -13491,7 +13487,7 @@ class MaterialsDialog(QDialog):
         root = QHBoxLayout(self)
         left = QVBoxLayout()
         self.list = QListWidget()
-        self.list.setMinimumWidth(240)
+        self.list.setMinimumWidth(cad.ui_px(240))
         self.list.currentItemChanged.connect(self._on_selected)
         left.addWidget(self.list, 1)
         row = QHBoxLayout()
@@ -13922,7 +13918,7 @@ class SweepDialog(QDialog):
         form.addRow(self.lbl_list, self.ed_list)
         self.lst_materials = QListWidget()
         self.lst_materials.setStyleSheet(_LIST_INDICATOR_STYLE)
-        self.lst_materials.setFixedHeight(170)
+        self.lst_materials.setFixedHeight(cad.ui_px(170))
         for name in material_names(study.get("materials", {})):
             item = QListWidgetItem(name)
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
@@ -13932,7 +13928,7 @@ class SweepDialog(QDialog):
         self.lbl_materials = QLabel("Materials:")
         form.addRow(self.lbl_materials, self.lst_materials)
         self.lbl_info = _hint("")
-        self.lbl_info.setMinimumWidth(380)
+        self.lbl_info.setMinimumWidth(cad.ui_px(380))
         form.addRow(self.lbl_info)
         self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         self.buttons.button(QDialogButtonBox.Ok).setText("Run sweep")
@@ -14202,7 +14198,7 @@ class RunHistoryDialog(QDialog):
         self.setWindowFlags(Qt.Window | Qt.WindowCloseButtonHint)
         self.setWindowIcon(_icon("settings2.png"))
         self.setWindowTitle("Run history")
-        self.resize(940, 640)
+        cad.ui_resize(self, 940, 640)
         layout = QVBoxLayout(self)
         self.lbl_title = QLabel()
         self.lbl_title.setWordWrap(True)
@@ -14229,7 +14225,7 @@ class RunHistoryDialog(QDialog):
         self.params.setEditTriggers(QAbstractItemView.NoEditTriggers)
         inner.addWidget(self.params)
         split.addWidget(box)
-        split.setSizes([260, 340])
+        split.setSizes([cad.ui_px(260), cad.ui_px(340)])
         layout.addWidget(split, 1)
         buttons = QHBoxLayout()
         self.btn_show = QPushButton("Show in the view")
@@ -14361,7 +14357,7 @@ class SweepResultsDialog(QDialog):
         super().__init__(parent)
         self.setWindowFlags(Qt.Window | Qt.WindowCloseButtonHint)
         self.setWindowIcon(_icon("settings2.png"))
-        self.resize(820, 620)
+        cad.ui_resize(self, 820, 620)
         self._result = sweep_result
         layout = QVBoxLayout(self)
         self.lbl_title = QLabel()
@@ -14380,7 +14376,7 @@ class SweepResultsDialog(QDialog):
         self.cb_quantity.currentIndexChanged.connect(lambda _index: self._plot())
         layout.addWidget(self.cb_quantity)
         self.plot = TimePlot()
-        self.plot.setMinimumHeight(240)
+        self.plot.setMinimumHeight(cad.ui_px(240))
         self.plot.timeClicked.connect(self._on_plot_clicked)
         layout.addWidget(self.plot, 1)
         buttons = QHBoxLayout()
@@ -14552,7 +14548,7 @@ class PcbImportDialog(QDialog):
     def __init__(self, parent, start_directory):
         super().__init__(parent)
         self.setWindowTitle("Import PCB")
-        self.resize(980, 720)
+        cad.ui_resize(self, 980, 720)
         self._start = start_directory
         self.desc = None
         layout = QVBoxLayout(self)
@@ -14605,7 +14601,7 @@ class PcbImportDialog(QDialog):
         self.tbl_stack.setHorizontalHeaderLabels(["Layer", "Thickness"])
         self.tbl_stack.verticalHeader().hide()
         self.tbl_stack.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        self.tbl_stack.setFixedHeight(150)
+        self.tbl_stack.setFixedHeight(cad.ui_px(150))
         layout.addWidget(self.tbl_stack)
         # components
         layout.addWidget(_header("Components to place (power parts; the rest can go into "
@@ -14613,7 +14609,7 @@ class PcbImportDialog(QDialog):
         row = QHBoxLayout()
         row.addWidget(QLabel("Select by reference:"))
         self.ed_prefix = QLineEdit(self.PREFIXES)
-        self.ed_prefix.setFixedWidth(160)
+        self.ed_prefix.setFixedWidth(cad.ui_px(160))
         row.addWidget(self.ed_prefix)
         select = QPushButton("Select these")
         select.clicked.connect(self._select_prefixes)
@@ -14898,7 +14894,7 @@ class ThermalDialog(QDialog):
         self.setWindowIcon(_icon("thermal_sim.png"))
         self.setWindowFlags(Qt.Window | Qt.WindowMinimizeButtonHint | Qt.WindowMaximizeButtonHint |
                             Qt.WindowCloseButtonHint | Qt.WindowSystemMenuHint)
-        self.resize(1480, 900)
+        cad.ui_resize(self, 1480, 900)
         self._build_ui()
         # Enter in a number field only confirms it: no button is the dialog's default button
         for button in self.findChildren(QPushButton):
@@ -15105,7 +15101,7 @@ class ThermalDialog(QDialog):
 
         toolbar = QToolBar(self)
         toolbar.setMovable(False)
-        toolbar.setIconSize(QSize(32, 32))
+        toolbar.setIconSize(QSize(cad.ui_px(32), cad.ui_px(32)))
         toolbar.setToolButtonStyle(Qt.ToolButtonIconOnly)
         toolbar.setStyleSheet("QToolButton:checked{background:#315f94;border:1px solid #548ac2;"
                               "border-radius:3px;}")
@@ -15168,7 +15164,7 @@ class ThermalDialog(QDialog):
         grid.setContentsMargins(6, 6, 6, 6)
         # fixed label and value columns; the empty third column takes any extra panel width, so
         # nothing moves when the panel is resized
-        label_width, value_width = 70, 200
+        label_width, value_width = cad.ui_px(70), cad.ui_px(200)
         grid.setColumnMinimumWidth(0, label_width)
         grid.setColumnMinimumWidth(1, value_width)
         grid.setColumnStretch(0, 0); grid.setColumnStretch(1, 0); grid.setColumnStretch(2, 1)
@@ -15342,7 +15338,7 @@ class ThermalDialog(QDialog):
         self.cb_print_pattern = QComboBox()
         for key, (title, _n_in, _n_across, _note) in INFILL_PATTERNS.items():
             self.cb_print_pattern.addItem(title, key)
-        self.cb_print_pattern.setFixedWidth(109)
+        self.cb_print_pattern.setFixedWidth(cad.ui_px(109))
         self.cb_print_pattern.setToolTip("Infill pattern")
         print_grid.addWidget(self.chk_print, 0, 0, 1, 2)
         self._print_rows = []
@@ -15766,7 +15762,7 @@ class ThermalDialog(QDialog):
         self._view_state = {"objects": [], "selected": None, "mode": cad.MODE_NORMAL,
                             "active_sketch": None, "sketch_view_state": {}}
         self.view = ThermalView3D(self._view_state)
-        self.view.setMinimumSize(480, 360)
+        cad.ui_min_size(self.view, 480, 360)
         self.view.bodyClicked.connect(self._on_body_clicked)
         self.view.gizmoStarted.connect(self._on_gizmo_started)
         self.view.gizmoMoved.connect(self._on_gizmo_moved)
@@ -15801,7 +15797,7 @@ class ThermalDialog(QDialog):
         self.sl_time.setToolTip("Time after switching the heat sources on")
         self.sl_time.valueChanged.connect(self._on_frame_changed)
         self.lbl_time = QLabel("")
-        self.lbl_time.setMinimumWidth(190)
+        self.lbl_time.setMinimumWidth(cad.ui_px(190))
         playback.addWidget(self.btn_play)
         playback.addWidget(self.sl_time, 1)
         playback.addWidget(self.lbl_time)
@@ -15926,7 +15922,7 @@ class ThermalDialog(QDialog):
         self.sp_time_steps.setRange(1, 10000)
         self.sp_time_steps.setSingleStep(10)
         self.sp_time_steps.setKeyboardTracking(False)
-        self.sp_time_steps.setMinimumWidth(110)
+        self.sp_time_steps.setMinimumWidth(cad.ui_px(110))
         self.sp_time_steps.setToolTip("Number of time steps; more steps = more accurate and slower. "
                                       "Up to 100 of them can be shown with the time slider.")
         self.chk_initial_ambient = QCheckBox("Start at the ambient temperature")
@@ -15952,7 +15948,7 @@ class ThermalDialog(QDialog):
         self.sp_struct_modes = QSpinBox()
         self.sp_struct_modes.setRange(1, 30)
         self.sp_struct_modes.setKeyboardTracking(False)
-        self.sp_struct_modes.setMinimumWidth(110)
+        self.sp_struct_modes.setMinimumWidth(cad.ui_px(110))
         self.sp_struct_modes.setToolTip("How many of the lowest natural frequencies to find")
         self._struct_modal_rows = [self.sp_struct_modes, put(self.sp_struct_modes, "Frequencies:")]
         self.chk_struct_gravity = QCheckBox("Gravity (the parts' own weight, along −Z)")
@@ -15982,7 +15978,7 @@ class ThermalDialog(QDialog):
         self.sp_struct_max.setRange(1000, 2000000)
         self.sp_struct_max.setSingleStep(10000)
         self.sp_struct_max.setKeyboardTracking(False)
-        self.sp_struct_max.setMinimumWidth(130)
+        self.sp_struct_max.setMinimumWidth(cad.ui_px(130))
         self.sp_struct_max.setToolTip("Element budget of the automatic size (the run stops above "
                                       "twice this number)")
         self.cb_struct_order = QComboBox()
@@ -16086,14 +16082,14 @@ class ThermalDialog(QDialog):
         self.sp_flow_max_cells.setRange(5000, 3000000)
         self.sp_flow_max_cells.setSingleStep(25000)
         self.sp_flow_max_cells.setKeyboardTracking(False)
-        self.sp_flow_max_cells.setMinimumWidth(130)
+        self.sp_flow_max_cells.setMinimumWidth(cad.ui_px(130))
         self.sp_flow_max_cells.setToolTip("Upper limit of grid cells (air and solid)")
         self._airflow_rows += [self.sp_flow_max_cells, put(self.sp_flow_max_cells, "Max cells:")]
         self.sp_flow_iterations = QSpinBox()
         self.sp_flow_iterations.setRange(20, 20000)
         self.sp_flow_iterations.setSingleStep(100)
         self.sp_flow_iterations.setKeyboardTracking(False)
-        self.sp_flow_iterations.setMinimumWidth(130)
+        self.sp_flow_iterations.setMinimumWidth(cad.ui_px(130))
         self.sp_flow_iterations.setToolTip("Upper limit of solver iterations; the run stops "
                                            "earlier once the flow and the heat balance settle")
         self._flow_steady_rows = [self.sp_flow_iterations, put(self.sp_flow_iterations, "Iterations:")]
@@ -16102,7 +16098,7 @@ class ThermalDialog(QDialog):
         self.sp_flow_step_iterations.setRange(2, 500)
         self.sp_flow_step_iterations.setSingleStep(5)
         self.sp_flow_step_iterations.setKeyboardTracking(False)
-        self.sp_flow_step_iterations.setMinimumWidth(130)
+        self.sp_flow_step_iterations.setMinimumWidth(cad.ui_px(130))
         self.sp_flow_step_iterations.setToolTip("Upper limit of iterations within each time step; "
                                                 "a step ends earlier once air and heat settle")
         self._flow_transient_rows = [self.sp_flow_step_iterations,
@@ -16123,7 +16119,7 @@ class ThermalDialog(QDialog):
         self.sp_max_cells.setRange(10000, 5000000)
         self.sp_max_cells.setSingleStep(50000)
         self.sp_max_cells.setKeyboardTracking(False)
-        self.sp_max_cells.setMinimumWidth(130)
+        self.sp_max_cells.setMinimumWidth(cad.ui_px(130))
         self.sp_max_cells.setToolTip("Upper limit of solid cells; more cells = finer result, "
                                      "more time and memory")
         self.lbl_estimate = _hint("")
@@ -16179,7 +16175,7 @@ class ThermalDialog(QDialog):
         header.setSectionResizeMode(0, QHeaderView.Stretch)
         for column in range(1, 6):
             header.setSectionResizeMode(column, QHeaderView.ResizeToContents)
-        self.tbl_results.setFixedHeight(170)
+        self.tbl_results.setFixedHeight(cad.ui_px(170))
         self.tbl_results.itemSelectionChanged.connect(self._on_result_row)
         results_layout.addWidget(self.tbl_results)
         self.lbl_probes = _header("Probes")
@@ -16193,7 +16189,7 @@ class ThermalDialog(QDialog):
         probe_header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
         probe_header.setSectionResizeMode(1, QHeaderView.Stretch)
         probe_header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        self.tbl_probes.setFixedHeight(120)
+        self.tbl_probes.setFixedHeight(cad.ui_px(120))
         self.tbl_probes.itemSelectionChanged.connect(self._on_probe_row)
         results_layout.addWidget(self.lbl_probes)
         results_layout.addWidget(self.tbl_probes)
@@ -16263,7 +16259,7 @@ class ThermalDialog(QDialog):
         self.txt_messages = QPlainTextEdit()
         self.txt_messages.setReadOnly(True)
         self.txt_messages.setFont(QFont("Consolas", 9))
-        self.txt_messages.setMinimumHeight(150)
+        self.txt_messages.setMinimumHeight(cad.ui_px(150))
         results_layout.addWidget(self.txt_messages, 1)
         put(results, span=True)
         form.setRowStretch(srow, 1)
@@ -16272,6 +16268,8 @@ class ThermalDialog(QDialog):
         right.setWidgetResizable(True)
         right.setFrameShape(QFrame.NoFrame)
         right.setWidget(settings)
+        for area in (props_scroll, right):
+            cad.ui_fit_scroll(area, span_width + cad.ui_px(12))
 
         self._study_panel, self._study_panel_state = _collapsible_panel("Study", left)
         self._simulation_panel, self._simulation_panel_state = _collapsible_panel("Simulation", right)
@@ -16280,7 +16278,7 @@ class ThermalDialog(QDialog):
         split.addWidget(view_area)
         split.addWidget(self._simulation_panel)
         split.setStretchFactor(0, 0); split.setStretchFactor(1, 1); split.setStretchFactor(2, 0)
-        split.setSizes([330, 790, 360])
+        split.setSizes([cad.ui_px(330), cad.ui_px(790), cad.ui_px(360)])
         self._panel_splitter = split
         self._panel_view = view_area
         for state in (self._study_panel_state, self._simulation_panel_state):
@@ -16289,10 +16287,10 @@ class ThermalDialog(QDialog):
 
         self.status = QLabel()
         self.status.setWordWrap(True)
-        self.status.setStyleSheet("color:#80c8ff;font-size:10px;")
+        self.status.setStyleSheet("color:#80c8ff;font-size:7.5pt;")
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
-        self.progress.setFixedWidth(220)
+        self.progress.setFixedWidth(cad.ui_px(220))
         self.progress.hide()
         self.btn_cancel = QPushButton("Cancel")
         self.btn_cancel.clicked.connect(self._cancel_simulation)
@@ -17343,8 +17341,8 @@ class ThermalDialog(QDialog):
             _fill_material_combo(self.cb_material, material)
             note = material_note(material)
             self.lbl_material.setText(material_summary(material) + ("\n" + note if note else ""))
-            self.lbl_material.setStyleSheet("color:#aab2bd; font-size:9px;" if material else
-                                            "color:#ffb454; font-size:9px;")
+            self.lbl_material.setStyleSheet("color:#aab2bd; font-size:6.75pt;" if material else
+                                            "color:#ffb454; font-size:6.75pt;")
             power = float(body.get("power_w", 0.0))
             self.sp_power.setValue(power)
             profile = body.get("profile")
@@ -19896,7 +19894,7 @@ class ThermalDialog(QDialog):
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
-        dialog.resize(380, 360)
+        cad.ui_resize(dialog, 380, 360)
         if dialog.exec_() != QDialog.Accepted:
             return []
         return [row for row in range(listing.count())

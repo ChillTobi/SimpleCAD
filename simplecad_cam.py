@@ -10,6 +10,7 @@ upright. There you
 * set the stock, the side of the part that looks to the spindle and the work origin (G54 …),
 * add operations: Face, Profile (with holding tabs), Pocket (with islands), Drill, Chamfer (also to
   deburr) and Engrave (along lines, or letters as a V-carve), on faces, holes, edges and sketches,
+* cut and engrave sheets with a diode laser, on a machine of its own or beside the spindle,
 * choose tools and the machine from a library of your own (a job keeps a copy of what it uses),
 * calculate the toolpaths, look at them move by move, play the job and watch the stock being cut, and
 * export G-code for GRBL. The output is interpreted again and checked: rapid moves through the
@@ -17,7 +18,7 @@ upright. There you
 
 The toolpaths come from simplecad_cam_paths.py, those of cone tools from simplecad_cam_cone.py, G-code
 and checks from simplecad_cam_gcode.py, the stock at any time of the job from simplecad_cam_sim.py, the setup
-sheet from simplecad_cam_sheet.py.
+sheet from simplecad_cam_sheet.py, all of the laser from simplecad_cam_laser.py.
 Toolpaths are never saved: a job is calculated again after it was opened.
 
 Units: mm, mm/min, rpm, everywhere.
@@ -52,27 +53,29 @@ import simplecad_cam_paths as paths
 import simplecad_cam_gcode as gcode
 import simplecad_cam_import as importer
 import simplecad_cam_sheet as setup_sheet
+import simplecad_cam_laser as laser
 import simplecad_cam_sim as sim
 
 ADDON_TITLE = "CAM"
-ADDON_VERSION = "1.1"          # add-on release, shown in SimpleCAD's Help → About
-JOB_VERSION = 3                # 2: chamfers, engravings and cone tools, 3: G-code of another program; saved is the lowest
-                               # version that knows what is in the job
+ADDON_VERSION = "1.2"          # add-on release, shown in SimpleCAD's Help → About
+JOB_VERSION = 4                # 2: chamfers, engravings and cone tools, 3: G-code of another program, 4: laser; saved is
+                               # the lowest version that knows what is in the job
 
 MATERIALS = ("Aluminium", "Steel", "Brass", "Hardwood", "Softwood", "Plywood", "MDF", "Acrylic",
-             "POM", "FR-4")
+             "POM", "FR-4", "Cardboard")
 KIND_TITLES = {"face": "Face", "profile": "Profile", "pocket": "Pocket", "drill": "Drill",
-               "chamfer": "Chamfer", "engrave": "Engrave"}
+               "chamfer": "Chamfer", "engrave": "Engrave", "lasercut": "Laser cut", "laserengrave": "Laser engrave"}
 OPERATION_KINDS = tuple(KIND_TITLES)
 # a job with the G-code of another program (job["program"], see program_job) has operations of this kind and no others: one
 # for every tool that is put in. It is only looked at, played and checked, never written
 READ_KIND = "gcode"
 NEW_KINDS = ("chamfer", "engrave")                 # not known to version 1 of a job
+LASER_KINDS = laser.KINDS
 # what an operation can be made on, and the kind of tool in plain words
 OPERATION_REFS = {"face": (), "profile": ("face", "hole", "sketch", "outline"), "pocket": ("face", "hole", "sketch"),
                   "drill": ("hole", "sketch"), "chamfer": ("face", "hole", "sketch", "outline", "edges"),
-                  "engrave": ("sketch",)}
-TOOL_KINDS = {"flat": "End mill, flat", "drill": "Drill", "vbit": "V-bit, chamfer mill, engraver"}
+                  "engrave": ("sketch",), "lasercut": ("face", "hole", "sketch", "outline"), "laserengrave": ("sketch",)}
+TOOL_KINDS = {"flat": "End mill, flat", "drill": "Drill", "vbit": "V-bit, chamfer mill, engraver", "laser": "Diode laser"}
 UP_SIDES = ("+Z", "-Z", "+X", "-X", "+Y", "-Y")
 WORK_OFFSETS = ("G54", "G55", "G56", "G57", "G58", "G59")
 # never changed in place, so snapshots share them and compare them by identity
@@ -85,8 +88,11 @@ _SKETCH_SHARED = ("frame", "loops", "points", "chains")
 #         "length" (stick-out from the holder), "tip_angle" (drill, vbit: the full one), "tip_width"
 #         (vbit: the flat at the tip), "centre_cutting", "ramp_angle" (flat, vbit),
 #         "data": {material: {"vc": m/min, "fz": mm per tooth}}}
+#        "laser": "diameter" is the width of the beam in its focus, "power" its optical power in W
 # machine = {"uid", "name", "travel" [x, y, z] mm, "max_speed", "min_speed" rpm, "max_feed",
-#            "max_plunge", "rapid", "rapid_z" mm/min, "acceleration" mm/s², "spinup" s}
+#            "max_plunge", "rapid", "rapid_z" mm/min, "acceleration" mm/s², "spinup" s,
+#            "kind": "router" | "laser" (it cannot mill), "laser": a router has one beside the spindle, "laser_offset": [x, y] mm
+#            from the spindle to its beam, "laser_s": the S of full power ($30)}
 LIBRARY_FILE = "cam_library.json"
 LIBRARY_FORMAT = "simplecad-cam-library"
 
@@ -97,14 +103,14 @@ _MILL_DATA = {      # carbide end mills
     "Brass": (150.0, 0.005, 0.045), "Hardwood": (300.0, 0.010, 0.080),
     "Softwood": (350.0, 0.012, 0.100), "Plywood": (300.0, 0.010, 0.080),
     "MDF": (300.0, 0.012, 0.100), "Acrylic": (200.0, 0.010, 0.080),
-    "POM": (250.0, 0.012, 0.100), "FR-4": (120.0, 0.005, 0.040)}
+    "POM": (250.0, 0.012, 0.100), "FR-4": (120.0, 0.005, 0.040), "Cardboard": (300.0, 0.010, 0.080)}
 # (drills in metal: 1 % of the diameter per turn, at most 0.05 mm: more thrust pushes a small frame away)
 _DRILL_DATA = {     # HSS twist drills
     "Aluminium": (40.0, 0.005, 0.025), "Steel": (18.0, 0.004, 0.020),
     "Brass": (40.0, 0.005, 0.025), "Hardwood": (40.0, 0.012, 0.100),
     "Softwood": (50.0, 0.015, 0.120), "Plywood": (40.0, 0.012, 0.100),
     "MDF": (40.0, 0.012, 0.100), "Acrylic": (20.0, 0.008, 0.060),
-    "POM": (40.0, 0.012, 0.100), "FR-4": (25.0, 0.006, 0.040)}
+    "POM": (40.0, 0.012, 0.100), "FR-4": (25.0, 0.006, 0.040), "Cardboard": (40.0, 0.012, 0.100)}
 # diameter: (flute length, stick-out) mm
 _MILL_SIZES = {1.0: (3, 14), 1.5: (4.5, 14), 2.0: (6, 16), 3.0: (8, 18), 4.0: (11, 20),
                5.0: (13, 22), 6.0: (16, 26), 8.0: (19, 30), 10.0: (22, 34), 12.0: (26, 38)}
@@ -120,7 +126,7 @@ _CONE_SIZES = ((60.0, 6.0, 0.1, 2, 20.0, True), (90.0, 6.0, 0.1, 2, 20.0, True),
 _CONE_DATA = {"Aluminium": (120, 0.0025, 0.020), "Steel": (45, 0.0015, 0.010), "Brass": (120, 0.0025, 0.020),
               "Hardwood": (300, 0.006, 0.050), "Softwood": (350, 0.008, 0.060), "Plywood": (300, 0.006, 0.050),
               "MDF": (300, 0.007, 0.060), "Acrylic": (180, 0.006, 0.050), "POM": (220, 0.007, 0.060),
-              "FR-4": (100, 0.003, 0.020)}
+              "FR-4": (100, 0.003, 0.020), "Cardboard": (300, 0.006, 0.050)}
 # Depth of one pass that a light router stands in hard materials, also in the first cut across the full
 # width of the tool: (part of the diameter, never more than mm). The automatic 0.5 suits wood and plastics.
 STEPDOWN_ADVICE = {"Aluminium": (0.08, 0.6), "Steel": (0.03, 0.3), "Brass": (0.06, 0.4), "FR-4": (0.25, 2.0)}
@@ -168,6 +174,8 @@ def default_cutting_data(kind, diameter):
 def automatic_name(kind, diameter, flutes=None, angle=90.0, tip_width=0.0):
     """Name of a tool made from its data; with the number of flutes when it is given."""
     end = f", {flutes} flutes" if flutes is not None else ""
+    if kind == "laser":
+        return "Diode laser"
     if kind == "vbit":
         word = "Chamfer mill" if tip_width >= 0.5 else "Engraving cutter" if angle < 45.0 else "V-bit"
         return f"{word} {angle:g}°, {diameter:g} mm{end}"
@@ -176,6 +184,8 @@ def automatic_name(kind, diameter, flutes=None, angle=90.0, tip_width=0.0):
 
 def tool_label(tool):
     """Number, name and always the real diameter: the name is free text and may say another one."""
+    if tool["kind"] == "laser":
+        return f"T{tool['number']}  {tool['name']}  ({tool['power']:g} W, beam {tool['diameter']:g} mm)"
     cone = f", {tool['tip_angle']:g}°, tip {tool['tip_width']:g} mm" if tool["kind"] == "vbit" else ""
     return f"T{tool['number']}  {tool['name']}  (Ø {tool['diameter']:g} mm{cone})"
 
@@ -199,6 +209,8 @@ def change_tool(tool, key, value):
     cone, cone_length = (tool["tip_angle"], tool["tip_width"]), cone_flutes(tool)
     if key == "kind" and value != kind and "vbit" in (kind, value):
         tool["tip_angle"] = 90.0 if value == "vbit" else 118.0
+    if key == "kind" and value == "laser":
+        tool.update({"diameter": 0.1, "power": 5.0, "data": {}} if kind != "laser" else {})
     tool[key] = value
     if key not in ("kind", "diameter", "flutes", "tip_angle", "tip_width"):
         return
@@ -217,6 +229,9 @@ def change_tool(tool, key, value):
         tool["flute_length"] = 3.0 * tool["diameter"]
     if abs(tool["ramp_angle"] - _ramp_angle(kind, cone[1])) < 1e-6:
         tool["ramp_angle"] = _ramp_angle(tool["kind"], tool["tip_width"])
+    if kind == "laser" and tool["kind"] != "laser":
+        del tool["power"]
+        tool["data"] = default_cutting_data(tool["kind"], tool["diameter"])
     old, new = default_cutting_data(kind, diameter), default_cutting_data(tool["kind"], tool["diameter"])
     for material, values in old.items():
         if tool["data"].get(material) == values:
@@ -225,13 +240,14 @@ def change_tool(tool, key, value):
 
 def known_tools(items):
     """Validated tools of a list from a file. One of a kind only a newer version knows is left out: taken for an
-    end mill it would cut somewhere else than the picture shows. So is a cone without a usable shape."""
+    end mill it would cut somewhere else than the picture shows. So is a cone without a usable shape,
+    and a laser without its power."""
     out = []
     for item in items:
         if not isinstance(item, dict) or isinstance(item.get("kind"), str) and item["kind"] not in TOOL_KINDS:
             continue
         tool = tool_settings(item)
-        shape = ("diameter", "tip_angle", "tip_width") if tool["kind"] == "vbit" else ()
+        shape = {"vbit": ("diameter", "tip_angle", "tip_width"), "laser": ("diameter", "power")}.get(tool["kind"], ())
         if all(_number(item, key, -1.0) == tool[key] for key in shape):
             out.append(tool)
     return out
@@ -259,6 +275,9 @@ def tool_settings(data):
             "tip_angle": angle, "tip_width": tip_width,
             "centre_cutting": bool(data.get("centre_cutting", True)),
             "ramp_angle": _number(data, "ramp_angle", _ramp_angle(kind, tip_width), 0.1, 45.0), "data": {}}
+    if kind == "laser":
+        tool["power"] = _number(data, "power", 5.0, 0.1, 500.0)
+        return tool
     stored = data.get("data")
     if not isinstance(stored, dict):
         stored = default_cutting_data(kind, diameter)
@@ -268,6 +287,16 @@ def tool_settings(data):
             if vc > 0.0 and fz > 0.0:
                 tool["data"][str(material)] = {"vc": vc, "fz": fz}
     return tool
+
+
+def _vector(value, count, default):
+    try:
+        numbers = [float(x) for x in value]
+    except (TypeError, ValueError, OverflowError):
+        return [float(x) for x in default]
+    if len(numbers) != count or not all(math.isfinite(x) for x in numbers):
+        return [float(x) for x in default]
+    return numbers
 
 
 def machine_settings(data):
@@ -287,7 +316,10 @@ def machine_settings(data):
                "rapid": _number(data, "rapid", 1000.0, 1.0, 100000.0),
                "rapid_z": _number(data, "rapid_z", 600.0, 1.0, 100000.0),
                "acceleration": _number(data, "acceleration", 100.0, 0.1, 100000.0),
-               "spinup": _number(data, "spinup", 3.0, 0.0, 120.0)}
+               "spinup": _number(data, "spinup", 3.0, 0.0, 120.0),
+               "kind": _choice(data, "kind", ("router", "laser")), "laser": bool(data.get("laser", False)),
+               "laser_offset": _vector(data.get("laser_offset"), 2, (0.0, 0.0)),
+               "laser_s": _number(data, "laser_s", 1000.0, 1.0, 100000.0)}
     machine["min_speed"] = min(machine["min_speed"], machine["max_speed"])
     return machine
 
@@ -304,7 +336,15 @@ def default_tools():
             "uid": f"drill-{diameter:g}", "number": len(tools) + 1, "kind": "drill",
             "name": f"Drill {diameter:g} mm", "diameter": diameter, "flutes": 2,
             "flute_length": flute, "length": length, "centre_cutting": True}))
-    return tools + default_cones(len(tools) + 1)
+    tools += default_cones(len(tools) + 1)
+    return tools + default_lasers(len(tools) + 1)
+
+
+def default_lasers(number):
+    """Diode lasers by their optical power, which is less than what is written on many boxes."""
+    return [tool_settings({"uid": f"laser-{watts}", "number": number + index, "kind": "laser", "diameter": beam,
+                           "name": f"Diode laser {watts} W", "power": watts, "flutes": 1})
+            for index, (watts, beam) in enumerate(((5, 0.1), (10, 0.1), (20, 0.15)))]
 
 
 def default_cones(number):
@@ -318,6 +358,10 @@ def default_cones(number):
     return tools
 
 
+LASER_MACHINE = {"uid": "laser-400", "name": "Diode laser 400 x 400 mm", "kind": "laser", "travel": [400, 400, 50],
+                 "max_feed": 6000, "rapid": 6000, "acceleration": 500, "spinup": 0}
+
+
 def default_machines():
     return [machine_settings(data) for data in (
         {"uid": "router-300", "name": "Desktop router 300 x 180 x 45 mm", "travel": [300, 180, 45],
@@ -328,7 +372,7 @@ def default_machines():
          "rapid_z": 1000, "acceleration": 150, "spinup": 5},
         {"uid": "router-800", "name": "Router 800 x 800 x 100 mm", "travel": [800, 800, 100],
          "max_speed": 24000, "min_speed": 8000, "max_feed": 3000, "max_plunge": 800, "rapid": 5000,
-         "rapid_z": 1500, "acceleration": 250, "spinup": 6})]
+         "rapid_z": 1500, "acceleration": 250, "spinup": 6}, LASER_MACHINE)]
 
 
 def default_library():
@@ -358,9 +402,10 @@ def _unique(items):
 
 
 def split_cones(tools):
-    """(all others, cone tools). Files keep the cones in a list of their own: version 1 of the add-on takes a kind
-    of tool it does not know for an end mill, and would mill with it as with one."""
-    return [tool for tool in tools if tool["kind"] != "vbit"], [tool for tool in tools if tool["kind"] == "vbit"]
+    """(all others, cone tools and lasers). Files keep these in a list of their own: version 1 of the add-on takes a
+    kind of tool it does not know for an end mill, and would mill with it as with one."""
+    new = ("vbit", "laser")
+    return [tool for tool in tools if tool["kind"] not in new], [tool for tool in tools if tool["kind"] in new]
 
 
 def read_library_file(path):
@@ -372,11 +417,15 @@ def read_library_file(path):
     def items(key):
         return data[key] if isinstance(data.get(key), list) else []
     out = {"tools": _unique(known_tools(items("tools") + items("cone_tools"))),
-           "machines": _unique([machine_settings(item) for item in items("machines") if isinstance(item, dict)])}
+           "machines": _unique([machine_settings(item) for item in items("machines") + items("laser_machines")
+                                if isinstance(item, dict)])}
     if _number(data, "version", 1) < 2:
         out["before_cones"] = True                 # (load_library adds the built-in ones, once)
-    if isinstance(data.get("machine"), str):       # the one new jobs start with
-        out["machine"] = data["machine"]
+    if _number(data, "version", 1) < 3:
+        out["before_lasers"] = True
+    for key in ("machine", "laser"):               # the ones new jobs and new laser operations start with
+        if isinstance(data.get(key), str):
+            out[key] = data[key]
     return out
 
 
@@ -388,10 +437,12 @@ def write_library_file(path, library):
     temporary = path + ".tmp"
     with open(temporary, "w", encoding="utf-8") as stream:
         tools, cones = split_cones(library["tools"])
-        data = {"format": LIBRARY_FORMAT, "version": 2, "tools": tools, "cone_tools": cones,
-                "machines": library["machines"]}
-        if library.get("machine"):
-            data["machine"] = library["machine"]
+        # (an older version would take a machine that has only a laser for a router)
+        beams = [machine for machine in library["machines"] if machine["kind"] == "laser"]
+        data = {"format": LIBRARY_FORMAT, "version": 3, "tools": tools, "cone_tools": cones,
+                "machines": [machine for machine in library["machines"] if machine["kind"] != "laser"],
+                "laser_machines": beams}
+        data.update({key: library[key] for key in ("machine", "laser") if library.get(key)})
         json.dump(data, stream, indent=1, default=cad._json_default)
     os.replace(temporary, path)
 
@@ -410,8 +461,12 @@ def load_library(path=None):
                 last = max([tool["number"] for tool in loaded["tools"]], default=0)
                 LIBRARY["tools"] = _unique(loaded["tools"] + default_cones(last + 1))
             LIBRARY["machines"] = loaded["machines"] or default_machines()
-            if "machine" in loaded:
-                LIBRARY["machine"] = loaded["machine"]
+            if loaded.get("before_lasers"):        # the same for the lasers and their machine
+                last = max([tool["number"] for tool in LIBRARY["tools"]], default=0)
+                LIBRARY["tools"] = _unique(LIBRARY["tools"] + default_lasers(last + 1))
+                if loaded["machines"]:
+                    LIBRARY["machines"] = _unique(loaded["machines"] + [machine_settings(LASER_MACHINE)])
+            LIBRARY.update({key: loaded[key] for key in ("machine", "laser") if key in loaded})
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError) as ex:
         _LIBRARY_STATE["error"] = f"Could not read the tool library {path}: {ex}"
     return _LIBRARY_STATE["error"]
@@ -433,17 +488,18 @@ def last_machine():
     return next((machine for machine in machines if machine["uid"] == LIBRARY.get("machine")), machines[0])
 
 
-def remember_machine(uid):
-    """New jobs start with this machine from now on. A library file that cannot be read or written
-    is left alone: then it holds until SimpleCAD is closed."""
-    if LIBRARY.get("machine") == uid or not any(machine["uid"] == uid for machine in LIBRARY["machines"]):
+def remember(key, uid):
+    """New jobs start with this "machine", or new laser operations with this "laser", from now on. A library file that
+    cannot be read or written is left alone: then it holds until SimpleCAD is closed."""
+    items = LIBRARY["machines" if key == "machine" else "tools"]
+    if LIBRARY.get(key) == uid or not any(item["uid"] == uid for item in items):
         return
-    LIBRARY["machine"] = uid
+    LIBRARY[key] = uid
     if _LIBRARY_STATE["error"] is None:
         try:
             save_library()
         except (OSError, ValueError, TypeError) as ex:
-            cad._dbg(f"CAM machine not remembered: {ex}")
+            cad._dbg(f"CAM {key} not remembered: {ex}")
 
 
 load_library()
@@ -453,7 +509,7 @@ def advised_stepdown(tool, material):
     """Depth of one pass (mm) for this tool in hard materials on a light router; 0 = the automatic
     one of half a diameter is all right."""
     advice = STEPDOWN_ADVICE.get(material)
-    if advice is None or tool is None or tool.get("kind") == "drill":
+    if advice is None or tool is None or tool.get("kind") in ("drill", "laser"):
         return 0.0
     if tool["kind"] == "vbit":
         step = min(CONE_ADVICE[material] * paths.cone_slope(tool), paths.automatic_stepdown(tool))
@@ -475,6 +531,7 @@ _COMMON_FIELDS = {"speed": (0.0, 0.0, 200000.0), "feed": (0.0, 0.0, 100000.0),
                   "stepdown": (0.0, 0.0, 1000.0)}
 _BOTTOM_FIELDS = {"bottom": ("auto", ("auto", "value")), "depth": (1.0, 0.0, 10000.0),
                   "extra": (0.2, 0.0, 100.0)}
+_LASER_FIELDS = {"power": (0.0, 0.0, 100.0), "feed": (0.0, 0.0, 100000.0), "passes": (0, 0, 100)}
 OPERATION_FIELDS = {
     "face": {**_COMMON_FIELDS, "stepover": (0.7, 0.05, 1.0), "angle": (0, (0, 90)),
              "pattern": ("zigzag", ("zigzag", "oneway")), "depth": (None, 0.0, 10000.0)},
@@ -498,6 +555,10 @@ OPERATION_FIELDS = {
     "engrave": {**_COMMON_FIELDS, "mode": ("line", ("line", "carve")),
                 "surface": ("auto", ("auto", "part", "value")), "level": (0.0, 0.0, 10000.0),
                 "depth": (0.2, 0.01, 1000.0), "max_depth": (0.0, 0.0, 1000.0)},
+    # power in percent, feed and passes: 0 = a starting value for the material; step: 0 = the width of the beam
+    "lasercut": {**_LASER_FIELDS, "side": ("outside", ("outside", "inside", "on"))},
+    "laserengrave": {**_LASER_FIELDS, "mode": ("line", ("line", "fill")), "step": (0.0, 0.0, 10.0), "angle": (0, (0, 90)),
+                     "overscan": (2.0, 0.0, 100.0)},
 }
 TAB_FIELDS = {"count": (0, 0, 200), "width": (6.0, 0.1, 1000.0), "height": (1.5, 0.05, 1000.0)}
 
@@ -513,19 +574,28 @@ def output_new():
 
 
 def job_new():
-    return {"version": JOB_VERSION, "units": "mm", "material": "Aluminium", "components": [],
-            "sketches": [], "setup": setup_new(), "machine": copy.deepcopy(last_machine()), "tools": [],
-            "operations": [], "output": output_new()}
+    job = {"version": JOB_VERSION, "units": "mm", "material": "Aluminium", "components": [],
+           "sketches": [], "setup": setup_new(), "machine": copy.deepcopy(last_machine()), "tools": [],
+           "operations": [], "output": output_new()}
+    suit_machine(job)
+    return job
 
 
-def _vector(value, count, default):
-    try:
-        numbers = [float(x) for x in value]
-    except (TypeError, ValueError, OverflowError):
-        return [float(x) for x in default]
-    if len(numbers) != count or not all(math.isfinite(x) for x in numbers):
-        return [float(x) for x in default]
-    return numbers
+def suit_machine(job, before="router"):
+    """What a new job without any operation has for a machine that only has a laser: a sheet as thick as the part, nothing on
+    top of it, and wood. before: kind of the machine it had. Only values nobody has changed; True when one is another now."""
+    margin, now = job["setup"]["stock"]["margin"], job["machine"]["kind"]
+    if job["operations"] or now == before:
+        return False
+    top, material = (DEFAULT_MARGIN[5], 0.0), ("Aluminium", "Plywood")
+    if now != "laser":
+        top, material = top[::-1], material[::-1]
+    changed = margin[5] == top[0]
+    if changed:
+        margin[5] = top[1]
+    if job["material"] == material[0]:
+        job["material"], changed = material[1], True
+    return changed
 
 
 def _setup_from_data(data):
@@ -651,6 +721,8 @@ def operation_from_data(data):
             op[key] = None
         else:
             op[key] = _number(data, key, field[0] or 0.0, field[1], field[2])
+    if kind in LASER_KINDS:
+        op["passes"], op["air"] = int(op["passes"]), bool(data.get("air", False))
     moved = data.get("moved")
     op.pop("moved", None)
     if isinstance(moved, dict) and moved:          # see mark_moved
@@ -660,7 +732,7 @@ def operation_from_data(data):
     entries = [_entry_from_data(entry) for entry in confirmed] if isinstance(confirmed, (list, tuple)) else []
     if any(entries):
         op["confirmed"] = [entry for entry in entries if entry is not None]
-    if kind == "profile":
+    if kind in ("profile", "lasercut"):
         tabs = data.get("tabs") if isinstance(data.get("tabs"), dict) else {}
         op["tabs"] = {key: _number(tabs, key, *field) for key, field in TAB_FIELDS.items()}
         op["tabs"]["count"] = int(op["tabs"]["count"])
@@ -895,9 +967,16 @@ def job_to_data(job):
     data["tools"], cones = split_cones(data["tools"])
     if cones:
         data["cone_tools"] = cones
-    data["version"] = 3 if job.get("program") else \
+    beam = any(tool["kind"] == "laser" for tool in cones) or job["machine"]["kind"] == "laser" or \
+        any(op["kind"] in LASER_KINDS for op in job["operations"])
+    data["version"] = 4 if beam else 3 if job.get("program") else \
         2 if cones or any(op["kind"] in NEW_KINDS for op in job["operations"]) else 1
     return data
+
+
+def follows_lines(op):
+    """Does an operation take the open lines of a sketch as well?"""
+    return op["kind"] in ("engrave", "laserengrave") and op["mode"] == "line" or op["kind"] == "lasercut" and op["side"] == "on"
 
 
 def job_tool(job, uid):
@@ -1129,13 +1208,13 @@ def own_depth_operations(job):
     part stops them when it is turned over or lies elsewhere below the sketch, so they are marked then. An
     engraving and a chamfer along a sketch always do."""
     return [op for op in job["operations"] if op["kind"] != "face" and
-            (op.get("bottom") == "value" or op["kind"] in NEW_KINDS) and
+            (op.get("bottom") == "value" or op["kind"] in (*NEW_KINDS, *LASER_KINDS)) and
             any(ref["kind"] == "sketch" for ref in op["geometry"])]
 
 
 def _with_lines(op, sketch):
     """A sketch as an operation sees it: for an engraving its open lines are contours (without area) as well."""
-    if op["kind"] != "engrave" or sketch is None or not sketch.get("chains"):
+    if op["kind"] not in ("engrave", *LASER_KINDS) or sketch is None or not sketch.get("chains"):
         return sketch
     return dict(sketch, loops=[*sketch["loops"], *({"pts": chain["pts"], "area": 0.0} for chain in sketch["chains"])])
 
@@ -1689,10 +1768,10 @@ def advice_issues(job):
         rest = min([stock[1][2] - part[1][2]] + [0.0 if depth is None else max(
             0.0, stock[1][2] - depth - part[1][2]) for depth in faces])
         if rest > 0.005:
+            face = "" if job["machine"]["kind"] == "laser" else "let the Face operation go down to the part, or " \
+                if faces else "add a Face operation, or "
             out.append(issue("warning", "thick", f"{rest:.4g} mm of stock stays on top of the part, it gets thicker "
-                             "than drawn: " + ("let the Face operation go down to the part" if faces else
-                                               "add a Face operation") + ", or set Above Z+ under Stock to 0 when "
-                             "your material is as thick as the part."))
+                             f"than drawn: {face}set Above Z+ under Stock to 0 when your material is as thick as the part."))
     for index, op in enumerate(operations):
         tool = job_tool(job, op["tool"])
         rest = len(operations) - index - 1
@@ -1707,6 +1786,8 @@ def advice_issues(job):
         if other["uid"] != tool["uid"]:
             out.append(issue("warning", "tool-number", f"'{other['name']}' and '{tool['name']}' both have "
                              f"the number T{tool['number']}: do not mix them up.", op["uid"]))
+        if op["kind"] in LASER_KINDS:
+            continue
         advice = advised_stepdown(tool, job["material"]) if op["kind"] != "drill" else 0.0
         step = op["stepdown"] or paths.automatic_stepdown(tool)
         step = min(step, tool["flute_length"] or step)        # (the calculation says that it uses no more)
@@ -1889,7 +1970,7 @@ def build_timeline(toolpaths, clearance, chord=0.02):
     between the operations (up to `clearance`, across, down). {"points" (n + 1, 3), "codes" (n,),
     "ops" (n,) index of the toolpath, "moves" (n,) index of the move in it (-1: between
     operations)}."""
-    points, codes, ops, moves = [], [], [], []
+    points, codes, ops, moves, before = [], [], [], [], None
     def rapid(target, op):
         points.append([target]); codes.append([CODE_RAPID]); ops.append([op]); moves.append([-1])
     position = None
@@ -1898,7 +1979,14 @@ def build_timeline(toolpaths, clearance, chord=0.02):
             continue
         start = tuple(float(v) for v in toolpath["start"])
         above = (start[0], start[1], max(clearance, start[2]))
-        if position is None:
+        beam = laser.is_laser(toolpath)
+        if beam and (before is None or laser.is_laser(before)):    # (it does not go up on its way)
+            if position is None:
+                points.append([start])
+            elif start != position:
+                rapid(start, index)
+            above = position = start
+        elif position is None:
             points.append([above])
         else:
             for target in ((position[0], position[1], max(clearance, position[2])), above):
@@ -1909,8 +1997,8 @@ def build_timeline(toolpaths, clearance, chord=0.02):
         line, kinds, owners = paths.move_points(toolpath, chord)
         points.append(line[1:]); codes.append(kinds); moves.append(owners)
         ops.append(np.full(len(kinds), index))
-        position = tuple(line[-1].tolist())
-    if position is not None and position[2] < clearance:
+        position, before = tuple(line[-1].tolist()), toolpath
+    if position is not None and position[2] < clearance and not laser.is_laser(before):
         rapid((position[0], position[1], clearance), int(ops[-1][-1]))
     join = lambda parts, kind: np.concatenate(parts).astype(kind) if parts else np.zeros(0, kind)
     return {"points": np.concatenate(points).astype(float) if points else np.zeros((0, 3)),
@@ -1986,7 +2074,8 @@ def program_file_names(path, programs):
         stem, extension = path, ".nc"
     if len(programs) == 1:
         return [stem + extension]
-    return [f"{stem}_{index}_T{program['tool']['number']}{extension}" for index, program in enumerate(programs, 1)]
+    return [f"{stem}_{index}_{'laser_' if program.get('laser') else ''}T{program['tool']['number']}{extension}"
+            for index, program in enumerate(programs, 1)]
 
 
 def write_programs(files, texts, written=None):
@@ -2304,8 +2393,30 @@ class CamView3D(cad.AssemblyView3D):
                 gl.glVertex3f(*(point - 14.0 * pixel * axis)); gl.glVertex3f(*(point + 14.0 * pixel * axis))
             gl.glEnd()
 
+    def _draw_laser(self, tip, on, alpha):
+        """The head of a laser above the material and its beam while it burns; the head is no measure of the real one."""
+        x, y, z = (float(value) for value in tip)
+        rings = [(8.0, 0.0, (0.55, 0.60, 0.68)), (8.0, 1.5, (0.55, 0.60, 0.68)), (12.0, 4.0, (0.55, 0.60, 0.68)),
+                 (26.0, 4.0, (0.55, 0.60, 0.68)), (26.0, 0.0, (0.55, 0.60, 0.68))]
+        parts = [([(0.0, 0.2, (0.55, 0.70, 1.0)), (8.0, 1.0, (0.35, 0.50, 1.0))], min(alpha + 0.15, 1.0))] if on else []
+        parts.append((rings, 0.4 * alpha))         # (what it has just burnt lies behind it)
+        angles = np.linspace(0.0, 2.0 * math.pi, 33)
+        for rings, strength in parts:
+            for (z0, r0, _), (z1, r1, color) in zip(rings, rings[1:]):
+                gl.glBegin(gl.GL_QUAD_STRIP)
+                for angle in angles:
+                    c, s = math.cos(angle), math.sin(angle)
+                    shade = 0.62 + 0.38 * max(0.0, 0.8 * c - 0.6 * s)
+                    gl.glColor4f(*(value * shade for value in color), strength)
+                    gl.glVertex3f(x + r0 * c, y + r0 * s, z + z0)
+                    gl.glVertex3f(x + r1 * c, y + r1 * s, z + z1)
+                gl.glEnd()
+
     def _draw_tool(self, tip, tool, alpha=0.78):
         """The tool at the chosen move: cutting part, shank above it, tip cone of a drill."""
+        if tool["kind"] == "laser":
+            self._draw_laser(tip, tool.get("on", True), alpha)
+            return
         radius, low = 0.5 * tool["diameter"], float(tip[2])
         cone = tip_radius = 0.0
         if tool["kind"] == "vbit":
@@ -2495,6 +2606,22 @@ def _drawn_icon(name):
         painter.setPen(cyan); painter.setBrush(blue)
         polygon((74, 38), (110, 38), (110, 56), (92, 96), (74, 56))
         painter.drawLine(80, 110, 112, 110)
+    elif name in ("laser_cut", "laser_engrave"):   # a head with its beam on a sheet: a slot, or lines close together
+        painter.setPen(light); painter.setBrush(fill)
+        polygon((44, 10), (84, 10), (84, 34), (72, 48), (56, 48), (44, 34))
+        beam = QPen(QColor("#ff5a5a"), 6)
+        beam.setCapStyle(Qt.RoundCap)
+        if name == "laser_cut":
+            painter.drawRect(QRectF(12, 84, 48, 20)); painter.drawRect(QRectF(68, 84, 48, 20))
+            painter.setPen(beam)
+            painter.drawLine(64, 50, 64, 118)
+        else:
+            painter.drawRect(QRectF(12, 84, 104, 26))
+            painter.setPen(cyan)
+            for x in (24, 34, 44, 54):
+                painter.drawLine(x, 84, x, 94)
+            painter.setPen(beam)
+            painter.drawLine(64, 50, 64, 84)
     elif name == "sheet":                          # a page with a part on it and a list to tick off
         painter.setPen(light); painter.setBrush(fill)
         polygon((26, 12), (80, 12), (102, 34), (102, 116), (26, 116))
@@ -2921,7 +3048,8 @@ class LibraryDialog(QDialog):
         if key == "tools":
             buttons = [("New end mill", lambda: self._new("tools", "flat")),
                        ("New drill", lambda: self._new("tools", "drill")),
-                       ("New V-bit", lambda: self._new("tools", "vbit"))]
+                       ("New V-bit", lambda: self._new("tools", "vbit")),
+                       ("New laser", lambda: self._new("tools", "laser"))]
         else:
             buttons = [("New machine", lambda: self._new("machines"))]
         buttons += [("Duplicate", lambda: self._duplicate(key)), ("Delete", lambda: self._delete(key)),
@@ -2942,6 +3070,12 @@ class LibraryDialog(QDialog):
                     "V-bits, chamfer mills and engraving cutters are one type: they differ in angle and tip",
                     stretch=True)
         form.number("diameter", "Diameter:", 0.05, 200.0, " mm", 0.5)
+        form.number("beam", "Beam width:", 0.05, 5.0, " mm", 0.01,
+                    tip="Width of the cut in the focus. Cut a square of 20 mm and measure it: what it is too small on the line is this "
+                        "width")
+        form.number("power", "Optical power:", 0.1, 500.0, " W", 1.0, 1,
+                    tip="Of the light that comes out. The power on the box is often that of the electricity, three or four times "
+                        "as much")
         form.integer("flutes", "Flutes:", 1, 20)
         form.number("flute_length", "Flute length:", 0.05, 1000.0, " mm", 1.0,
                     tip="Length that cuts: a wall can not be deeper than this")
@@ -2955,7 +3089,7 @@ class LibraryDialog(QDialog):
         form.number("ramp_angle", "Ramp angle:", 0.1, 45.0, " °", 0.5, 1,
                     tip="Slope on which the tool goes down into the material")
         form.check("centre_cutting", "Cuts over the centre (may go straight down)")
-        form.section("Cutting data")
+        form.section("Cutting data", "data")
         table = QTableWidget(len(MATERIALS), 3)
         table.setHorizontalHeaderLabels(["Material", "Cutting speed [m/min]", "Feed per tooth [mm]"])
         table.verticalHeader().hide()
@@ -2977,12 +3111,15 @@ class LibraryDialog(QDialog):
             self.data_fields[material] = fields
             table.setRowHeight(row, cad.ui_px(30))
         table.setFixedHeight(cad.ui_px(30) * len(MATERIALS) + cad.ui_px(34))
-        form.wide(table)
+        form.wide(table, "table")
         form.wide(_button("Suggested values for this diameter", self._suggest,
-                          "Careful starting values: carbide end mills, HSS drills, light hobby router"))
+                          "Careful starting values: carbide end mills, HSS drills, light hobby router"), "suggest")
         form.wide(_hint("Starting values for a light router; they follow the diameter until you change them. "
                         "Listen to the first cut: chatter or squealing asks for less depth, dust instead of "
-                        "chips for more feed."))
+                        "chips for more feed."), "advice")
+        form.wide(_hint("Speed and number of passes come from this power, the material and its thickness, as long as an operation "
+                        "does not say others. They are starting values: every laser and every sheet of wood is different, cut a "
+                        "small test first."), "laser")
         form.grid.setRowStretch(form.grid.rowCount(), 1)
         form.edited.connect(lambda name, value: self._edited("tools", name, value))
         return form
@@ -2991,10 +3128,23 @@ class LibraryDialog(QDialog):
         form = self.forms["machines"] = _Form()
         form.section("Machine")
         form.line("name", "Name:", stretch=True)
+        form.choice("kind", "Type:", (("Router with a spindle", "router"), ("Laser only", "laser")))
         for axis in "xyz":
             form.number("travel_" + axis, f"Travel {axis.upper()}:", 1.0, 100000.0, " mm", 10.0, 1,
                         tip="A program that needs more travel is not written")
-        form.section("Spindle")
+        form.section("Laser")
+        form.check("laser", "A laser sits beside the spindle", "Then milling and laser operations can be in one job; they get "
+                   "files of their own")
+        form.number("laser_x", "Beam is right by:", -1000.0, 1000.0, " mm", 1.0,
+                    tip="From the middle of the spindle to the beam, along X; negative: to the left. Drill a small hole, burn a dot "
+                        "at the same coordinates and measure from the hole to the dot")
+        form.number("laser_y", "Beam is behind by:", -1000.0, 1000.0, " mm", 1.0,
+                    tip="From the middle of the spindle to the beam, along Y; negative: to the front")
+        form.number("laser_s", "Full power S:", 1.0, 100000.0, "", 100.0, 0,
+                    tip="GRBL setting $30: the S that means 100 %, often 1000 or 255")
+        form.wide(_hint("The laser needs a GRBL with laser mode: $32=1. For milling it has to be off again ($32=0), else the spindle "
+                        "stops in every rapid move."), "laser_mode")
+        form.section("Spindle", "spindle")
         form.number("max_speed", "Fastest:", 1.0, 200000.0, " rpm", 1000.0, 0)
         form.number("min_speed", "Slowest:", 0.0, 200000.0, " rpm", 1000.0, 0)
         form.number("spinup", "Spin-up:", 0.0, 120.0, " s", 1.0, 1,
@@ -3040,13 +3190,26 @@ class LibraryDialog(QDialog):
         if item is None:
             return
         if key == "machines":
-            form.load(dict(item, **{"travel_" + axis: value for axis, value in zip("xyz", item["travel"])}))
+            form.load(self._machine_values(item))
+            mill = item["kind"] != "laser"
+            form.show_rows({"laser": mill, "laser_x": mill and item["laser"], "laser_y": mill and item["laser"],
+                            "laser_s": not mill or item["laser"], "laser_mode": not mill or item["laser"],
+                            **{key: mill for key in ("spindle", "max_speed", "min_speed", "spinup", "max_plunge", "rapid_z",
+                                                     "travel_z")}})
             return
-        form.load(item)
+        form.load(dict(item, beam=item["diameter"]))
+        beam = item["kind"] == "laser"
         drill, cone = item["kind"] == "drill", item["kind"] == "vbit"
-        form.show_rows({"tip_angle": drill or cone, "ramp_angle": not drill, "centre_cutting": not drill,
-                        "tip_width": cone})
+        form.show_rows({"tip_angle": drill or cone, "ramp_angle": not drill and not beam,
+                        "centre_cutting": not drill and not beam, "tip_width": cone, "beam": beam, "power": beam, "laser": beam,
+                        **{key: not beam for key in ("diameter", "flutes", "flute_length", "length", "data", "table", "suggest",
+                                                     "advice")}})
         self._show_data(item)
+
+    @staticmethod
+    def _machine_values(item):
+        return dict(item, laser_x=item["laser_offset"][0], laser_y=item["laser_offset"][1],
+                    **{"travel_" + axis: value for axis, value in zip("xyz", item["travel"])})
 
     def _show_data(self, item):
         self._loading = True
@@ -3063,19 +3226,20 @@ class LibraryDialog(QDialog):
             return
         if name.startswith("travel_"):
             item["travel"]["xyz".index(name[-1])] = value
+        elif name in ("laser_x", "laser_y"):
+            item["laser_offset"]["xy".index(name[-1])] = value
         elif name == "name" and not value:
-            self.forms[key].load(dict(item, **({} if key == "tools" else {
-                "travel_" + axis: v for axis, v in zip("xyz", item["travel"])})))
+            self.forms[key].load(dict(item, beam=item["diameter"]) if key == "tools" else self._machine_values(item))
         elif key == "tools":
-            change_tool(item, name, value)         # an automatic name and its cutting data follow
-            self.forms[key].load(item)
+            change_tool(item, "diameter" if name == "beam" else name, value)  # an automatic name and its cutting data follow
+            self.forms[key].load(dict(item, beam=item["diameter"]))
             self._show_data(item)
         else:
             item[name] = value
         listing = self.lists[key]
         if listing.currentItem() is not None:
             listing.currentItem().setText(self._caption(key, item))
-        if name == "kind":
+        if name in ("kind", "laser"):
             self._show(key, listing.currentRow())
 
     def _data_edited(self, material):
@@ -3100,7 +3264,7 @@ class LibraryDialog(QDialog):
 
     def _new(self, key, kind="flat"):
         if key == "tools":
-            diameter = 3.0
+            diameter = 0.1 if kind == "laser" else 3.0
             item = tool_settings({"kind": kind, "diameter": diameter, "number": self._free_number()})
         else:
             item = machine_settings({"name": "New machine"})
@@ -3196,10 +3360,10 @@ RAMP_COLOR, RAPID_COLOR, OLD_COLOR = (1.0, 0.45, 0.15), (1.0, 0.95, 0.35), (0.62
 PICK_COLOR = (1.0, 0.62, 0.15)
 PART_COLOR = (0.46, 0.50, 0.57)          # the parts' own colours are mixed with this grey
 OPERATION_ICONS = {"face": "face", "profile": "profile", "pocket": "machine.png", "drill": "drilling.png",
-                   "chamfer": "chamfer", "engrave": "engrave"}
+                   "chamfer": "chamfer", "engrave": "engrave", "lasercut": "laser_cut", "laserengrave": "laser_engrave"}
 # warnings that must not go by unread: they stand first in the question before the export
 READ_FIRST = ("solid", "moved", "neighbour", "tabs", "mirrored", "thin", "letters", "blocked", "through", "lower",
-              "outline", "beside", "air", "open", "source")
+              "outline", "beside", "air", "open", "source", "metal", "fumes", "clear", "flat", "order", "on", "focus", "offset")
 AUTO_PROGRAM_PIECES = 60000              # up to here the G-code follows the origin at once
 # the playback
 PICK_HINTS = {"faces": "Click faces and the walls of holes; a second click takes one out, Esc ends",
@@ -3390,7 +3554,9 @@ class CamDialog(QDialog):
                 "pocket": "Pocket — clear a pocket down to its floor, islands stay",
                 "drill": "Drill — holes, also with chip breaking or full retract",
                 "chamfer": "Chamfer — bevel or deburr the upper edges with a V-bit or a chamfer mill",
-                "engrave": "Engrave — the lines of a sketch, or its text as V-carve"}
+                "engrave": "Engrave — the lines of a sketch, or its text as V-carve",
+                "lasercut": "Laser cut — cut a sheet through with a diode laser: the part, a face, holes or a sketch",
+                "laserengrave": "Laser engrave — burn the lines of a sketch, or fill its areas and letters"}
         self._add_actions = [action(OPERATION_ICONS[kind], KIND_TITLES[kind], tips[kind],
                                     lambda k=kind: self._add_operation(k)) for kind in OPERATION_KINDS]
         self.act_generate = action("calculate", "Generate", "Generate (F5) — calculate the toolpaths that "
@@ -3879,7 +4045,7 @@ class CamDialog(QDialog):
             form.geometry.setTextElideMode(Qt.ElideRight)
             form.geometry.itemSelectionChanged.connect(self._refresh_geometry_view)
             form.wide(form.geometry)
-            if kind != "engrave":                  # (its lines come from sketches only)
+            if kind not in ("engrave", "laserengrave"):      # (its lines come from sketches only)
                 form.pick = QPushButton("Pick faces / holes" if kind != "drill" else "Pick holes")
                 form.pick.setCheckable(True)
                 form.pick.setToolTip("Click them in the view; a second click takes one out again" + (
@@ -3893,10 +4059,12 @@ class CamDialog(QDialog):
             if kind == "chamfer":
                 items.append(_button("All edges", lambda: self._use_whole("edges"),
                                      "Every upper edge of the part the tool can reach: outline, holes and pockets"))
-            if kind in ("profile", "chamfer"):
+            if kind in ("profile", "chamfer", "lasercut"):
                 items.append(_button("Outline of the part", lambda: self._use_whole("outline"),
-                                     "Around everything that is seen from the spindle, without the holes in it"))
-            if kind in ("drill", "chamfer"):
+                                     "Around everything that is seen from the spindle, " + (
+                                         "with all openings that go through, these first" if kind == "lasercut" else
+                                         "without the holes in it")))
+            if kind in ("drill", "chamfer", "lasercut"):
                 items += [_button("All holes", lambda: self._add_holes(False)),
                           _button("All of this size", lambda: self._add_holes(True),
                                   "All holes as large as the selected one")]
@@ -3927,6 +4095,8 @@ class CamDialog(QDialog):
             form.number("depth", "Depth:", 0.01, 1000.0, " mm", 0.05, tip="Of the lines, below the engraved face")
             form.number("max_depth", "Largest depth:", 0.0, 1000.0, " mm", 0.1, special=_AUTO,
                         tip="0 = as deep as the letters are wide, as far as the tool reaches")
+        if kind in LASER_KINDS:
+            return self._laser_fields(form, kind)
         if kind in NEW_KINDS:
             self.__dict__.setdefault("_cone_notes", {})[kind] = form.wide(_hint())
         form.section("Cutting")
@@ -4006,10 +4176,44 @@ class CamDialog(QDialog):
                         "Pull out fully brings the chips out of deep holes")
             form.number("peck", "Step:", 0.0, 1000.0, " mm", 0.5, special=_AUTO, tip="0 = one diameter")
             form.number("dwell", "Wait below:", 0.0, 60.0, " s", 0.1, 2)
+        return self._finish_page(form)
+
+    def _finish_page(self, form):
         form.grid.setRowStretch(form.grid.rowCount(), 1)
         form.uid = None                            # the operation whose values the fields show
         form.edited.connect(lambda key, value: self._on_operation_edited(key, value, form.uid))
         return form
+
+    def _laser_fields(self, form, kind):
+        """The rest of the page of a laser operation"""
+        cut = kind == "lasercut"
+        form.section("How to cut" if cut else "Engraving")
+        if cut:
+            form.choice("side", "Side:", (("Outside", "outside"), ("Inside", "inside"), ("On the line", "on")),
+                        "The beam runs half its width beside the contour, so the part gets the size it is drawn with. Outside: what is "
+                        "inside of the contour keeps its size. Inside: the opening does")
+        else:
+            form.choice("mode", "Burn:", (("Along the lines", "line"), ("Fill the areas", "fill")),
+                        "Fill goes line by line over closed contours, as letters")
+            form.number("step", "Line distance:", 0.0, 10.0, " mm", 0.01, special=_AUTO, tip="0 = the width of the beam")
+            form.choice("angle", "Direction:", (("Along X", 0), ("Along Y", 90)))
+            form.number("overscan", "Run-up:", 0.0, 100.0, " mm", 0.5, special="none",
+                        tip="The head goes on so far beyond every line with the laser off, so that it has its full speed where it burns")
+        form.section("Power and speed")
+        form.number("power", "Power:", 0.0, 100.0, " %", 5.0, 1, special=_AUTO, tip="0 = " + (
+            "full power" if cut else "what this material needs at a high speed"))
+        form.number("feed", "Speed:", 0.0, 100000.0, " mm/min", 50.0, 0, special=_AUTO,
+                    tip="0 = a careful starting value for this laser and material" + (" and its thickness" if cut else ""))
+        form.integer("passes", "Passes:", 0 if cut else 1, 100, special=_AUTO if cut else None,
+                     tip="0 = from the power of the laser and the thickness" if cut else "How often the same lines are burnt")
+        form.check("air", "Air assist (M8)", "Switches the air on with M8 and off with M9, for machines whose GRBL drives a pump")
+        self.__dict__.setdefault("_notes_labels", {})[kind] = form.wide(_hint())
+        if cut:
+            form.section("Holding tabs")
+            form.integer("tabs.count", "Number:", 0, 200, "Places where the laser is off, so that the part does not fall out or tip up",
+                         special="none")
+            form.number("tabs.width", "Width:", 0.1, 1000.0, " mm", 0.1)
+        return self._finish_page(form)
 
     # ── status, title, saved state ────────────────────────────────────────────
     def eventFilter(self, obj, e):
@@ -4394,7 +4598,8 @@ class CamDialog(QDialog):
                     continue
                 state, text = self._operation_state(op)
                 tool = job_tool(self.job, op["tool"])
-                tool_text = "no tool" if tool is None else f"Ø {tool['diameter']:g}" + "?" * op["guessed"] \
+                tool_text = "no tool" if tool is None else f"T{tool['number']} {tool['power']:g} W" if tool["kind"] == "laser" \
+                    else f"Ø {tool['diameter']:g}" + "?" * op["guessed"] \
                     if op["kind"] == READ_KIND else f"T{tool['number']} Ø {tool['diameter']:g}"
                 item.setText(0, f"{op['name']}   {tool_text}   ({text})")
                 item.setToolTip(0, item.text(0))
@@ -4446,6 +4651,10 @@ class CamDialog(QDialog):
         read = bool(self.job.get("program"))       # (a file of another program is only looked at)
         for act in (self.act_pick, *self._add_actions, self.act_export, self.act_sheet):
             act.setEnabled(idle and not read)
+        only = self.job["machine"]["kind"] == "laser"
+        for kind, act in zip(OPERATION_KINDS, self._add_actions):
+            if only and kind not in LASER_KINDS:
+                act.setEnabled(False)              # (the machine page says what it is)
         if read:
             op = None
         order = [other["uid"] for other in self.job["operations"]]
@@ -4564,6 +4773,8 @@ class CamDialog(QDialog):
         read = bool(job.get("program"))
         form.show_rows({**{key: not own for key in ("place", "setup.up", "setup.turn", *(f"margin{i}" for i in range(6)))},
                         **{key: not read for key in ("material", "heights", "setup.clearance", "setup.retract", "clamps")},
+                        **{key: not read and job["machine"]["kind"] != "laser" for key in (
+                            "heights", "setup.clearance", "setup.retract", "clamps")},
                         "fit": own, **{f"box{end}{axis}": own for end in range(2) for axis in range(3)}})
         if own:
             box = job["program"]["box"]
@@ -4709,10 +4920,17 @@ class CamDialog(QDialog):
                    "change": change is not None,
                    "change_x": change[0] if change else 0.0, "change_y": change[1] if change else 0.0})
         machine = job["machine"]
-        self.lbl_machine.setText(
-            " × ".join(f"{v:g}" for v in machine["travel"]) + f" mm travel, spindle {machine['min_speed']:g} … "
-            f"{machine['max_speed']:g} rpm, feed up to {machine['max_feed']:g} mm/min, down "
-            f"{machine['max_plunge']:g} mm/min")
+        beam = f"laser with $30={machine['laser_s']:g}" if laser.has_laser(machine) else ""
+        if machine["kind"] == "laser":
+            self.lbl_machine.setText(" × ".join(f"{v:g}" for v in machine["travel"][:2]) + f" mm travel, {beam}, speed up to "
+                                     f"{machine['max_feed']:g} mm/min. It needs GRBL's laser mode ($32=1).")
+        else:
+            self.lbl_machine.setText(
+                " × ".join(f"{v:g}" for v in machine["travel"]) + f" mm travel, spindle {machine['min_speed']:g} … "
+                f"{machine['max_speed']:g} rpm, feed up to {machine['max_feed']:g} mm/min, down "
+                f"{machine['max_plunge']:g} mm/min" + (
+                    f". A {beam}, its beam {machine['laser_offset'][0]:g} / {machine['laser_offset'][1]:g} mm (X / Y) beside the "
+                    "spindle: $32=1 for its files, $32=0 for milling." if beam else ""))
         pause = job["output"]["split"] == "pause"
         self.lbl_split.setText(
             "The program stops (M0) for every new tool. GRBL does not let you jog during M0, so Z can not be "
@@ -4721,12 +4939,16 @@ class CamDialog(QDialog):
                           "next file. This is the safe way with GRBL.")
         self.lbl_zero.setText(self._zero_height_text())
         self.lbl_zero.setVisible(bool(self.lbl_zero.text()))
-        form.show_rows({"change": pause, "change_x": pause and change is not None,
+        mill = machine["kind"] != "laser"
+        self.lbl_split.setVisible(mill)
+        pause = pause and mill
+        form.show_rows({"split": mill, "change": pause, "change_x": pause and change is not None,
                         "change_y": pause and change is not None})
 
     def _zero_height_text(self):
         """Where Z zero is for every tool when the program needs more than one; "" for one tool."""
         operations, setup = enabled_operations(self.job), self.job["setup"]
+        operations = [op for op in operations if op["kind"] not in LASER_KINDS]        # (the laser has no Z)
         if len({op["tool"] for op in operations}) < 2:
             return ""
         text = ("Several tools: set Z zero for EVERY tool at the SAME height as for the first one, that is "
@@ -4742,8 +4964,9 @@ class CamDialog(QDialog):
         if key == "machine":
             machine = next((m for m in self._machines() if m["uid"] == value), None)
             if machine is not None:
-                self.job["machine"] = copy.deepcopy(machine)
-                remember_machine(value)            # new jobs start with it
+                before, self.job["machine"] = self.job["machine"]["kind"], copy.deepcopy(machine)
+                self._suit_machine(before)
+                remember("machine", value)            # new jobs start with it
         elif key in ("split", "comments", "sheet"):
             output[key] = value
         else:
@@ -4751,6 +4974,12 @@ class CamDialog(QDialog):
             output["tool_change"] = [fields["change_x"][1].value(), fields["change_y"][1].value()] \
                 if fields["change"][1].isChecked() else None
         self._after_setup_change()
+
+    def _suit_machine(self, before):
+        """The values of an empty job that belong to the kind of its machine"""
+        if suit_machine(self.job, before):
+            self._set_status(f"Set for this machine: {self.job['material']}, "
+                             f"{self.job['setup']['stock']['margin'][5]:g} mm of stock above the part — see Stock")
 
     def _tool_choices(self, kind):
         """The job's own tools of the right type, then those of the library it does not have. kind: also the
@@ -4775,7 +5004,8 @@ class CamDialog(QDialog):
                 combo.addItem(tool_label(tool))
                 combo.setItemData(combo.count() - 1, tool["uid"], Qt.UserRole)
                 cone = f"{tool['tip_angle']:g}°, tip {tool['tip_width']:g} mm wide, " if tool["kind"] == "vbit" else ""
-                combo.setItemData(combo.count() - 1, f"Ø {tool['diameter']:g} mm, {cone}{tool['flutes']} flutes, "
+                combo.setItemData(combo.count() - 1, tool_label(tool) if tool["kind"] == "laser" else
+                                  f"Ø {tool['diameter']:g} mm, {cone}{tool['flutes']} flutes, "
                                   f"cuts {tool['flute_length']:g} mm deep", Qt.ToolTipRole)
             # (the closed list is as wide as the panel, the open one always shows whole names)
             combo.view().setMinimumWidth(max(_field_width(), combo.view().sizeHintForColumn(0) + 30))
@@ -4801,6 +5031,10 @@ class CamDialog(QDialog):
             visible.update({"tabs.width": op["tabs"]["count"] > 0, "tabs.height": op["tabs"]["count"] > 0,
                             "stock_to_leave": op["side"] != "on", "finish": op["side"] != "on",
                             "lead": op["side"] != "on"})
+        if kind == "lasercut":
+            visible = {"tabs.width": op["tabs"]["count"] > 0}
+        if kind == "laserengrave":
+            visible = {key: op["mode"] == "fill" for key in ("step", "angle", "overscan")}
         if kind == "engrave":
             visible = {"level": op["surface"] == "value", "depth": op["mode"] == "line",
                        "max_depth": op["mode"] == "carve"}
@@ -4814,6 +5048,9 @@ class CamDialog(QDialog):
     def _show_automatic(self, op):
         """What "automatic" stands for right now, in the fields themselves."""
         form, tool = self.forms[op["kind"]], job_tool(self.job, op["tool"])
+        if op["kind"] in LASER_KINDS:
+            self._show_laser_values(op, tool)
+            return
         notes = ""
         words = {key: _AUTO for key in ("speed", "feed", "plunge", "stepdown", "peck", "tip_below")}
         if tool is not None:
@@ -4844,6 +5081,30 @@ class CamDialog(QDialog):
         self._notes_labels[op["kind"]].setText(notes)
         self._notes_labels[op["kind"]].setVisible(bool(notes))
 
+    def _show_laser_values(self, op, tool):
+        words, notes = dict.fromkeys(("power", "feed", "passes", "step"), _AUTO), ""
+        box = job_stock_box(self.job)
+        if tool is not None and tool["kind"] == "laser" and box is not None:
+            thick = float(box[1][2] - box[0][2])
+            known = self._results.get(op["uid"]) if self._operation_state(op)[0] == "ok" else None
+            values = laser.settings(op, tool, self.job["material"], self.job["machine"], thick)
+            power, feed, passes = (known["power"], known["feeds"]["cut"], known["passes"]) if known else \
+                (values["power"], values["feed"], values["passes"])
+            words = {"power": f"auto  {power:.4g} %", "feed": f"auto  {feed:.0f} mm/min", "passes": f"auto  {passes}",
+                     "step": f"auto  {tool['diameter']:g} mm"}
+            what = f"{thick:.3g} mm of {self.job['material']}" if op["kind"] == "lasercut" else self.job["material"]
+            errors = [text for severity, _code, text in values["notes"] if severity == "error"]
+            notes = " ".join(errors) or (
+                f"{power:.4g} % of {tool['power']:g} W, {feed:.0f} mm/min, {passes} pass{'es' * (passes > 1)} for {what}. "
+                "Starting values: try them on a scrap piece first.")
+        form = self.forms[op["kind"]]
+        for key, text in words.items():
+            if key in form.fields and (key != "passes" or op["kind"] == "lasercut"):
+                form.fields[key][1].setSpecialValueText(text)
+                form.fields[key][1].lineEdit().setCursorPosition(0)
+        self._notes_labels[op["kind"]].setText(notes)
+        self._notes_labels[op["kind"]].setVisible(bool(notes))
+
     def _show_operation_state(self, op):
         state, text = self._operation_state(op)
         toolpath, lines = self._results.get(op["uid"]), []
@@ -4870,6 +5131,8 @@ class CamDialog(QDialog):
             if self._use_tool(value) is None:
                 return
             op["tool"] = value
+            if op["kind"] in LASER_KINDS:
+                remember("laser", value)
             self._follow_tool(op, old, self.job["material"])
             if op["kind"] == READ_KIND:            # (the file means the same tool wherever it has this number)
                 for other in self.job["operations"]:
@@ -4894,7 +5157,7 @@ class CamDialog(QDialog):
         self._refresh_operation_items()
         if op is not self._operation():
             return
-        if key in ("tool", "bottom", "side", "cycle", "tabs.count", "mode", "surface") or op["kind"] == READ_KIND:
+        if key in ("tool", "bottom", "side", "power", "feed", "passes", "cycle", "tabs.count", "mode", "surface") or op["kind"] == READ_KIND:
             self._show_page()
         else:
             self._show_automatic(op)
@@ -5314,6 +5577,8 @@ class CamDialog(QDialog):
             QMessageBox.information(self, KIND_TITLES[kind], "Import a part first (Import → Parts of the "
                                                              "open project).")
             return
+        if kind in LASER_KINDS and not self._find_laser(kind):
+            return
         refs = [copy.deepcopy(ref) for ref in self._picked if ref["kind"] in OPERATION_REFS[kind]]
         if kind == "pocket":                       # only a face that looks up can be a floor
             up = job_axes(self.job)[2]
@@ -5330,13 +5595,17 @@ class CamDialog(QDialog):
             return
         if kind == "profile" and op["side"] == "outside":      # (a cut inside only sets waste free)
             op["tabs"]["count"] = 4
+        if kind in LASER_KINDS:                    # (nobody changes his laser from one operation to the next)
+            beams = [tool["uid"] for tool in self.job["tools"] + library if tool["kind"] == "laser"]
+            used = [other["tool"] for other in self.job["operations"] if other["kind"] in LASER_KINDS]
+            op["tool"] = next((uid for uid in (*used[::-1], LIBRARY.get("laser"), "laser-10", *beams) if uid in beams), "")
         tool = self._use_tool(op["tool"])
         if tool is None:
             choices = self._tool_choices(kind)
             if choices:
                 op["tool"] = min(choices, key=lambda t: abs(t["diameter"] - 6.0))["uid"]
                 tool = self._use_tool(op["tool"])
-        if tool is not None and kind != "drill" and not op["stepdown"]:
+        if tool is not None and "stepdown" in op and kind != "drill" and not op["stepdown"]:
             op["stepdown"] = advised_stepdown(tool, self.job["material"])
         current = self._operation()
         place = self.job["operations"].index(current) + 1 if current is not None else len(self.job["operations"])
@@ -5347,8 +5616,10 @@ class CamDialog(QDialog):
         self._changed()
         self._rebuild_tree()
         self._show_page()
-        if kind == "engrave" and not op["geometry"]:
+        if kind in ("engrave", "laserengrave") and not op["geometry"]:
             self._set_status(f"Added {op['name']} — From a sketch: choose the sketch with the lines or the text")
+        elif kind == "lasercut" and tool is not None and not LIBRARY.get("laser"):
+            self._set_status(f"Added {op['name']} — is your laser the one under Tool? Power and speed come from it")
         elif kind == "chamfer" and op["geometry"] == [{"kind": "edges"}]:
             self._set_pick("faces")
             self._set_status("All upper edges get the chamfer; click faces or holes to take only theirs")
@@ -5358,6 +5629,30 @@ class CamDialog(QDialog):
                              else "Click the holes in the view, or take All holes")
         else:
             self._set_status(f"Added {op['name']} — Generate (F5) calculates its toolpath")
+
+    def _find_laser(self, kind):
+        """Has the machine of the job a laser, or does the user choose one now?"""
+        if laser.has_laser(self.job["machine"]):
+            return True
+        beams = [machine for machine in LIBRARY["machines"] if machine["kind"] == "laser"]
+        if any(op["kind"] not in LASER_KINDS for op in self.job["operations"]):
+            beams = []                             # (they could not be milled there)
+        box = QMessageBox(QMessageBox.Question, KIND_TITLES[kind], f"The machine '{self.job['machine']['name']}' has no laser.",
+                          QMessageBox.Cancel, self)
+        box.setInformativeText(("Choose the laser machine of this job, or enter" if beams else "Enter") + " under Edit machines that a "
+                               "laser sits beside the spindle of this one, and where.")
+        chosen = {box.addButton(f"Use {machine['name']}", QMessageBox.AcceptRole): machine for machine in beams[:3]}
+        edit = box.addButton("Edit machines…", QMessageBox.ActionRole)
+        cad._set_dark_title_bar(box)
+        box.exec_()
+        if box.clickedButton() is edit:
+            self._open_library(1)
+            return laser.has_laser(self.job["machine"])
+        machine = chosen.get(box.clickedButton())
+        if machine is None:
+            return False
+        self._on_machine_edited("machine", machine["uid"])
+        return True
 
     def _move_operation(self, step):
         op, order = self._operation(), self.job["operations"]
@@ -5401,14 +5696,15 @@ class CamDialog(QDialog):
 
     def _ref_text(self, ref):
         if ref["kind"] == "outline":
-            return "Outline of the part"
+            op = self._operation()
+            return "Outline of the part" + " and its openings" * (op is not None and op["kind"] == "lasercut")
         if ref["kind"] == "edges":
             return "All upper edges of the part"
         if ref["kind"] == "sketch":
             state = {"outdated": "  (outdated)", "missing": "  (missing in the project)", "damaged": "  (damaged)"}.get(
                 self._sketch_state.get(ref["name"]), "")
             op = self._operation()
-            along = op is not None and op["kind"] == "engrave" and op["mode"] == "line"
+            along = op is not None and follows_lines(op)
             which = {None: "all lines" if along else "all contours", paths.TEXT: "only the text"}
             return f"Sketch {ref['name']}, " + (which.get(ref["loop"]) or f"contour {ref['loop'] + 1}") + state
         zero = self._origin_point()
@@ -5433,7 +5729,8 @@ class CamDialog(QDialog):
                 listing.addItem(item)
                 item.setSelected(row in marked)
             if not op["geometry"]:
-                item = QListWidgetItem("Outline of the part" if op["kind"] == "profile" else "Nothing picked yet")
+                item = QListWidgetItem("Outline of the part" if op["kind"] == "profile" else
+                                       "Outline of the part and its openings" if op["kind"] == "lasercut" else "Nothing picked yet")
                 item.setFlags(Qt.NoItemFlags)
                 item.setForeground(QBrush(QColor(HINT_COLOR)))
                 listing.addItem(item)
@@ -5493,13 +5790,13 @@ class CamDialog(QDialog):
     def _suit_engraving(self, op, snapshot, loop):
         """The first sketch of an engraving says how it is cut: text is carved, open lines alone can only be followed.
         Everything else stays as the user has it. Returns a note for the status."""
-        letters, loops = snapshot["text_loops"], snapshot["loops"]
+        letters, loops, areas = snapshot["text_loops"], snapshot["loops"], "carve" if op["kind"] == "engrave" else "fill"
         only_text = loop == paths.TEXT or letters and len(letters) == len(loops) and not snapshot["chains"]
-        mode = "carve" if only_text else op["mode"] if loops else "line"
+        mode = areas if only_text else op["mode"] if loops else "line"
         if mode == op["mode"]:
             return ""
         op["mode"] = mode
-        notes = ["", "text: V-carve" if only_text else "open lines: along the lines", self._fit_engraver(op)]
+        notes = ["", ("text: V-carve" if areas == "carve" else "text: the areas are filled") if only_text else "open lines: along the lines", self._fit_engraver(op)]
         return " — ".join(notes if notes[-1] else notes[:-1])
 
     def _toggle_ref(self, ref, note=""):
@@ -5512,7 +5809,7 @@ class CamDialog(QDialog):
                 break
         else:
             op = self._operation()
-            whole = {"profile": "outline", "chamfer": "edges"}.get(op["kind"]) if op is not None else None
+            whole = {"profile": "outline", "lasercut": "outline", "chamfer": "edges"}.get(op["kind"]) if op is not None else None
             if whole:                              # a pick replaces the whole outline, or all edges
                 target[:] = [other for other in target if other["kind"] != whole]
             target.append(ref)
@@ -5592,10 +5889,10 @@ class CamDialog(QDialog):
                 menu.addAction(f"{entry['name']}   (not parallel to the table)").setEnabled(False)
                 continue
             loops, points = snapshot["loops"], snapshot.get("points") or []
-            engrave = op is not None and op["kind"] == "engrave"
+            engrave = op is not None and op["kind"] in ("engrave", "laserengrave")
             carve = engrave and op["mode"] == "carve"
-            chains = snapshot["chains"] if engrave else []
-            if not loops and not chains and (engrave or not points):
+            chains = snapshot["chains"] if engrave or op is not None and follows_lines(op) else []
+            if not loops and not chains and (engrave or not points or op is not None and op["kind"] == "lasercut"):
                 missing = "nothing to engrave" if engrave else "no closed contour"
                 menu.addAction(f"{entry['name']}   ({missing})").setEnabled(False)
                 continue
@@ -5647,7 +5944,7 @@ class CamDialog(QDialog):
                 note = f"   The sketch was read again. Check the contour of {'; '.join(changed)}"
         self._sketch_state[entry["name"]] = "ok"
         ref = {"kind": "sketch", "name": entry["name"], "loop": loop}
-        if op["kind"] == "engrave" and not op["geometry"]:
+        if op["kind"] in ("engrave", "laserengrave") and not op["geometry"]:
             note = self._suit_engraving(op, snapshot, loop) + note
         count = _islands(snapshot["loops"], loop) if op["kind"] == "pocket" else 0
         if count and not any(self._same_ref(other, ref) for other in op["geometry"]):
@@ -5661,7 +5958,7 @@ class CamDialog(QDialog):
         target = self._geometry_target() if self._selected.startswith("op:") else self._picked
         if op is not None and op["kind"] in ("face", READ_KIND):
             target = []
-        if op is not None and op["kind"] == "profile" and not target:
+        if op is not None and op["kind"] in ("profile", "lasercut") and not target:
             target = [{"kind": "outline"}]
         marked = set()
         if op is not None and op["kind"] not in ("face", READ_KIND):
@@ -5697,7 +5994,7 @@ class CamDialog(QDialog):
                     continue
                 O, u, v = (np.asarray(vector, float) for vector in sketch["frame"][:3])
                 drawn = [_outline(sketch["loops"][index]) for index in paths.loop_numbers(sketch, ref["loop"]) or ()]
-                if op is not None and op["kind"] == "engrave" and op["mode"] == "line" and ref["loop"] is None:
+                if op is not None and follows_lines(op) and ref["loop"] is None:
                     drawn += [np.array(chain["pts"], float) for chain in sketch.get("chains") or ()]
                 for flat in drawn:
                     curve((O + flat[:, :1] * u + flat[:, 1:] * v) @ axes.T, color)
@@ -5715,7 +6012,7 @@ class CamDialog(QDialog):
                     self._geometry_key == job_geometry_key(self.job):
                 # (only when the part is prepared: it is not worth a wait)
                 for loop in self._geometry.outline():
-                    if loop["depth"]:              # (a through hole or a window: "All holes" means those)
+                    if loop["depth"] and not (op is not None and op["kind"] == "lasercut"):              # (a through hole or a window: "All holes" means those)
                         continue
                     flat = _outline(loop)
                     curve(np.c_[flat, np.full(len(flat), box[1][2])], color)
@@ -5790,7 +6087,7 @@ class CamDialog(QDialog):
         if geometry is None:
             return
         kind = op["kind"] if op is not None and op["kind"] != "face" else None
-        if kind == "engrave":
+        if kind in ("engrave", "laserengrave"):
             self._set_status("An engraving takes its lines from a sketch: press From a sketch")
             return
         entry, face = hit["entry"], hit["face"]
@@ -5858,7 +6155,8 @@ class CamDialog(QDialog):
                             if op["tool"] == item["uid"] and not paths.tool_fits(op, item):
                                 self._set_status(f"{op['name']}: '{item['name']}' does not fit, choose another tool")
                     else:
-                        self.job["machine"] = copy.deepcopy(item)
+                        before, self.job["machine"] = self.job["machine"]["kind"], copy.deepcopy(item)
+                        self._suit_machine(before)
         self._changed()
         self._rebuild_tree()
         self._show_page()
@@ -6166,7 +6464,7 @@ class CamDialog(QDialog):
         self.slider.blockSignals(blocked)
         self.view.path_shown = None if value >= count else value
         op, toolpath = self._shown[int(timeline["ops"][max(0, value - 1)])]
-        self._show_tool(timeline["points"][value], toolpath["tool"], toolpath, value >= count)
+        self._show_tool(timeline["points"][value], toolpath["tool"], toolpath, value >= count, max(0, value - 1))
         text = reason if value >= count else self._place_text(op, timeline["points"][value], self._kind(max(0, value - 1)))
         self.lbl_move.setText(text)
         self.lbl_move.setToolTip(reason)
@@ -6192,7 +6490,7 @@ class CamDialog(QDialog):
         rapid = timeline["codes"][piece] == CODE_RAPID
         self.view.path_end = None if not 0.0 < part < 1.0 or rapid and not self.act_show_rapids.isChecked() else \
             (timeline["points"][piece], tip, RAPID_COLOR if rapid else self._path_colors()[op["uid"]])
-        self._show_tool(tip, tool, toolpath, at_end)
+        self._show_tool(tip, tool, toolpath, at_end, piece)
         if self.view.cut_stock is not None:
             self._surface.update(self._play.seek(t))
         blocked = self.slider.blockSignals(True)
@@ -6201,11 +6499,15 @@ class CamDialog(QDialog):
         self._show_labels(t, tip, piece, op)
         self.view.update()
 
-    def _show_tool(self, tip, tool, toolpath, at_end):
+    def _show_tool(self, tip, tool, toolpath, at_end, piece):
+        if tool is not None and tool["kind"] == "laser":
+            tool = dict(tool, on=int(self._timeline["codes"][piece]) == CODE_CUT)
         self.view.tool_marker = None if at_end or tool is None else (tip, tool)
         self.view.tool_inside = bool(toolpath.get("allowed")) and not self.view.part_hidden()
 
     def _kind(self, piece):
+        if laser.is_laser(self._shown[int(self._timeline["ops"][piece])][1]):
+            return "laser on" if int(self._timeline["codes"][piece]) == CODE_CUT else "laser off"
         return {CODE_RAPID: "rapid", CODE_CUT: "cut", CODE_RAMP: "down", CODE_LEAD: "lead"}[
             int(self._timeline["codes"][piece])]
 
@@ -7028,7 +7330,7 @@ class CamDialog(QDialog):
 
     def _export_text(self, path, files):
         """What has to be known at the machine: files, tools, stock, zero, clamps."""
-        lines = []
+        lines, tools, mills = [], [], [program for program in self._programs if not program.get("laser")]
         for index, (name, program) in enumerate(zip(files, self._programs), 1):
             tools = [toolpath["tool"] for toolpath in program["toolpaths"]]
             tools = [tool_label(tool) for k, tool in enumerate(tools) if not k or tool["uid"] != tools[k - 1]["uid"]]
@@ -7042,14 +7344,15 @@ class CamDialog(QDialog):
                  f"its top at Z {box[1][2] - zero[2]:.2f}, the top of the part at Z {part[1][2] - zero[2]:.2f}. Is your "
                  "material thicker or thinner, correct the stock and export again.\n\n"
                  f"Work origin: {self._origin_text()}.\n\n")
-        if len(files) > 1 or pauses:
-            text += (("Before each file: put in its tool and set Z zero again; X and Y zero stay. " if len(files) > 1 else
+        if len(mills) > 1 or pauses:
+            text += ((f"Before each {'milling ' * (len(mills) < len(files))}file: put in its tool and set Z zero again; X and Y zero "
+                      "stay. " if len(files) > 1 else
                       "The program stops (M0) at every change of the tool; the comments before the stop name it. ") +
                      "Z zero is at the SAME height for EVERY tool as for the first one:\n"
                      f"• {gcode.zero_place(self.job)}\n\n")
         # somebody who touches the faced surface and calls it 0 cuts too deep by what was taken off
         faced = [(os.path.basename(name), program["surface"]) for name, program in zip(files, self._programs)
-                 if program["faced"]] + \
+                 if program["faced"] and not program.get("laser")] + \
             [(f"at the stop for {tool_label(stop['tool'])}", stop["surface"]) for program in self._programs
              for stop in program["stops"] if stop["faced"]]
         if faced:
@@ -7062,8 +7365,22 @@ class CamDialog(QDialog):
         if stale:
             text += "Older files with the same name do not belong to this job any more:\n" + \
                 "\n".join(f"• {name}" for name in stale[:8]) + "\n\n"
+        if len(mills) < len(files):
+            text += self._laser_text(bool(mills)) + "\n\n"
+        if not mills:
+            return text + "First let it run with the laser unplugged or at its lowest power and watch where it goes."
         return text + self._clamp_text() + ("\n\nFirst make a dry run: set Z zero well above the stock, let the "
                                             "program run in the air and watch that nothing hits a clamp.")
+
+    def _laser_text(self, mills):
+        machine = self.job["machine"]
+        x, y = laser.offset_of(machine)
+        return (f"The laser needs GRBL's laser mode: $32=1 and $30={machine['laser_s']:g}. " + (
+            "Set $32=0 again before you mill, else the spindle stops in every rapid move. Before the laser file: spindle off, cutter out. "
+            if mills else "") + (f"X and Y zero are those of the spindle, the beam is {x:g} / {y:g} mm beside it. " if x or y else "") +
+                "Put the beam in focus on the top of the material by hand.\n\n"
+                "Laser glasses on, extraction on, and never leave it alone: it can start a fire. Never burn PVC or vinyl, the fumes are "
+                "poisonous. Power and speed are starting values: try them on a scrap piece first.")
 
     @staticmethod
     def _stale_files(path, files):
@@ -7071,7 +7388,7 @@ class CamDialog(QDialog):
         them by mistake would cut something else."""
         stem = os.path.splitext(os.path.basename(path))[0]
         folder, now = os.path.dirname(path) or ".", {os.path.basename(name) for name in files}
-        pattern = re.compile(re.escape(stem) + r"(_\d+(_T\d+)?)?\.(nc|gcode|ngc|tap|cnc)$", re.IGNORECASE)
+        pattern = re.compile(re.escape(stem) + r"(_\d+(_laser)?(_T\d+)?)?\.(nc|gcode|ngc|tap|cnc)$", re.IGNORECASE)
         try:
             return sorted(name for name in os.listdir(folder) if pattern.fullmatch(name) and name not in now)
         except OSError:

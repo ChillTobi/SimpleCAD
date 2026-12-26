@@ -102,7 +102,7 @@ class Clock:
             legs[rows, 2] = np.where(use, length, 0.0)
             legs[rows, 3], legs[rows, 4], legs[rows, 5], legs[rows, 6] = np.sqrt(v0), np.sqrt(v1), peak, gain
             down = len(links) - 1 if len(links) and not across[-1] else len(links)
-            if last is None or changed or last["speed"] != path["speed"]:
+            if gcode._laser(path) is None and (last is None or changed or last["speed"] != path["speed"]):
                 legs[min(down, len(legs) - 1), 0] += spinup
             for k, seconds in m.dwells.items():
                 if k < len(m.kind):
@@ -242,6 +242,8 @@ class Playback(Clock):
     # -- grid and strokes
     def _width(self, path):
         """how wide a toolpath cuts: the diameter of its tool, with a V-bit as wide as it is at the top of the stock"""
+        if gcode._laser(path) is not None:                       # (a beam is thinner than what is worth so many cells)
+            return max(10*gcode._float(path["tool"].get("diameter")), 1.0)
         top = float(self.high[2])
         lowest = min((move[3] for move in path["moves"] if move[0] != "dwell"), default=top)
         return 2*float(gcode._wide(path["tool"], top - min(lowest, top)))
@@ -283,9 +285,15 @@ class Playback(Clock):
             path = self.toolpaths[place]
             tool, radius = path["tool"], gcode._float(path["tool"].get("diameter"))/2
             drill, vbit, cone = tool.get("kind") == "drill", tool.get("kind") == "vbit", gcode._cone(tool)
-            limit = gcode._pass_depth(steps.get(path.get("op")), tool)
+            beam = gcode._laser(path) is not None
+            limit = 0.0 if beam else gcode._pass_depth(steps.get(path.get("op")), tool)
             most, reach = 1.25*limit + 0.1 if limit > 0 else math.inf, gcode._reach(radius, cell)
             kind, own, a, b = m.pieces(0.005)
+            if beam:                                              # it burns down from the surface it is moved along
+                deep = np.asarray(path["depths"], float)[m.index][own]
+                burns = deep < float(path["start"][2]) - 1e-6
+                kind, a, b = np.where(burns, kind, gcode.RAPID), a.copy(), b.copy()
+                a[:, 2] = b[:, 2] = np.where(burns, deep, top + 1.0)
             count = np.bincount(own, minlength=len(m.kind))
             part = np.arange(len(own)) - (np.cumsum(count) - count)[own]
             way = self._way[leg + links + own]
@@ -295,6 +303,8 @@ class Playback(Clock):
             first = self._first[leg + ways]
             kind = np.r_[np.zeros(len(ways), dtype=kind.dtype), kind]
             a, b = np.concatenate((self._points[first], a)), np.concatenate((self._points[first + 1], b))
+            if beam:
+                a[:len(ways), 2] = b[:len(ways), 2] = top + 1.0
             s = np.column_stack((np.r_[self._way[leg + ways], s0], np.r_[self._way[leg + ways + 1], s1]))
             what, keep, edges = gcode._runs(kind, a, b, drill, top, vbit)
             what, a, b, s = what[keep], a[keep], b[keep], s[keep]
@@ -651,9 +661,16 @@ class Playback(Clock):
         say(80, "Comparing with the part")
         # how deep the tools may go: as deep as the user allows it in the solid part
         floor, allowed = np.where(part, top, np.float32(-np.inf)), np.full((ny, nx), np.inf, dtype=np.float32)
-        for path in self.toolpaths:
+        for place, path in enumerate(self.toolpaths):
             own = None
-            if path is not None:
+            if gcode._laser(path) is not None:                    # what is drawn is burnt on purpose, wherever that is
+                op = gcode._operation(self.job, path)
+                if path["kind"] == "laserengrave" or op.get("side") == "on" or \
+                        any(ref.get("kind") == "sketch" for ref in op.get("geometry") or ()):
+                    burnt = part & (owner == place)
+                    allowed[burnt] = np.minimum(allowed[burnt], end[burnt])
+                    floor[burnt] = np.minimum(floor[burnt], end[burnt])
+            elif path is not None:
                 own = gcode._lined(self.job, path) or gcode._allowed(self.job, path, self.geometry)
             for (loops, _, _, lowest, tip, highest), drawn in zip(own.items, own.drawn) if own is not None else ():
                 cells = np.nonzero(self._inside(loops) & part & (top <= highest + 0.01))

@@ -145,13 +145,13 @@ class ConeToolCase(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = os.path.join(folder, "library.json")
             old = {"format": cam.LIBRARY_FORMAT, "version": 1, "machines": cam.default_machines(),
-                   "tools": [tool for tool in cam.default_tools() if tool["kind"] != "vbit"]}
+                   "tools": [tool for tool in cam.default_tools() if tool["kind"] in ("flat", "drill")]}
             Path(path).write_text(json.dumps(old), encoding="utf-8")
             try:
                 cam.load_library(path)
                 cones = [tool for tool in cam.LIBRARY["tools"] if tool["kind"] == "vbit"]
                 self.assertEqual(len(cones), 7)
-                self.assertEqual(len({tool["number"] for tool in cam.LIBRARY["tools"]}), 37)
+                self.assertEqual(len({tool["number"] for tool in cam.LIBRARY["tools"]}), 37 + 3)       # (and the lasers)
                 cam.LIBRARY["tools"].remove(cones[0])
                 cam.save_library(path)
                 cam.load_library(path)
@@ -166,7 +166,7 @@ class ConeToolCase(unittest.TestCase):
         for key in ("tip_angle", "tip_width", "diameter"):
             for value in (None, "x", float("nan"), -5.0, 1e9):
                 self.assertEqual(cam.known_tools([dict(good, **{key: value})]), [], (key, value))
-        self.assertEqual(cam.known_tools([dict(good, kind="laser")]), [])
+        self.assertEqual(cam.known_tools([dict(good, kind="plasma")]), [])
         self.assertEqual(cam.known_tools([good]), [good])
 
     def test_only_tools_that_fit(self):

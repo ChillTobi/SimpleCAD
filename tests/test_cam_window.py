@@ -45,6 +45,7 @@ LIBRARY_FOLDER = tempfile.TemporaryDirectory()      # never the user's library
 cam.library_path = lambda: os.path.join(LIBRARY_FOLDER.name, "cam_library.json")
 cam.load_library()
 
+MILLING_TOOLS = [tool for tool in cam.default_tools() if tool["kind"] != "laser"]
 HOLES = ((6.0, 6.0), (74.0, 6.0), (74.0, 44.0), (6.0, 44.0))
 
 
@@ -100,8 +101,8 @@ class LibraryCase(unittest.TestCase):
         numbers = [tool["number"] for tool in cam.default_tools()]
         self.assertEqual(len(numbers), len(set(numbers)))
         self.assertEqual(set(cam.MATERIALS), {"Aluminium", "Steel", "Brass", "Hardwood", "Softwood", "Plywood",
-                                              "MDF", "Acrylic", "POM", "FR-4"})
-        for tool in cam.default_tools():
+                                              "MDF", "Acrylic", "POM", "FR-4", "Cardboard"})
+        for tool in MILLING_TOOLS:
             self.assertGreater(tool["flute_length"], 0)
             self.assertGreaterEqual(tool["length"], tool["flute_length"])
             for material in cam.MATERIALS:
@@ -127,7 +128,7 @@ class LibraryCase(unittest.TestCase):
         in aluminium, 1900 in brass and steel. Every end mill across its full width, every drill at no
         more than 0.05 mm and 1 % of its diameter per turn."""
         machine = cam.default_machines()[0]
-        for tool in cam.default_tools():
+        for tool in MILLING_TOOLS:
             for material, force in (("Aluminium", 700.0), ("Brass", 1200.0), ("Steel", 1900.0)):
                 with self.subTest(tool=tool["name"], material=material):
                     data = paths.cutting_data({"kind": tool["kind"]}, tool, material, machine)

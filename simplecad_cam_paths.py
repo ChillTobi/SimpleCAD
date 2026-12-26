@@ -2,7 +2,8 @@
 SimpleCAD CAM - geometry and toolpaths (belongs to the CAM add-on, simplecad_cam.py).
 
 No windows here: the module reads the snapshot of a part and the settings of an operation and
-makes the path of the tool centre. The result is neutral (straight and circular moves with feed
+makes the path of the tool centre (those of cone tools, for chamfers, engravings and V-carves, are in
+simplecad_cam_cone.py). The result is neutral (straight and circular moves with feed
 names); simplecad_cam_gcode.py turns it into a program and checks it.
 
   * Everything is in setup coordinates: x, y in the table plane, z along the spindle, the tool
@@ -25,6 +26,7 @@ names); simplecad_cam_gcode.py turns it into a program and checks it.
 
 Toolpath and geometry reference formats: see generate() and PartGeometry.resolve().
 """
+import copy
 import hashlib
 import json
 import math
@@ -35,7 +37,8 @@ import numpy as np
 
 import SimpleCAD as cad        # the running application (SimpleCAD.load_addon registers it)
 
-PATH_VERSION = 5               # part of every key: a changed algorithm makes stored paths outdated
+PATH_VERSION = 6               # part of every key: a changed algorithm makes stored paths outdated
+TEXT = "text"                  # "loop" of a reference to all the letters of a sketch and nothing else of it
 CHORD = 0.002                  # mm, largest chord error of the polygons offsets are made with
 SNAP = 0.0035                  # mm, distance of an offset polygon from the circle it belongs to
 SLACK = 0.006                  # mm, the part may come this much closer than the tool radius
@@ -48,6 +51,7 @@ MOST_PASSES = 2000             # more passes than this are a slip of the pen, no
 ON_EDGE = 0.1                  # mm, a line may run this far inside the part and is still on its edge
 MAX_SAG = 0.2                  # mm, a bore whose facets reach in farther is no bore
 REST_AREA = 0.05               # mm2, uncut patches smaller than this are not worth a message
+CONE_ROOM = 0.02               # mm, the cone goes on this much above a chamfer when the program sets the height
 KNOWN_GAP = 1.0                # mm, rapid moves end this much above material the operation cut
 # Deepest hole (x diameter) without pulling the drill out: chips jam sooner in metal.
 PLAIN_DRILLING, PLAIN_DRILLING_METAL = 5.0, 3.0
@@ -298,11 +302,13 @@ def fit_loop(points, tol=0.002, max_turn=math.radians(37), ratio=1.6, rmax=5000.
         flat = np.flatnonzero((s < min(tol, 1e-4)) & ((a * b).sum(1) > 0))
         if not len(flat):
             break
-        drop = [flat[0]]
-        for k in flat[1:]:
-            if k - drop[-1] > 1:
-                drop.append(k)
-        P = np.delete(P, drop, 0)
+        # the flattest of neighbours goes: just below a corner of the mesh the diagonal of a side gives a point a hair
+        # beside the true corner, and that one must not be left in place of the corner
+        drop = np.zeros(len(P), bool)
+        for k in flat[np.argsort(np.round(s[flat], 7), kind="stable")].tolist():
+            if not drop[k - 1] and not drop[(k + 1) % len(P)]:
+                drop[k] = True
+        P = P[~drop]
     n = len(P)
     if n < 3:
         return []
@@ -387,14 +393,18 @@ def fit_loop(points, tol=0.002, max_turn=math.radians(37), ratio=1.6, rmax=5000.
 
 def _join(segs):
     """Put the common points of neighbours on both of them (arcs must begin and end on their
-    circle) and set the sweeps; pieces shorter than a micron go."""
+    circle) and set the sweeps; pieces shorter than a micron go. Where two circles come close to
+    each other and have no common point a tiny line goes from one to the other."""
     n = len(segs)
     if n < 2:
         return segs
     for k in range(n):
         one, two = segs[k], segs[(k + 1) % n]
         circles = [s for s in (one, two) if s["kind"] != "line"]
-        p = _tangent_point(one, two) if circles else None
+        # (where two arcs turn back in a point they are no smooth line, however near they are to touching each other)
+        (ax, ay), (bx, by) = _end_tangent(one), _start_tangent(two)
+        back = _crossing_point(one, two, one["b"]) if len(circles) == 2 and ax * bx + ay * by < -0.5 else None
+        p = _tangent_point(one, two) if circles and back is None else None
         smooth = p is not None
         if p is None and circles:
             p = _crossing_point(one, two, one["b"]) if len(circles) == 2 else \
@@ -414,7 +424,10 @@ def _join(segs):
     for seg in segs:
         if seg["kind"] == "arc":
             wanted, plain = seg.get("sweep"), dict(seg)
-            _centre_arc(plain)
+            if not _centre_arc(plain):
+                for end in "ab":
+                    rho = math.dist(seg[end], seg["c"])
+                    plain[end] = tuple(c + (x - c) * seg["r"] / rho for x, c in zip(seg[end], seg["c"]))
             plain.pop("sweep", None)
             sweep = _sweep(plain)
             if wanted is not None:             # the same angle, not a full turn more or less
@@ -425,19 +438,28 @@ def _join(segs):
         elif math.dist(seg["a"], seg["b"]) < 1e-6:
             continue
         out.append(seg)
+    gaps = [k for k, seg in enumerate(out) if math.dist(out[k - 1]["b"], seg["a"]) > 1e-5]
+    for k in reversed(gaps):
+        out.insert(k, {"kind": "line", "a": out[k - 1]["b"], "b": out[k]["a"]})
     return out
 
 
 def _centre_arc(arc):
-    """Move the centre by the last micron that makes both ends equally far from it."""
+    """Move the centre by the last micron that makes both ends equally far from it. False when it is not moved because
+    that would be more: with ends close to each other a hair between them moves the centre far."""
     (ax, ay), (bx, by), (cx, cy) = arc["a"], arc["b"], arc["c"]
     dx, dy = bx - ax, by - ay
     chord = math.hypot(dx, dy)
     off = math.dist(arc["a"], arc["c"]) - math.dist(arc["b"], arc["c"])
+    if abs(off) > 1e-5 and chord <= 4.0 * abs(off):
+        return False
     if abs(off) > 1e-9 and chord > 4.0 * abs(off):
         shift = ((ax + bx) / 2.0 - cx) * dx / chord + ((ay + by) / 2.0 - cy) * dy / chord
+        if abs(shift) > SNAP:
+            return False
         arc["c"] = (cx + shift * dx / chord, cy + shift * dy / chord)
     arc["r"] = math.dist(arc["a"], arc["c"])
+    return True
 
 
 def _crossing_point(one, two, near):
@@ -641,10 +663,13 @@ def _inside(points, edges):
     x0, y0, x1, y1 = edges.T
     dy = y1 - y0
     slope = (x1 - x0) / np.where(dy == 0.0, 1.0, dy)
-    step = max(1, int(4e6 // len(edges)))
-    for k in range(0, len(points), step):
-        x, y = points[k:k + step, :1], points[k:k + step, 1:]
-        out[k:k + step] = (((y0 > y) != (y1 > y)) & (x < x0 + (y - y0) * slope)).sum(1) % 2 == 1
+    # points of about the same height together: only the edges that pass them count
+    order, low, high = np.argsort(points[:, 1], kind="stable"), np.minimum(y0, y1), np.maximum(y0, y1)
+    for k in range(0, len(points), 512):
+        some = order[k:k + 512]
+        x, y = points[some, :1], points[some, 1:]
+        e = np.flatnonzero((low <= y[-1]) & (high >= y[0]))
+        out[some] = (((y0[e] > y) != (y1[e] > y)) & (x < x0[e] + (y - y0[e]) * slope[e])).sum(1) % 2 == 1
     return out
 
 
@@ -710,29 +735,50 @@ class Region:
         out = [_Path(segs, True) for segs in self.loops]
         return [path for path in out if path.length > 1e-3]
 
-    def offset(self, distance):
-        """Grown (positive) or shrunk by a distance, corners rounded."""
+    def offset(self, distance, exact=True):
+        """Grown (positive) or shrunk by a distance, corners rounded. exact=False: for a region that is only looked at
+        and not cut along: up to CHORD more off, but many times faster, because its outline is not put back on lines and
+        arcs and has no tiny notches, which the offset goes around one by one."""
         if self.empty or abs(distance) < 1e-9:
             return self
         m3 = _m3()
-        exact = _cross_section([_polygon(segs) for segs in self.loops])
+        source = _cross_section([_polygon(segs) for segs in self.loops]) if exact else self.cs.simplify(CHORD / 2.0)
         size = abs(distance)
         n = int(math.ceil(math.pi / math.acos(max(0.0, 1.0 - 0.5 * CHORD / size)))) if size > CHORD else 8
         n = 4 * max(4, min(256, (n + 3) // 4))
-        grown = exact.offset(float(distance), m3.JoinType.Round, 2.0, n)
-        return Region(grown, _loop_circles(self.loops, distance))
+        grown = source.offset(float(distance), m3.JoinType.Round, 2.0, n)
+        return Region(grown, _loop_circles(self.loops, distance) if exact else None)
 
     def minus(self, other):
         if self.empty or other.empty:
             return self
         return Region(self.cs - other.cs, _merge_circles(self.circles, other.circles))
 
+    def without_slivers(self, width):
+        """Without what is thinner than `width`. For a region that is only looked at: along a curved edge two outlines that
+        are the same have other corners, and what is left between them is no material."""
+        if self.empty:
+            return self
+        join = _m3().JoinType.Miter
+        core = self.cs.offset(-width / 2.0, join, 2.0, 16)
+        return Region(self.cs ^ core.offset(1.5 * width, join, 4.0, 16), self.circles)
+
     def plus(self, other):
         return other if self.empty else self if other.empty else \
             Region(self.cs + other.cs, _merge_circles(self.circles, other.circles))
 
+    @classmethod
+    def union(cls, regions):
+        """Of any number of regions that are only looked at (without the circles of their outlines)."""
+        regions = [region.cs for region in regions if not region.empty]
+        return cls(_m3().CrossSection.batch_boolean(regions, _m3().OpType.Add) if regions else _cross_section([]))
+
     def meet(self, other):
         return Region(self.cs ^ other.cs, _merge_circles(self.circles, other.circles))
+
+    def polygons(self):
+        """Outlines as [[(x, y), ...], ...], outer ones counter-clockwise, holes clockwise."""
+        return [[(float(x), float(y)) for x, y in p] for p in self.cs.to_polygons()]
 
     def pieces(self, least=1e-6):
         """The separate pieces, each with its holes."""
@@ -818,6 +864,23 @@ def nest_loops(loops):
     return loops
 
 
+def whole_sketch(ref):
+    """Does a reference mean all of a sketch, its open lines and points as well?"""
+    return ref.get("loop") is None and ref.get("loops") is None
+
+
+def _chosen_loops(snapshot, ref):
+    """Numbers of the loops a sketch reference means. "loops": several of them at once, made by a V-carve for the
+    contours that belong together."""
+    if ref.get("loops") is not None:
+        return list(ref["loops"])
+    numbers = loop_numbers(snapshot, ref.get("loop"))
+    if numbers is None:
+        raise CamError(f"The sketch '{ref['name']}' has no text any more." if ref.get("loop") == TEXT else
+                       f"The sketch '{ref['name']}' has changed: the chosen loop is gone.")
+    return numbers
+
+
 def region_loops(region):
     """Loop dictionaries {"segs", "pts", "area", "depth", "parent"} of a region."""
     loops = []
@@ -830,8 +893,10 @@ def region_loops(region):
 
 # ── sketches ──────────────────────────────────────────────────────────────────
 def sketch_loops(sketch):
-    """All closed loops of a sketch in its own u, v, counter-clockwise."""
+    """All closed loops of a sketch in its own u, v, counter-clockwise. "text": it is the outline of a letter."""
     loops = []
+    letters = {frozenset((id(segment.v0), id(segment.v1))) for group in getattr(sketch, "text_groups", ())
+               for segment in group.segments}
     for edges in sketch.profile_loop_edges():
         if edges[0]["kind"] == "line" and "a" not in edges[0]:              # an ellipse
             segs = fit_loop([e["pts"][0] for e in edges], 0.005)
@@ -863,14 +928,88 @@ def sketch_loops(sketch):
             pts = _polygon(segs, cad.CURVE_CHORD_TOL)
         for seg in segs:
             seg.pop("sweep", None)
-        loops.append({"segs": segs, "pts": [tuple(p) for p in pts.tolist()], "area": _signed_area(pts)})
+        text = all("a" in e and frozenset((id(e["a"]), id(e["b"]))) in letters for e in edges)
+        loops.append({"segs": segs, "pts": [tuple(p) for p in pts.tolist()], "area": _signed_area(pts), "text": text})
     return nest_loops(loops)
+
+
+def loop_numbers(snapshot, loop):
+    """The loops of a sketch in the job a reference stands for: all (None), those of its texts (TEXT) or the one with
+    the number; None when there is no such loop (any more)."""
+    loops = snapshot["loops"]
+    if loop is None:
+        return list(range(len(loops)))
+    if loop == TEXT:
+        return [k for k in snapshot.get("text_loops") or () if 0 <= k < len(loops)] or None
+    return [int(loop)] if 0 <= int(loop) < len(loops) else None
+
+
+def sketch_chains(sketch):
+    """The lines and arcs of a sketch that lie on no closed loop, joined to runs: [{"segs", "pts", "closed"}].
+    Ends that lie on each other belong together, even when they are two points for the sketch. At a crossing a
+    run goes on with the straightest piece, so there are few of them and the tool is seldom lifted."""
+    def name(e):
+        return e["kind"], frozenset((id(e["a"]), id(e["b"]))), e.get("center")
+
+    def heading(seg, back=False):
+        """Direction in which a segment begins, or ends."""
+        points = _sample(seg, 0.01) + [seg["b"]]
+        (x0, y0), (x1, y1) = points[-2:] if back else points[:2]
+        return math.atan2(y1 - y0, x1 - x0)
+
+    in_loops = {name(e) for loop in sketch.profile_loop_edges() for e in loop if "a" in e}
+    edges, at = [], {}
+    for e in sketch._edge_records():
+        a, b = tuple(map(float, e["pts"][0])), tuple(map(float, e["pts"][-1]))
+        if name(e) in in_loops or math.dist(a, b) < 1e-6:
+            continue
+        seg = {"kind": "line", "a": a, "b": b}
+        if e["kind"] == "arc":                     # (stored counter-clockwise)
+            seg.update(kind="arc", c=tuple(map(float, e["center"])), r=math.dist(e["center"], e["start"]), ccw=True)
+        ends = [(round(p[0], 4) + 0.0, round(p[1], 4) + 0.0) for p in (a, b)]
+        for p in ends:
+            at.setdefault(p, []).append(len(edges))
+        edges.append((seg, ends))
+    free, chains = set(range(len(edges))), []
+    starts = [p for p, there in at.items() if len(there) % 2] + list(at)       # (loose ends first)
+    for start in starts:
+        while any(k in free for k in at[start]):
+            here, segs = start, []
+            while True:
+                ways = []
+                for k in at[here]:
+                    if k in free:
+                        seg, ends = edges[k]
+                        if ends[0] != here:
+                            seg, ends = _reversed([seg])[0], ends[::-1]
+                        turn = 0.0 if not segs else abs((heading(seg) - heading(segs[-1], True) + math.pi) %
+                                                        math.tau - math.pi)
+                        ways.append((round(turn, 6), k, seg, ends[1]))
+                if not ways:
+                    break
+                _, k, seg, here = min(ways, key=lambda way: way[:2])
+                free.discard(k)
+                seg.pop("sweep", None)
+                segs.append(seg)
+            pts = [p for seg in segs for p in _sample(seg, cad.CURVE_CHORD_TOL)] + [segs[-1]["b"]]
+            chains.append({"segs": segs, "pts": [tuple(map(float, p)) for p in pts], "closed": here == start})
+    return chains
+
+
+def _chain_signature(chains, text_loops=()):
+    """What only an engraving knows of a sketch: its open lines, and which of its loops are letters."""
+    return [_snapshot_signature([], chains, [])[1], [int(k) for k in text_loops]]
+
+
+def _text_loops(loops):
+    """Numbers of the loops that are outlines of letters; takes their mark "text" out of them."""
+    return [k for k, loop in enumerate(loops) if loop.pop("text", False)]
 
 
 def _plain_sketch(sketch):
     """(frame, loops, points, signature) of a live sketch."""
     frame = [[float(x) for x in vector] for vector in sketch.frame]
-    loops = sketch_loops(sketch)
+    loops = sketch_loops(sketch)                   # (with "text", see sketch_snapshot)
     points = [[float(v.x), float(v.y)] for v in getattr(sketch, "points_free", ())
               if not getattr(v, "locked", False)]
     return frame, loops, points, _snapshot_signature(frame, loops, points)
@@ -887,8 +1026,10 @@ def _snapshot_signature(frame, loops, points):
 def sketch_snapshot(entry):
     """What a job keeps of a sketch entry of the project (plain JSON types)."""
     frame, loops, points, signature = _plain_sketch(entry["sketch"])
-    return {"name": entry["name"], "frame": frame, "loops": loops, "points": points,
-            "signature": signature}
+    chains, letters = sketch_chains(entry["sketch"]), _text_loops(loops)
+    # (a signature of their own: an older version compares "signature" and knows nothing of open lines)
+    return {"name": entry["name"], "frame": frame, "loops": loops, "points": points, "chains": chains,
+            "text_loops": letters, "signature": signature, "chain_signature": _chain_signature(chains, letters)}
 
 
 def snapshot_damage(snapshot):
@@ -913,12 +1054,24 @@ def snapshot_damage(snapshot):
     if [(loop.get("depth"), loop.get("parent")) for loop in loops] != \
             [(loop["depth"], loop["parent"]) for loop in nest_loops(fresh)]:
         return "which of its contours are islands is not what was stored"
+    chains = snapshot.get("chains") or []
+    if plain(snapshot.get("chain_signature") or []) != plain(
+            _chain_signature(chains, snapshot.get("text_loops") or ()) if "chains" in snapshot else []):
+        return "its open lines are not those that were stored"
+    for chain in chains:
+        if any(math.dist(one["b"], two["a"]) > 2e-4 for one, two in zip(chain["segs"], chain["segs"][1:])):
+            return "its open lines are not those that were stored"
     return ""
 
 
 def sketch_signature(entry):
     """Compare with snapshot["signature"] to see whether the sketch has changed."""
     return _plain_sketch(entry["sketch"])[3]
+
+
+def chain_signature(entry):
+    """The same for its open lines: compare with snapshot["chain_signature"]."""
+    return _chain_signature(sketch_chains(entry["sketch"]), _text_loops(sketch_loops(entry["sketch"])))
 
 
 # ── the part ──────────────────────────────────────────────────────────────────
@@ -1028,7 +1181,7 @@ class PartGeometry:
         for _, _, body in _visible_bodies(job):
             vertices = np.asarray(body["vertices"], float).reshape(-1, 3) @ self.axes.T
             try:
-                meshes.append(cad._drawing_prepare_mesh(vertices, body["triangles"]))
+                meshes.append(_prepared_mesh(vertices, body["triangles"]))
             except ValueError as ex:
                 raise CamError(f"The body '{body.get('name', '')}' cannot be used: {ex}")
         self.V, self.T = _fuse(meshes)
@@ -1056,6 +1209,8 @@ class PartGeometry:
         self._covered = None                       # see covered
         self._above, self._rounded, self._grown, self._signatures = OrderedDict(), OrderedDict(), OrderedDict(), {}
         self._levels = self._holes = None
+        self._from_below = None                    # see ceiling_heights
+        self.cone_edges = self.cone_chamfers = None        # see simplecad_cam_cone.upper_edges, modelled_chamfers
 
     @property
     def empty(self):
@@ -1219,6 +1374,14 @@ class PartGeometry:
             start = stop
         top[order] = found
         return top.reshape(shape)
+
+    def ceiling_heights(self, x, y):
+        """Height of the highest surface looking down over the points: the bottom of the part, a pocket from below or a
+        hollow in between. What lies between it and a face above is the material there; -inf where there is no part."""
+        if self._from_below is None:
+            self._from_below = copy.copy(self)
+            self._from_below._seen = np.flatnonzero(self._normal[:, 2] < -1e-9)
+        return self._from_below.top_heights(x, y)
 
     @staticmethod
     def _scan(P, tri, row, y, base, width, key, found):
@@ -1483,7 +1646,13 @@ class PartGeometry:
                 "bottom": step[2], "through": bool(hole["through"] and not deeper), "tip": step[2],
                 "below": hole["below"], "steps": [list(step)]}
 
-    def _resolve_sketch(self, ref, job=None):
+    def seen_from_behind(self, snapshot):
+        """Does the spindle look at a sketch from the side on which its letters are mirrored?"""
+        return float(np.asarray(snapshot["frame"][3], float) @ self.axes[2]) < 0
+
+    def _sketch_copy(self, ref, job=None):
+        """The copy of the sketch a reference means and how it lies in the setup: (copy, function for points, for
+        segments, whether it is seen mirrored); CamError when it cannot be used."""
         sketches = job.get("sketches", ()) if job is not None else self.sketches
         snapshot = next((s for s in sketches if s["name"] == ref["name"]), None)
         if snapshot is None:
@@ -1498,33 +1667,65 @@ class PartGeometry:
                            "in this setup.")
         origin, turn = self.axes[:2] @ O, self.axes[:2] @ np.column_stack((u, v))
         mirrored = float(np.linalg.det(turn)) < 0
-        place = lambda p: tuple((origin + turn @ np.asarray(p, float)).tolist())
+
+        def place(p):
+            return tuple((origin + turn @ np.asarray(p, float)).tolist())
+
+        def segment(seg):
+            new = {"kind": seg["kind"], "a": place(seg["a"]), "b": place(seg["b"])}
+            if seg["kind"] != "line":
+                new.update(c=place(seg["c"]), r=float(seg["r"]), ccw=bool(seg["ccw"]) != mirrored)
+            return new
+
+        return snapshot, place, segment, mirrored
+
+    def _resolve_sketch(self, ref, job=None):
+        snapshot, place, segment, mirrored = self._sketch_copy(ref, job)
         loops = []
-        chosen = snapshot["loops"]
-        if ref.get("loop") is not None:
-            if not 0 <= int(ref["loop"]) < len(chosen):
-                raise CamError(f"The sketch '{ref['name']}' has changed: the chosen loop is gone.")
-            chosen = [chosen[int(ref["loop"])]]
-        for loop in chosen:
-            segs = []
-            for seg in loop["segs"]:
-                new = {"kind": seg["kind"], "a": place(seg["a"]), "b": place(seg["b"])}
-                if seg["kind"] != "line":
-                    new.update(c=place(seg["c"]), r=float(seg["r"]), ccw=bool(seg["ccw"]) != mirrored)
-                segs.append(new)
+        numbers = _chosen_loops(snapshot, ref)
+        for loop in (snapshot["loops"][number] for number in numbers):
+            segs = [segment(seg) for seg in loop["segs"]]
             if mirrored:
                 segs = _reversed(segs)
-            depth = loop.get("depth", 0) if ref.get("loop") is None else 0
+            # (an island only in what is chosen as well)
+            depth, around = (0, loop.get("parent")) if not whole_sketch(ref) else (loop.get("depth", 0), None)
+            while around is not None:
+                depth, around = depth + (around in numbers), snapshot["loops"][around].get("parent")
             loops.append((depth, segs))
-        points = [list(place(p)) for p in snapshot.get("points", ())] if ref.get("loop") is None else []
+        points = [list(place(p)) for p in snapshot.get("points", ())] if whole_sketch(ref) else []
         region = Region.from_loops([segs if depth % 2 == 0 else _reversed(segs) for depth, segs in loops])
         plain = sum((-1) ** depth * abs(_signed_area(_polygon(segs))) for depth, segs in loops)
         if loops and abs(region.area - plain) > max(0.01, 1e-4 * abs(plain)):
-            raise CamError(f"The outlines of the sketch '{ref['name']}' cross each other.")
+            if ref.get("crossing"):               # (a V-carve joins them)
+                region = None
+            else:
+                raise CamError(f"The outlines of the sketch '{ref['name']}' cross each other.")
         circles = [{"c": list(segs[0]["c"]), "d": 2.0 * segs[0]["r"]} for _, segs in loops
                    if len(segs) == 1 and segs[0]["kind"] == "circle"]
         return {"kind": "sketch", "name": ref["name"], "region": region, "points": points,
                 "circles": circles, "loops": loops}
+
+    def upper_edges(self):
+        """For the picture of a chamfer: (n, 2, 3) pieces of every edge a chamfer can be cut on and of the upper rims
+        of the chamfers the part has."""
+        import simplecad_cam_cone
+        return simplecad_cam_cone.edge_lines(self)
+
+    def sketch_lines(self, ref, job):
+        """What an engraving follows: [segments] of the contours and, with the whole sketch, of the open lines.
+        Unlike the contours of a pocket they may cross each other."""
+        snapshot, _, segment, _ = self._sketch_copy(ref, job)
+        chains = [snapshot["loops"][number] for number in _chosen_loops(snapshot, ref)]
+        if whole_sketch(ref):
+            if "chains" not in snapshot:
+                raise CamError(f"The copy of the sketch '{ref['name']}' in this job is from an older version and does "
+                               "not know its open lines: press Update.")
+            chains += snapshot["chains"]
+        return [[segment(seg) for seg in chain["segs"]] for chain in chains]
+
+    def line_band(self, ref, job):
+        """A narrow Region along these lines: the checks compare an engraving with it."""
+        return _ribbon(self.sketch_lines(ref, job), 0.02)
 
     def resolve(self, ref, job=None):
         """What a geometry reference stands for in the present part; CamError(text) when it is
@@ -1572,6 +1773,49 @@ def connected_labels(count, a, b):
     return labels
 
 
+def _prepared_mesh(vertices, triangles):
+    """(V, T) of a body, its faces looking out of the material. The drawing turns every closed shell so that it looks
+    outwards; the one around a hollow has to look into the hollow, or the roof of the hollow would count as a face
+    looking up and nobody would know that the part is thin above it."""
+    V, T = cad._drawing_prepare_mesh(vertices, triangles)
+    edges = np.sort(np.concatenate((T[:, [0, 1]], T[:, [1, 2]], T[:, [2, 0]])), 1)
+    code, own = edges[:, 0] * len(V) + edges[:, 1], np.tile(np.arange(len(T)), 3)
+    order = np.argsort(code, kind="stable")
+    code, own = code[order], own[order]
+    # (like the drawing: where more than two faces meet at an edge two shells touch each other)
+    first, count = np.unique(code, return_index=True, return_counts=True)[1:]
+    pair = first[count == 2]
+    label = connected_labels(len(T), own[pair], own[pair + 1])
+    shells = np.unique(label)
+    if len(shells) == 1:
+        return V, T
+    P = V[T]
+    area = np.linalg.norm(np.cross(P[:, 1] - P[:, 0], P[:, 2] - P[:, 0]), axis=1)
+    members = [np.flatnonzero(label == shell) for shell in shells]
+    low = np.array([P[ids].min((0, 1)) for ids in members])
+    high = np.array([P[ids].max((0, 1)) for ids in members])
+    turned = T.copy()
+    for number, ids in enumerate(members):
+        around = 0
+        for other in np.flatnonzero((low <= low[number]).all(1) & (high >= high[number]).all(1)).tolist():
+            if other != number:                              # (its largest face stands for a shell)
+                around += _winds_around(P[ids[np.argmax(area[ids])]].mean(0), P[members[other]])
+        if around % 2:                                       # (a body inside of a hollow looks outwards again)
+            turned[ids] = T[ids][:, [0, 2, 1]]
+    return V, turned
+
+
+def _winds_around(point, P):
+    """Does a shell of triangles P (n, 3, 3) that looks outwards run around the point? Its faces fill all directions
+    then: the sum of the solid angles they are seen under."""
+    a, b, c = (P[:, k] - point for k in range(3))
+    la, lb, lc = (np.linalg.norm(v, axis=1) for v in (a, b, c))
+    volume = np.einsum("ij,ij->i", a, np.cross(b, c))
+    below = la * lb * lc + np.einsum("ij,ij->i", a, b) * lc + np.einsum("ij,ij->i", b, c) * la + \
+        np.einsum("ij,ij->i", c, a) * lb
+    return float(np.arctan2(volume, below).sum()) > math.pi  # (half of what all directions are, 2 pi here)
+
+
 def _fuse(meshes):
     """One mesh of all bodies: touching bodies become one. When a body is not closed the meshes
     are only put together (sections and heights are right all the same)."""
@@ -1593,8 +1837,8 @@ def _fuse(meshes):
         if joined.status() != m3.Error.NoError or joined.is_empty():
             raise ValueError("boolean failed")
         result = joined.to_mesh64()
-        return cad._drawing_prepare_mesh(np.asarray(result.vert_properties, float)[:, :3],
-                                         np.asarray(result.tri_verts, np.int64).reshape(-1, 3))
+        return _prepared_mesh(np.asarray(result.vert_properties, float)[:, :3],
+                              np.asarray(result.tri_verts, np.int64).reshape(-1, 3))
     except CamError:
         raise
     except Exception as ex:
@@ -1615,19 +1859,71 @@ def _value(data, key, default=0.0):
     return value if math.isfinite(value) else float(default)
 
 
-def cutting_data(op, tool, material, machine):
+def cone_slope(tool):
+    """Radius a cone tool ("vbit") gains per mm of height."""
+    return math.tan(math.radians(min(max(_value(tool, "tip_angle", 90.0), 5.0), 170.0)) / 2.0)
+
+
+def cone_height(tool):
+    """Height of the cone: from the tip to where the tool has its full diameter."""
+    return max(0.0, 0.5 * (_value(tool, "diameter") - _value(tool, "tip_width"))) / cone_slope(tool)
+
+
+def groove_width(tool, depth):
+    """Width at its top of what a tool cuts that goes `depth` deep."""
+    if tool.get("kind") != "vbit":
+        return _value(tool, "diameter")
+    return min(_value(tool, "diameter"), _value(tool, "tip_width") + 2.0 * max(0.0, depth) * cone_slope(tool))
+
+
+def automatic_stepdown(tool):
+    """Depth of one pass when the user gives none."""
+    step = 0.5 * _value(tool, "diameter")
+    if tool.get("kind") == "vbit":
+        step = min(1.5 * cone_slope(tool), 0.5 * step)
+    flute = _value(tool, "flute_length")
+    return min(step, flute) if flute > 0.0 else step
+
+
+def automatic_tip_below(op, tool):
+    """How far the tip goes below a chamfer: 0.3 mm, less when the cone ends before (near a floor the toolpath takes
+    less still)."""
+    height = _value(op, "width", 0.5) / cone_slope(tool)
+    cone = min(cone_height(tool), _value(tool, "flute_length") or math.inf)
+    return round(max(0.0, min(0.3, cone - height - CONE_ROOM)), 3)
+
+
+def cutting_width(op, tool):
+    """Largest width an operation with a cone tool cuts with, as far as its settings tell it: what its speed is reckoned
+    from until the toolpath knows the real one ("width" of generate)."""
+    if op.get("kind") == "chamfer":
+        below = _value(op, "tip_below") or automatic_tip_below(op, tool)
+        return groove_width(tool, _value(op, "width", 0.5) / cone_slope(tool) + below)
+    if op.get("kind") == "engrave":
+        depth = _value(op, "depth", 0.2) if op.get("mode") != "carve" else _value(op, "max_depth")
+        if depth > 0.0:
+            return groove_width(tool, depth)
+    return _value(tool, "diameter")
+
+
+def cutting_data(op, tool, material, machine, width=None):
     """{"speed": rpm, "feed", "plunge", "ramp": mm/min, "notes": [text]} of an operation: its own
     values where they are set, else from the cutting speed and tooth load of the tool in this
-    material, never more than the machine can do. 0 where there is nothing to go by."""
+    material, never more than the machine can do. 0 where there is nothing to go by.
+    width: what a cone tool really cuts with, when its toolpath is known."""
     notes = []
     tool, machine = tool or {}, machine or {}
     data = (tool.get("data") or {}).get(material) or {}
     diameter, flutes = _value(tool, "diameter"), max(1.0, _value(tool, "flutes", 1.0))
-    drill = tool.get("kind") == "drill"
+    drill, cone = tool.get("kind") == "drill", tool.get("kind") == "vbit"
+    if cone:
+        diameter = width or cutting_width(op, tool)
 
     def capped(value, key, what, unit):
         limit = _value(machine, key)
         if limit > 0.0 and value > limit * (1 + 1e-9):
+            if cone and key == "max_speed" and not _value(op, "speed"):
+                return limit                   # (the tip of a cone is never fast enough: nothing to tell)
             notes.append(f"{what} {value:.0f} {unit} reduced to {limit:.0f} {unit} (limit of the machine)")
             return limit
         return value
@@ -1641,7 +1937,10 @@ def cutting_data(op, tool, material, machine):
         if _value(op, "speed") > 0.0:
             notes.append(f"Speed {speed:.0f} rpm is below the slowest speed of the spindle ({slowest:.0f} rpm)")
         else:                                  # the spindle does not turn slower: reckon with what it does
-            if slowest > 1.5 * speed:
+            # (how wide a V-carve gets shows its toolpath: before that nobody can say)
+            guess = cone and width is None and op.get("kind") == "engrave" and op.get("mode") == "carve" and \
+                not _value(op, "max_depth")
+            if slowest > 1.5 * speed and not guess:
                 notes.append(f"The spindle does not turn slower than {slowest:.0f} rpm, this "
                              f"{'drill' if drill else 'tool'} should have {speed:.0f} rpm in {material}: it gets too "
                              f"hot and wears out quickly. Use a smaller {'drill or mill the hole' if drill else 'tool'}")
@@ -1659,12 +1958,26 @@ def cutting_data(op, tool, material, machine):
     angle = math.radians(min(max(_value(tool, "ramp_angle", 3.0), 0.0), 45.0))
     if plunge > 0.0 and angle > 0.0:
         ramp = min(ramp, plunge / math.sin(angle))
+    if cone:
+        ramp = min(feed, plunge / math.cos(math.atan(cone_slope(tool))))
     return {"speed": float(speed), "feed": float(feed), "plunge": float(plunge), "ramp": float(ramp),
             "notes": notes}
 
 
 # ── operations ────────────────────────────────────────────────────────────────
-_OPERATION_NAMES = {"face": "Face", "profile": "Profile", "pocket": "Pocket", "drill": "Drill"}
+_OPERATION_NAMES = {"face": "Face", "profile": "Profile", "pocket": "Pocket", "drill": "Drill",
+                    "chamfer": "Chamfer", "engrave": "Engrave"}
+# the tools an operation can work with, the best one first
+OPERATION_TOOLS = {"face": ("flat",), "profile": ("flat",), "pocket": ("flat",), "drill": ("drill",),
+                   "chamfer": ("vbit",), "engrave": ("vbit", "flat")}
+
+
+def tool_fits(op, tool):
+    """Can an operation (or a kind of operation) work with this tool?"""
+    op = op if isinstance(op, dict) else {"kind": op}
+    if op["kind"] == "engrave" and op.get("mode") == "carve":      # its tip goes straight down
+        return tool.get("kind") == "vbit" and bool(tool.get("centre_cutting", True))
+    return tool.get("kind") in OPERATION_TOOLS[op["kind"]]
 
 
 def _job_tool(job, uid):
@@ -1679,7 +1992,7 @@ def default_operation(kind, job, geometry=()):
     while f"{_OPERATION_NAMES[kind]} {number}" in names:
         number += 1
     geometry = [json.loads(json.dumps(ref, default=cad._json_default)) for ref in geometry]
-    tools = [tool for tool in job.get("tools", ()) if tool.get("kind") == ("drill" if kind == "drill" else "flat")]
+    tools = [tool for tool in job.get("tools", ()) if tool_fits(kind, tool)]
     tools.sort(key=lambda tool: _value(tool, "diameter"))
     tool = None
     if tools and kind == "drill":
@@ -1687,6 +2000,13 @@ def default_operation(kind, job, geometry=()):
         tool = tools[0] if d is None else min(tools, key=lambda t: abs(_value(t, "diameter") - d))
     elif tools and kind == "face":
         tool = tools[-1]
+    elif kind in ("chamfer", "engrave"):
+        # 45 degrees and a blunt tip for an edge; 60 degrees and a tip that goes straight down for letters
+        angle, blunt = (90.0, -1.0) if kind == "chamfer" else (60.0, 1.0)
+        cones = [t for t in tools if t["kind"] == "vbit" and (kind == "chamfer" or t.get("centre_cutting", True))]
+        tool = min(cones or tools, default=None, key=lambda t: (
+            abs(_value(t, "tip_angle", 90.0) - angle), abs(_value(t, "diameter") - 6.0),
+            blunt * _value(t, "tip_width")))
     elif tools:
         holes = [float(ref["d"]) for ref in geometry if ref.get("kind") == "hole"]
         limit = min([6.0] + [0.8 * d for d in holes])
@@ -1707,6 +2027,11 @@ def default_operation(kind, job, geometry=()):
     elif kind == "pocket":
         op.update(pattern="offset", stepover=0.45, finish=0.2, floor_allowance=0.0, stock_to_leave=0.0,
                   direction="climb", entry="helix", bottom="auto", depth=1.0, extra=0.2)
+    elif kind == "chamfer":
+        op.update(width=0.5, tip_below=0.0, direction="climb")
+        op["geometry"] = geometry or [{"kind": "edges"}]
+    elif kind == "engrave":
+        op.update(mode="line", surface="auto", level=0.0, depth=0.2, max_depth=0.0)
     else:
         op.update(cycle="plain", peck=0.0, dwell=0.0, breakthrough=0.5, bottom="auto", depth=1.0)
     return op
@@ -1720,6 +2045,19 @@ def _faces_before(job, op):
             break
         if other.get("kind") == "face" and other.get("enabled", True):
             out.append(other)
+    return out
+
+
+def pockets_before(job, op):
+    """[(pocket operation, its tool)]: the enabled ones before this one, which may have cleared what is above it."""
+    out = []
+    for other in job.get("operations", ()):
+        if other is op or other.get("uid") == op.get("uid"):
+            break
+        if other.get("kind") == "pocket" and other.get("enabled", True):
+            tool = _job_tool(job, other.get("tool"))
+            if tool is not None:
+                out.append((other, tool))
     return out
 
 
@@ -1757,11 +2095,18 @@ def operation_key(job, op):
     data = cutting_data(op, tool, job.get("material"), machine)
     faces = [_value(other, "depth") if other.get("depth") is not None else None
              for other in _faces_before(job, op)] if op.get("top", "auto") in ("auto", "part") else []
-    return _digest([PATH_VERSION, geometry_key(job),
+    # (a chamfer and an engraving begin at the floor of the pocket they stand on: see simplecad_cam_cone._Start)
+    more = []
+    if op.get("kind") in ("chamfer", "engrave"):
+        more += [[operation_key(job, other)] for other, _ in pockets_before(job, op)]
+    if op.get("kind") == "engrave":
+        more.append([[s["name"], s.get("chain_signature")] for s in job.get("sketches", ()) if s["name"] in names])
+    return _digest([PATH_VERSION, geometry_key(job), *more,
                     {k: v for k, v in op.items() if k not in ("uid", "name", "enabled", "moved", "confirmed") and
                      not k.startswith("_")},
                     {k: v for k, v in (tool or {}).items() if k not in ("data",) and not k.startswith("_")},
-                    data, sketches, faces, job.get("material") in METALS, _value(setup, "clearance", 10.0), _value(setup, "retract", 2.0)])
+                    data, sketches, faces, job.get("material") in METALS, _value(setup, "clearance", 10.0),
+                    _value(setup, "retract", 2.0)])
 
 
 class _Log:
@@ -1781,6 +2126,7 @@ class _Builder:
     def __init__(self, retract, cancelled=None):
         self.retract, self.cancelled = float(retract), cancelled
         self.allowed, self.tabs, self.keeps = [], [], []       # see _allow, _tab_place, _keep
+        self.width = None              # largest width a cone tool has cut with, see cutting_width
         self.lines = []                # like allowed: what a contour cut on its line takes of the part
         self.moves, self.start, self.pos = [], None, None
 
@@ -2319,8 +2665,18 @@ def _is_solid(region, bottom, g):
     return bool(_patches(g.region_above(bottom + 1e-3).meet(region.offset(-0.02))))
 
 
-def _to_edges(points, edges):
-    """Distance of every point from the nearest edge of an outline."""
+def _to_edges(points, edges, far=None):
+    """Distance of every point from the nearest edge of an outline. far: what is farther away than this is not looked
+    at, inf when there is nothing nearer (much faster for points in a row beside a long outline)."""
+    if far is not None:
+        out = np.full(len(points), np.inf)
+        low, high = np.minimum(edges[:, :2], edges[:, 2:]) - far, np.maximum(edges[:, :2], edges[:, 2:]) + far
+        for k in range(0, len(points), 128):
+            some = points[k:k + 128]
+            near = (high >= some.min(0)).all(1) & (low <= some.max(0)).all(1)
+            if near.any():
+                out[k:k + 128] = _to_edges(some, edges[near])
+        return out
     p, d = edges[:, :2], edges[:, 2:] - edges[:, :2]
     long, out = np.maximum((d * d).sum(1), 1e-30), np.zeros(len(points))
     step = max(1, int(2e6 // max(len(edges), 1)))
@@ -2375,7 +2731,7 @@ def _allow(b, log, region, bottom, g, sketch, deep=None, tip=None, note=""):
             deep = _region_floor(region.meet(g.region_above(bottom + 1e-3)), g) - max(bottom, float(g.low[2]))
     log.add("warning", "solid", f"cuts {deep:.2f} mm deep into the solid part where the sketch '{sketch}' says so" +
             (" (through the part)" if bottom < g.low[2] + 1e-3 else "") + f", from the side {g.up}.{note}")
-    item = {"region": [[(float(x), float(y)) for x, y in p] for p in region.cs.to_polygons()], "bottom": float(bottom)}
+    item = {"region": region.polygons(), "bottom": float(bottom)}
     if tip is not None:
         item["tip"] = {"c": [float(x) for x in tip[0]], "slope": float(tip[1])}
     b.allowed.append(item)
@@ -2449,6 +2805,7 @@ class _Contour:
 
 def _sketch_label(ref):
     return f"the sketch '{ref.get('name')}'" if ref.get("loop") is None else \
+        f"the text of the sketch '{ref.get('name')}'" if ref["loop"] == TEXT else \
         f"contour {int(ref['loop']) + 1} of the sketch '{ref.get('name')}'"
 
 
@@ -2857,7 +3214,8 @@ def _generate_profile(job, op, g, tool, b, log, stepdown, progress):
         if count <= 0 and side != "inside" and bottom < g.stock_low[2] + 0.05:
             log.add("warning", "loose", "This cut sets the part free and there are no tabs: the part must be held in "
                                         "another way (tape, screws), or it comes loose in the last pass, jams and can "
-                                        "be thrown out.")
+                                        "be thrown out. Put this operation last: whatever is cut after it, a chamfer "
+                                        "or an engraving as well, works on a loose part.")
         if count > 0:
             if bottom > g.low[2] + 1e-3:
                 log.add("info", "tabs", "Tabs are left out where the cut does not go through the part.")
@@ -3742,8 +4100,31 @@ def _generate_drill(job, op, g, tool, b, log, stepdown, progress):
 
 
 # ── toolpaths ─────────────────────────────────────────────────────────────────
+def _name_open_lines(job, op, log):
+    """Says which lines of whole sketches this operation leaves alone because they belong to no closed contour."""
+    if op["kind"] == "drill" or op["kind"] == "engrave" and op.get("mode") != "carve":
+        return                                 # (it takes circles and points only, or the lines as well)
+    for ref in op.get("geometry") or ():
+        sketch = next((s for s in job.get("sketches") or () if s["name"] == ref.get("name")), None)
+        if ref.get("kind") != "sketch" or not whole_sketch(ref) or not sketch or not sketch.get("chains"):
+            continue
+        length = sum(math.dist(p, q) for chain in sketch["chains"] for p, q in zip(chain["pts"], chain["pts"][1:]))
+        log.add("warning", "open", f"{length:.1f} mm of the sketch '{ref['name']}' are left out: these lines lie on no "
+                                   "closed contour. Close them in the sketch, or cut them with Engrave along the lines.")
+
+
+def _generate_chamfer(*args):
+    import simplecad_cam_cone                  # (it needs this module itself)
+    simplecad_cam_cone.generate_chamfer(*args)
+
+
+def _generate_engrave(*args):
+    import simplecad_cam_cone
+    simplecad_cam_cone.generate_engrave(*args)
+
+
 _GENERATORS = {"face": _generate_face, "profile": _generate_profile, "pocket": _generate_pocket,
-               "drill": _generate_drill}
+               "drill": _generate_drill, "chamfer": _generate_chamfer, "engrave": _generate_engrave}
 
 
 def generate(job, op, geometry, progress=None, cancelled=None):
@@ -3754,7 +4135,8 @@ def generate(job, op, geometry, progress=None, cancelled=None):
          "moves": [("rapid", x, y, z) | ("line", x, y, z, feed) | ("arc", x, y, z, cx, cy, ccw, feed) |
                    ("dwell", seconds)], "messages": [(severity, code, text)], "key": operation_key,
          "allowed": [{"region": [[(x, y), ...], ...], "bottom": z, "tip": {"c", "slope"} of a drill}],
-         "tabs": [see _tab_place], "keeps": [see _keep], "lines": [{"region", "bottom"}]}
+         "tabs": [see _tab_place], "keeps": [see _keep], "lines": [{"region", "bottom"}],
+         "width": of a cone tool: the largest width it cuts with; the speed is reckoned from it}
 
     "allowed" is there only when a sketch with a depth of the user goes into the solid part: outlines
     (counter-clockwise, holes clockwise) and the height down to which the tool may cut there. "lines" is
@@ -3795,10 +4177,16 @@ def generate(job, op, geometry, progress=None, cancelled=None):
         d = _value(tool, "diameter")
         if d < 0.01:
             raise CamError("The tool has no diameter.")
-        if op["kind"] != "drill" and tool.get("kind") == "drill":
-            raise CamError("A drill cannot mill sideways: choose an end mill.")
+        if not tool_fits(op, tool):
+            raise CamError("A drill cannot mill sideways: choose an end mill."
+                           if tool.get("kind") == "drill" and op["kind"] not in ("chamfer", "engrave") else {
+                "chamfer": "A chamfer needs a V-bit or a chamfer mill: choose one.",
+                "engrave": "V-carve needs a V-bit or an engraving cutter with a tip that cuts: choose one."
+                           if op.get("mode") == "carve" else "A drill cannot engrave lines: choose a V-bit or an end mill."}.get(
+                    op["kind"], "This operation cannot be made with a V-bit: it would leave slanted walls. Choose "
+                    f"{'a drill' if op['kind'] == 'drill' else 'an end mill'}."))
         flute = _value(tool, "flute_length")
-        stepdown = _value(op, "stepdown") if _value(op, "stepdown") > 0.0 else 0.5 * d
+        stepdown = _value(op, "stepdown") if _value(op, "stepdown") > 0.0 else automatic_stepdown(tool)
         if flute > 0.0 and stepdown > flute + 1e-9:
             if _value(op, "stepdown") > 0.0:
                 log.add("warning", "stepdown", f"The step of {stepdown:g} mm is longer than the flutes: "
@@ -3808,10 +4196,15 @@ def generate(job, op, geometry, progress=None, cancelled=None):
         if not (data["speed"] > 0.0 and data["feed"] > 0.0 and data["plunge"] > 0.0):
             log.add("error", "feed", f"Speed or feed is zero: the tool has no cutting data for {job.get('material')}. "
                                      "Enter speed and feed.")
+        _GENERATORS[op["kind"]](job, op, geometry, tool, b, log, stepdown, report)
+        _name_open_lines(job, op, log)
+        b.lift()
+        if b.width is not None:
+            data = cutting_data(op, tool, job.get("material"), job.get("machine"), b.width)
+            toolpath.update(speed=data["speed"], width=float(b.width), feeds={
+                "cut": data["feed"], "ramp": data["ramp"], "plunge": data["plunge"], "lead": data["feed"]})
         for note in data["notes"]:
             log.add("warning", "limit", note + ".")
-        _GENERATORS[op["kind"]](job, op, geometry, tool, b, log, stepdown, report)
-        b.lift()
     except Cancelled:
         raise
     except CamError as ex:

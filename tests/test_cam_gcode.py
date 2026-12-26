@@ -64,10 +64,17 @@ class Part:
     def section_above(self, z):
         return self.solid.trim_by_plane((0.0, 0.0, 1.0), float(z)).project()
 
-    def top_heights(self, x, y):
+    def resolve(self, ref, job=None):
+        raise ValueError("these jobs have no sketches")
+
+    def ceiling_heights(self, x, y):
+        """highest surface that looks down: the triangles seen from the other side"""
+        return self.top_heights(x, y, self.T[:, ::-1])
+
+    def top_heights(self, x, y, triangles=None):
         x, y = np.asarray(x, float), np.asarray(y, float)
         out = np.full(len(x), -np.inf)
-        for a, b, c in self.V[self.T]:
+        for a, b, c in self.V[self.T if triangles is None else triangles]:
             area = (b[0]-a[0])*(c[1]-a[1]) - (b[1]-a[1])*(c[0]-a[0])
             if area < 1e-9:
                 continue
@@ -1271,9 +1278,9 @@ class Large(Base):
         moves += [("line", a, b, -4.0, "cut") for a, b in zip(x[::-1].tolist(), y[::-1].tolist())]
         moves += [("rapid", *moves[-1][1:3], 2.0)]
         data = dict(pocket(ramp=300.0), start=(float(x[0]), float(y[0]), 2.0), moves=moves)
-        begin = time.time()
+        begin = time.process_time()                          # (other programs on the computer do not count)
         self.assertClean(self.check(data))
-        self.assertLess(time.time() - begin, 40)    # about 10 s on a slow machine
+        self.assertLess(time.process_time() - begin, 40)    # about 10 s on a slow machine
         bad = 150000
         moves[bad] = ("line", moves[bad][1], moves[bad][2], -4.4, "cut")
         found = self.check(data)

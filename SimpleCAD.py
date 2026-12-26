@@ -16,10 +16,11 @@ menu entries are not shown. Like an assembly, a study made with parts of the ope
 the project as a "Thermal N" item of its own (top level) in the Objects explorer: Save stores it
 there, double-click / Edit opens it, Save As writes a .thml file; a study without such an item
 is saved to its file (the first Save asks for it).
-simplecad_cam.py (with simplecad_cam_paths.py, simplecad_cam_gcode.py and simplecad_cam_sim.py) adds the
-CAM window: milling toolpaths of a part, a playback of the job and GRBL G-code. Its jobs are kept in the
-project as "CAM N" items, never in a file of their own; File → Save also takes in what is still unsaved
-in the open CAM window.
+simplecad_cam.py (with simplecad_cam_paths.py, simplecad_cam_cone.py, simplecad_cam_gcode.py and
+simplecad_cam_sim.py) adds the CAM window: toolpaths of a part (milling, drilling, chamfers, engraving
+and V-carving of text), a playback of the job and GRBL G-code. Its jobs are kept in the project as
+"CAM N" items, never in a file of their own; File → Save also takes in what is still unsaved in the
+open CAM window.
 Bearing tool (Technical Drawing Phase 5): inserts a rolling or plain bearing from the built-in
 catalogue (deep-groove 60/62/63, angular-contact 72/73 B, needle HK, plain bushes) as a part
 with its ISO 492 ring tolerances and the recommended shaft / housing seat for the load case.
@@ -154,8 +155,9 @@ Workflow:
     In support-geometry mode the Length and Angle tools only measure (information, in brackets).
      Point–point distances can be direct, horizontal (ΔX) or vertical (ΔY); a horizontal /
      vertical distance of 0 aligns two points exactly.
-    DOF 0 = profile fully constrained (green); Accept needs a closed profile. Text outlines
-    form closed profiles too and can be extruded.
+    DOF 0 = profile fully constrained (green). A solid needs a closed profile; text outlines form
+    closed profiles too and can be extruded. A sketch with open lines can be accepted as long as
+    no extrusion is made from it: the CAM add-on engraves its lines.
      The constraint list shows every constraint (select = highlight, remove, edit value).
      In Select mode dimensions can be dragged to a better position (double-click = edit).
   4. Accept sketch → returns to 3-D view; sketch appears in Objects tree.
@@ -680,7 +682,18 @@ def _apply_dark_theme(app):
     palette.setColor(QPalette.Disabled, QPalette.Text, QColor("#858b95"))
     palette.setColor(QPalette.Disabled, QPalette.ButtonText, QColor("#858b95"))
     app.setPalette(palette)
-    app.setStyleSheet(app.styleSheet() + """
+    # the arrows of the style are images, nearly black: the colours above do not reach them
+    arrow, arrow_off, up, up_off, down, down_off = (
+        QDir.fromNativeSeparators(os.path.join(_LOG_DIR, "icons", name + ".png"))
+        for name in ("combo_arrow", "combo_arrow_off", "spin_up", "spin_up_off", "spin_down", "spin_down_off"))
+    app.setStyleSheet(app.styleSheet() + f"""
+        QComboBox::down-arrow {{ image: url("{arrow}"); width: 14px; height: 14px; }}
+        QComboBox::down-arrow:disabled {{ image: url("{arrow_off}"); }}
+        QAbstractSpinBox::up-arrow {{ image: url("{up}"); width: 9px; height: 9px; }}
+        QAbstractSpinBox::down-arrow {{ image: url("{down}"); width: 9px; height: 9px; }}
+        QAbstractSpinBox::up-arrow:disabled, QAbstractSpinBox::up-arrow:off {{ image: url("{up_off}"); }}
+        QAbstractSpinBox::down-arrow:disabled, QAbstractSpinBox::down-arrow:off {{ image: url("{down_off}"); }}
+    """ + """
         QWidget { color: #e2e5e9; }
         QMainWindow, QDialog, QMenuBar, QMenu, QToolBar, QDockWidget,
         QStatusBar, QFrame, QTabWidget::pane, QScrollArea {
@@ -726,19 +739,11 @@ def _apply_dark_theme(app):
                                                    below Qt's 16777215 limit, or Qt warns */
         }
         QAbstractSpinBox::up-button, QAbstractSpinBox::down-button {
-            subcontrol-origin: border; width: 16px;
+            subcontrol-origin: border; width: 16px; padding: 0; image: none;
             background-color: #2b3038; border-left: 1px solid #3b424d;
         }
         QAbstractSpinBox::up-button { subcontrol-position: top right; }
         QAbstractSpinBox::down-button { subcontrol-position: bottom right; }
-        QAbstractSpinBox::up-arrow {
-            width: 0; height: 0; border-left: 4px solid transparent;
-            border-right: 4px solid transparent; border-bottom: 5px solid #e2e5e9;
-        }
-        QAbstractSpinBox::down-arrow {
-            width: 0; height: 0; border-left: 4px solid transparent;
-            border-right: 4px solid transparent; border-top: 5px solid #e2e5e9;
-        }
         QComboBox::drop-down { border: 0; padding-right: 4px; }
         QComboBox QAbstractItemView {
             background-color: #202329; border: 1px solid #3b424d;
@@ -2209,15 +2214,18 @@ def face_reference_sketch(face, frame):
     """Create fixed face outlines with stable links to their boundary primitives."""
     sk = Sketch("Face", frame=frame)
     origin, u, v, normal = sk.frame
+    cells = {}          # vertex numbers by cells of 1e-6 mm (the outline of a cut text has thousands)
     def vertex(point):
         delta = np.asarray(point, dtype=float) - origin
         xy = (float(delta @ u), float(delta @ v))
-        existing = next((item for item in sk.vertices if math.dist(item.xy(), xy) < 1e-6),
-                        None)
-        if existing is None:
-            existing = Vertex(*xy, locked=True)
-            sk.vertices.append(existing)
-        return existing
+        column, row = math.floor(xy[0]/1e-6), math.floor(xy[1]/1e-6)
+        near = [k for i in (-1, 0, 1) for j in (-1, 0, 1) for k in cells.get((column + i, row + j), ())
+                if math.dist(sk.vertices[k].xy(), xy) < 1e-6]
+        if near:
+            return sk.vertices[min(near)]
+        cells.setdefault((column, row), []).append(len(sk.vertices))
+        sk.vertices.append(Vertex(*xy, locked=True))
+        return sk.vertices[-1]
     for index, primitive in enumerate(face.get("boundary", [])):
         if primitive[0] == "line":
             a, b = vertex(primitive[1]), vertex(primitive[2])
@@ -2916,12 +2924,12 @@ class Sketch:
         if dropped: self.constraints = keep
         return dropped
 
-    def _edge_records(self):
+    def _edge_records(self, without=()):
         recs = [{"kind": "line", "a": s.v0, "b": s.v1, "pts": [s.v0.xy(), s.v1.xy()]}
-                for s in self.segments if not s.construction]
+                for s in self.segments if not s.construction and s not in without]
         recs += [{"kind": "arc", "a": a.v_start, "b": a.v_end, "pts": a.tess(),
                   "center": a.center.xy(), "start": a.v_start.xy(), "end": a.v_end.xy()}
-                 for a in self.arcs if not a.construction]
+                 for a in self.arcs if not a.construction and a not in without]
         return recs
 
     def profile_closed(self):
@@ -2968,7 +2976,8 @@ class Sketch:
         """Closed profile loops as lists of edge records whose pts run along the loop
         (support geometry excluded). Full circles form single-edge loops."""
         loops = []
-        edges = self._edge_records()
+        # a loose line that ends at a corner of a contour must not take the contour apart
+        edges = self._edge_records(() if self.profile_closed() else set(self.open_profile_parts()[0]))
         unused = list(range(len(edges)))
         while unused:
             e0 = edges[unused.pop(0)]
@@ -3789,11 +3798,23 @@ class Sketch:
         an = self.analysis(); return max(0, an["dof_all"] - an["dof"])
 
     def blocking_issues(self):
-        """Issues that prevent accepting the sketch."""
+        """Issues that keep a solid from being made of the sketch, and it from being accepted (but see
+        line_drawing)."""
         return [] if self.profile_closed() else ["Profile not closed"]
 
-    def open_issues(self):
+    def line_drawing(self):
+        """True when lines or arcs lie on no closed contour. Such a sketch can be accepted as long as nothing
+        is extruded from it: the CAM add-on engraves its lines."""
+        return not self.profile_closed() and any(e["a"] is not e["b"] for e in self._edge_records())
+
+    def open_issues(self, made=()):
+        """What the Sketch Status panel lists. made: names of the extrusions made from the sketch."""
         issues = self.blocking_issues()
+        if issues and made:
+            issues = [f"Profile not closed (closed contours are needed for {', '.join(made)})"]
+        elif issues and self.line_drawing():
+            issues = ["Profile not closed (accept still allowed: for Engrave in the CAM window; "
+                      "an extrusion needs closed contours)"]
         dof = self.total_dof()
         if dof > 0:
             issues.append(f"{dof} DOF remaining (accept still allowed)")
@@ -21064,6 +21085,7 @@ class SketchPanel(QFrame):
         super().__init__(parent)
         self.setFrameShape(QFrame.StyledPanel); self.setMaximumWidth(280)
         self._con_sig = None; self._con_ids = []
+        self.solids = []                    # names of the extrusions made from the sketch that is edited
         lay=QVBoxLayout(self); lay.setContentsMargins(6,6,6,6); lay.setSpacing(4)
         lay.addWidget(QLabel("<b>Sketch</b>"))
         self.lbl_plane=QLabel("Plane: —"); lay.addWidget(self.lbl_plane)
@@ -21225,6 +21247,10 @@ class SketchPanel(QFrame):
     def _sep(self):
         f=QFrame(); f.setFrameShape(QFrame.HLine); f.setFrameShadow(QFrame.Sunken); return f
 
+    def may_accept(self, sk):
+        """A sketch with a closed profile, or lines for an engraving when no solid is made from it."""
+        return not sk.blocking_issues() or (sk.line_drawing() and not self.solids)
+
     def refresh(self, sk):
         if not sk: self.btn_accept.setEnabled(False); self.lbl_issues.setText(""); return
         self.lbl_plane.setText(f"Plane: {sk.plane}")
@@ -21232,14 +21258,14 @@ class SketchPanel(QFrame):
         blocking = sk.blocking_issues(); dof = sk.total_dof()
         if blocking:
             self.lbl_issues.setStyleSheet("color:#ff6060;font-size:10px;")
-            self.lbl_issues.setText("\n".join(f"• {i}" for i in sk.open_issues()))
+            self.lbl_issues.setText("\n".join(f"• {i}" for i in sk.open_issues(self.solids)))
         elif dof > 0:
             self.lbl_issues.setStyleSheet("color:#ffc850;font-size:10px;")
             self.lbl_issues.setText("\n".join(f"• {i}" for i in sk.open_issues()))
         else:
             self.lbl_issues.setStyleSheet("color:#60ff80;font-size:10px;")
             self.lbl_issues.setText("✔ Fully constrained (DOF 0)")
-        self.btn_accept.setEnabled(not blocking)
+        self.btn_accept.setEnabled(self.may_accept(sk))
         self._refresh_constraints(sk)
 
     def _refresh_constraints(self, sk):
@@ -21708,6 +21734,10 @@ TEXT_FONT_CHOICES = [
 ]
 
 
+TEXT_EM = 1000                          # size of the letters the outlines are taken from (pixels)
+TEXT_TOL = 0.02                         # how far the outline of a letter may be off its font (mm)
+
+
 def text_contours(text, font_family="Arial", font_size=12.0,
                   bold=False, italic=False, underline=False, align="left"):
     """Text outlines in sketch coordinates (mm), centred vertically around y=0.
@@ -21716,8 +21746,13 @@ def text_contours(text, font_family="Arial", font_size=12.0,
     if not text:
         return []
     family = font_family if font_family in TEXT_FONT_CHOICES else "Arial"
+    # Qt only takes whole pixels as the size, and its curves are up to a quarter of a pixel off: the
+    # letters are made very large, their curves are divided for TEXT_TOL, and then everything is
+    # scaled to the size in mm
+    size = max(0.1, float(font_size))
     font = QFont(family)
-    font.setPixelSize(max(1, int(round(float(font_size)))))
+    font.setPixelSize(TEXT_EM)
+    font.setHintingPreference(QFont.PreferNoHinting)
     font.setBold(bool(bold))
     font.setItalic(bool(italic))
     metrics = QFontMetricsF(font)
@@ -21733,24 +21768,27 @@ def text_contours(text, font_family="Arial", font_size=12.0,
     else:
         shift_x = -rect.left()
     shift_y = -(rect.top() + rect.bottom())/2.0
+    k = size/TEXT_EM
+    fine = 0.25*k/TEXT_TOL
 
     contours = []
-    for poly in path.toSubpathPolygons(QTransform()):
+    for poly in path.toSubpathPolygons(QTransform.fromScale(fine, fine)):
         pts = []
         for q in poly:
-            x = float(q.x()) + shift_x
-            y = -(float(q.y()) + shift_y)
-            pts.append((x, y))
-        if len(pts) > 1:
-            if math.hypot(pts[0][0]-pts[-1][0], pts[0][1]-pts[-1][1]) > 1e-9:
+            p = ((float(q.x())/fine + shift_x)*k, -(float(q.y())/fine + shift_y)*k)
+            if not pts or math.hypot(p[0]-pts[-1][0], p[1]-pts[-1][1]) > 1e-6:
+                pts.append(p)
+        if len(pts) > 2:
+            if math.hypot(pts[0][0]-pts[-1][0], pts[0][1]-pts[-1][1]) > 1e-6:
                 pts.append(pts[0])
+            else:
+                pts[-1] = pts[0]
             contours.append(pts)
 
     if underline:
-        y_ul = metrics.underlinePos()
-        x0, x1 = rect.left() + shift_x, rect.right() + shift_x
-        y = -(float(y_ul) + shift_y)
-        half_thickness = max(0.5, float(font_size)*0.03)
+        x0, x1 = (rect.left() + shift_x)*k, (rect.right() + shift_x)*k
+        y = -(float(metrics.underlinePos()) + shift_y)*k
+        half_thickness = max(0.5, size*0.03)
         contours.append([(x0, y-half_thickness), (x1, y-half_thickness),
                          (x1, y+half_thickness), (x0, y+half_thickness),
                          (x0, y-half_thickness)])
@@ -51906,6 +51944,8 @@ class MainWindow(QMainWindow):
         }
         self.sketch_panel.ed_name.setText(name)
         self.sketch_panel.ed_name.setPlaceholderText(sk.name)
+        self.sketch_panel.solids = [o["name"] for o in self.state["objects"] if o["type"] == "extrusion" and
+                                    self._edit_entry is not None and o.get("parent") is self._edit_entry]
         self.sketch_panel.reset_constraints()
         self.sketch_panel.refresh(sk)
         self.sketch_panel.set_mode(DTOOL_SELECT); self.sketch_panel.set_tool("line")
@@ -52111,7 +52151,7 @@ class MainWindow(QMainWindow):
     # ── accept / cancel ───────────────────────────────────────────────────────
     def _accept_sketch(self):
         sk=self.state.get("active_sketch")
-        if not sk or sk.blocking_issues(): return
+        if not sk or not self.sketch_panel.may_accept(sk): return
         name=self.sketch_panel.ed_name.text().strip() or sk.name; sk.name=name
         if self._edit_entry is not None:             # re-edited existing sketch
             entry=self._edit_entry; old=entry["name"]; entry["name"]=name; entry["sketch"]=sk
@@ -52130,7 +52170,10 @@ class MainWindow(QMainWindow):
         self._rebuild_tree(); self._mark_dirty()
         dof = sk.total_dof()
         state = "fully constrained" if dof == 0 else f"under-constrained, {dof} DOF"
-        self._st(f"Sketch '{name}' accepted ({state}) — select it and click Extrude{note}")
+        use = "select it and click Extrude"
+        if sk.blocking_issues():
+            use = "not closed: its lines can be engraved in the CAM window, an extrusion needs closed contours"
+        self._st(f"Sketch '{name}' accepted ({state}) — {use}{note}")
 
     def _cancel_sketch(self):
         if self._edit_entry is not None and self._edit_backup is not None:
@@ -52816,39 +52859,44 @@ class MainWindow(QMainWindow):
         old_vertices -= still_used
         # compared in the face plane: the face may also have moved along its normal
         n = np.asarray(frame[3], float)
-        flat = lambda p: p - (p @ n)*n
-        P = lambda v: flat(np.asarray(sk.to3d(v.xy()), float))          # old frame
-        Q = lambda v: flat(np.asarray(projected.to3d(v.xy()), float))   # new frame
+        def places(sketch, vertices):
+            points = sketch.to3d_many([v.xy() for v in vertices])
+            return points - (points @ n)[:, None]*n
         radius = lambda e: e.radius if isinstance(e, Circle) else e.radius()
-        new_elements = projected.segments + projected.circles + projected.arcs
+        # each old element against all new ones at once: around a cut text there are thousands
+        lines, curves = projected.segments, projected.circles + projected.arcs
+        starts = places(projected, [e.v0 for e in lines])
+        ends = places(projected, [e.v1 for e in lines])
+        centers = places(projected, [e.center for e in curves])
+        radii = np.array([radius(e) for e in curves], dtype=float)
         element_map = {}
         for old in old_elements:
-            best, best_score = None, None
-            for new in new_elements:
-                if isinstance(old, Segment) != isinstance(new, Segment): continue
-                if isinstance(old, Segment):
-                    a, b = P(old.v0), P(old.v1); d = b - a; L = float(np.linalg.norm(d))
-                    if L < 1e-9: continue
-                    d /= L
-                    c, e = Q(new.v0), Q(new.v1)
-                    off = [float(np.linalg.norm((p - a) - ((p - a) @ d)*d)) for p in (c, e)]
-                    if max(off) > 1e-5: continue                    # not on the same line
-                    t = sorted(((c - a) @ d, (e - a) @ d))
-                    score = min(t[1], L) - max(t[0], 0.0)            # overlap (negative: gap)
-                else:
-                    if float(np.linalg.norm(P(old.center) - Q(new.center))) > 1e-5 or \
-                            abs(radius(old) - radius(new)) > 1e-5:
-                        continue
-                    score = 1.0 if type(old) is type(new) else 0.5
-                if best_score is None or score > best_score:
-                    best, best_score = new, score
-            element_map[old] = best
+            element_map[old] = None
+            if isinstance(old, Segment):
+                a, b = places(sk, (old.v0, old.v1)); d = b - a; L = float(np.linalg.norm(d))
+                if L < 1e-9 or not lines: continue
+                d /= L
+                along = [(points - a) @ d for points in (starts, ends)]
+                off = [np.linalg.norm(points - a - t[:, None]*d, axis=1)
+                       for points, t in zip((starts, ends), along)]
+                fits = np.maximum(*off) <= 1e-5                      # on the same line
+                score = np.minimum(np.maximum(*along), L) - \
+                    np.maximum(np.minimum(*along), 0.0)              # overlap (negative: gap)
+                candidates = lines
+            else:
+                if not curves: continue
+                fits = (np.linalg.norm(centers - places(sk, (old.center,)), axis=1) <= 1e-5) & \
+                    (np.abs(radii - radius(old)) <= 1e-5)
+                score = np.array([1.0 if type(old) is type(new) else 0.5 for new in curves])
+                candidates = curves
+            if fits.any():
+                element_map[old] = candidates[int(np.argmax(np.where(fits, score, -np.inf)))]
         new_vertices = list(projected.vertices)
+        new_places = places(projected, new_vertices)
         vertex_map = {}
         for old in old_vertices:
-            p = P(old)
-            vertex_map[old] = next((n for n in new_vertices
-                                    if float(np.linalg.norm(Q(n) - p)) < 1e-5), None)
+            near = np.linalg.norm(new_places - places(sk, (old,)), axis=1) < 1e-5
+            vertex_map[old] = new_vertices[int(np.argmax(near))] if near.any() else None
 
         # an outline point that no longer exists (a corner rounded by a fillet) stays as a
         # fixed reference point where it was when constraints use it — they keep their meaning
@@ -52891,7 +52939,7 @@ class MainWindow(QMainWindow):
         origin, u, v, _ = (np.asarray(axis, dtype=float) for axis in frame)
         for vertex in sk.vertices:
             if vertex.locked and vertex not in old_vertices:
-                delta = P(vertex) - origin
+                delta = places(sk, (vertex,))[0] - origin
                 vertex.x, vertex.y = float(delta @ u), float(delta @ v)
         sk.points_free = list(sk.points_free) + [p for p in kept_points if p not in sk.points_free]
         sk.segments = [e for e in sk.segments if e not in old_set] + projected.segments
@@ -54215,6 +54263,12 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "No sketch",
                 "Select a sketch or planar surface(s) first.")
             return
+        elif sel["sketch"].blocking_issues():
+            QMessageBox.warning(self, "Profile not closed",
+                f"The profile of '{sel['name']}' is not closed, so no solid can be made from it. Double-click the "
+                "sketch and close it: its open parts are drawn in red.\n\nLines that are only to be engraved can stay "
+                "open (CAM window, Engrave).")
+            return
         else:
             self._ext_surface_faces = None
             self._ext_multi_sketches = None
@@ -55271,8 +55325,6 @@ class MainWindow(QMainWindow):
                     return point - centre
 
                 def direction(element, sketch):
-                    if not isinstance(element, Segment):
-                        return None
                     d = np.subtract(sketch.to3d(element.v1.xy()), sketch.to3d(element.v0.xy()))
                     return d / max(float(np.linalg.norm(d)), 1e-12)
 
@@ -55281,19 +55333,23 @@ class MainWindow(QMainWindow):
                 # position match would mix up the short edges of a resized notch).
                 mine.sort(key=lambda e: e.reference_boundary)
                 theirs = sorted(theirs, key=lambda e: e.reference_boundary)
-                a_pos = [anchor(e, sk, old_c) for e in mine]
-                b_pos = [anchor(e, projected, new_c) for e in theirs]
-                a_dir = [direction(e, sk) for e in mine]
-                b_dir = [direction(e, projected) for e in theirs]
+                a_pos = np.array([anchor(e, sk, old_c) for e in mine])
+                b_pos = np.array([anchor(e, projected, new_c) for e in theirs])
+                straight = kind == "segments"
+                if straight:
+                    a_dir = np.array([direction(e, sk) for e in mine])
+                    b_dir = np.array([direction(e, projected) for e in theirs])
                 n = len(mine); best = None
+                steps = np.arange(n)
+                costs = np.zeros(2*n)
                 for reverse in (False, True):
                     for shift in range(n):
-                        order = [((-i if reverse else i) + shift) % n for i in range(n)]
-                        cost = 0.0
-                        for i, j in enumerate(order):
-                            cost += float(np.linalg.norm(a_pos[i] - b_pos[j]))
-                            if a_dir[i] is not None and abs(float(a_dir[i] @ b_dir[j])) < 0.99:
-                                cost += 1000.0        # edges must keep their direction
+                        order = ((-steps if reverse else steps) + shift) % n
+                        costs[::2] = np.linalg.norm(a_pos - b_pos[order], axis=1)
+                        if straight:                  # edges must keep their direction
+                            turned = np.abs(np.einsum("ij,ij->i", a_dir, b_dir[order])) < 0.99
+                            costs[1::2] = 1000.0*turned
+                        cost = float(np.cumsum(costs)[-1])
                         if best is None or cost < best[0]:
                             best = (cost, order)
                 for i, j in enumerate(best[1]):

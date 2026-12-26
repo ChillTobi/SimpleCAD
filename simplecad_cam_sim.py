@@ -9,6 +9,8 @@ not an add-on of its own).
     away and marks it, see .owner.
   * The time comes from the speeds of run_time(): the shown run time is the length of the playback.
   * comparison() tells where the stock is higher or lower than the part, and what of that is meant to be so.
+  * The strokes of a V-bit are cut as simulate() does it, exactly at every cell; in jobs with one, slopes are
+    compared at their own height (_beside_walls), else a chamfer cut too deep would not be seen.
   * Surface makes the quads for the 3-D view out of the height map, and only those of changed tiles again.
   * Clock is the time part alone: it is there as soon as there are toolpaths, for the slider of the window.
 
@@ -32,6 +34,7 @@ TILE = 32                         # cells along the side of a tile
 KEEP_WORK = 1.5e6                 # cells to cut between two kept states (about 25 ms)
 KEEP_BYTES = 160_000_000          # memory of the kept states
 RUN_WORK = 5000                   # what a run of strokes costs besides its cells
+CONE_WORK = 8                     # cells of a flat tool that take as long as one of a V-bit
 FIT_TOL = gcode.GOUGE_TOL         # stock and part are the same up to this
 FACET = 0.22                      # as far as facets reach into a round hole, see _PartHeights of the G-code part
 RAPID_CUT = 0.01                  # a rapid move that goes less deep only touches
@@ -39,7 +42,7 @@ RAW = -1                          # owner of a cell no tool has cut; a rapid mov
 CRASH = -2
 # what comparison() says about a cell
 GONE, STOCK, FITS, REMAINING, OVERCUT, TAB, ALLOWED, HIDDEN = range(8)
-_LEVEL, _RAMP, _PLUNGE = 0, 1, 2
+_LEVEL, _RAMP, _PLUNGE, _CONE = 0, 1, 2, 3
 _PART, _TAB, _STAYS, _ALLOWED, _HIDDEN = 1, 2, 4, 8, 16           # what a cell is for the comparison
 _BY_ROLE = np.array([HIDDEN if role & _HIDDEN else FITS if role & _PART else TAB if role & _TAB else STOCK
                      for role in range(32)], dtype=np.uint8)
@@ -229,7 +232,7 @@ class Playback(Clock):
         self.geometry = geometry
         self.low, self.high = np.asarray(geometry.stock_low, float), np.asarray(geometry.stock_high, float)
         used = [self.toolpaths[k] for k in np.unique(timeline["ops"]).tolist()]
-        self._set_grid(min(gcode._float(path["tool"].get("diameter")) for path in used), cell)
+        self._set_grid(min(self._width(path) for path in used), cell)
         self._set_strokes(cancelled)
         self._keep_states(cancelled)
         self._roles = None
@@ -237,6 +240,12 @@ class Playback(Clock):
         self._say(100, "Ready to play")
 
     # -- grid and strokes
+    def _width(self, path):
+        """how wide a toolpath cuts: the diameter of its tool, with a V-bit as wide as it is at the top of the stock"""
+        top = float(self.high[2])
+        lowest = min((move[3] for move in path["moves"] if move[0] != "dwell"), default=top)
+        return 2*float(gcode._wide(path["tool"], top - min(lowest, top)))
+
     def _set_grid(self, diameter, cell):
         size = np.maximum(self.high - self.low, 1e-3)
         if cell is None:
@@ -264,8 +273,8 @@ class Playback(Clock):
         self._undo, self._spots = None, {}
 
     def _set_strokes(self, cancelled):
-        """Strokes: straight ways of a tool at one height (or straight down), and from which mm of the program to
-        which. Runs: strokes of one kind that are cut together."""
+        """Strokes: straight ways of a tool at one height (or straight down; a V-bit goes from one height to another),
+        and from which mm of the program to which. Runs: strokes of one kind that are cut together."""
         steps = {op.get("uid"): op for op in self.job.get("operations") or []}
         top, cell = float(self.high[2]), self.cell
         strokes, runs, size, leg = [], [], 0, 0
@@ -273,7 +282,7 @@ class Playback(Clock):
             gcode._stop(cancelled)
             path = self.toolpaths[place]
             tool, radius = path["tool"], gcode._float(path["tool"].get("diameter"))/2
-            drill, cone = tool.get("kind") == "drill", gcode._cone(tool)
+            drill, vbit, cone = tool.get("kind") == "drill", tool.get("kind") == "vbit", gcode._cone(tool)
             limit = gcode._pass_depth(steps.get(path.get("op")), tool)
             most, reach = 1.25*limit + 0.1 if limit > 0 else math.inf, gcode._reach(radius, cell)
             kind, own, a, b = m.pieces(0.005)
@@ -287,7 +296,7 @@ class Playback(Clock):
             kind = np.r_[np.zeros(len(ways), dtype=kind.dtype), kind]
             a, b = np.concatenate((self._points[first], a)), np.concatenate((self._points[first + 1], b))
             s = np.column_stack((np.r_[self._way[leg + ways], s0], np.r_[self._way[leg + ways + 1], s1]))
-            what, keep, edges = gcode._runs(kind, a, b, drill, top)
+            what, keep, edges = gcode._runs(kind, a, b, drill, top, vbit)
             what, a, b, s = what[keep], a[keep], b[keep], s[keep]
             lift = radius*cone
             def add(shape, a, b, z, s, rapid):
@@ -305,6 +314,10 @@ class Playback(Clock):
                 straight = np.hypot(*(q[0, :2] - p[0, :2])) < 1e-6
                 if c in (1, 4) and straight:
                     add(_PLUNGE, p, q, q[:, 2], r, rapid)
+                    continue
+                if vbit:                                          # (from one height to the other)
+                    p, q, first = gcode._straightened(p, q)
+                    add(_CONE, p, q, q[:, 2], np.column_stack((r[first, 0], r[np.r_[first[1:], len(r)] - 1, 1])), rapid)
                     continue
                 if c != 1:
                     joined = gcode._joined(p[:, :2] if c == 2 else p, q[:, :2] if c == 2 else q, 0.5*cell)
@@ -333,6 +346,11 @@ class Playback(Clock):
         d = self._b - self._a
         work = np.hypot(d[:, 0], d[:, 1])*2*radius/cell**2 + 4*(2*radius + np.abs(d[:, 1]))/cell
         work += np.where((shape != _LEVEL) | start, math.pi*radius**2/cell**2, 0.0) + np.where(start, RUN_WORK, 0.0)
+        for number in [n for n, run in enumerate(runs) if run[1] == _CONE]:
+            i, j = self._run_at[number:number + 2].tolist()
+            wide = self._cone_width(number, i, j)
+            work[i:j] = CONE_WORK*(np.hypot(d[i:j, 0], d[i:j, 1])*2*wide + math.pi*wide**2)/cell**2
+            work[i] += RUN_WORK
         self._work = np.r_[0.0, np.cumsum(work)]
 
     # -- cutting
@@ -351,6 +369,29 @@ class Playback(Clock):
         self._touched[tiles] = self._dirty[tiles] = True
         return float((old - z).max()) if gap else 0.0
 
+    def _cone_width(self, number, i, j):
+        """radius a V-bit cuts with along the strokes i .. j of a run"""
+        _, _, place, _, radius, cone = self._runs[number]
+        low = np.minimum(self._z0[i:j], self._z[i:j])
+        return np.minimum(radius, gcode._tip(self.toolpaths[place]["tool"]) + (self.high[2] - low)/cone + 0.01)
+
+    def _cone_strokes(self, number, i, j, part, mark, gap):
+        """_strokes for a V-bit on its way, up, down or level"""
+        _, _, place, _, radius, cone = self._runs[number]
+        a, b = np.column_stack((self._a[i:j], self._z0[i:j])), np.column_stack((self._b[i:j], self._z[i:j]))
+        if part is not None:
+            b = a + (b - a)*part
+        tip, wide, deep = gcode._tip(self.toolpaths[place]["tool"]), self._cone_width(number, i, j), 0.0
+        for some in self._grid.chunks(a, b, wide, 2_000_000):
+            piece, numbers = self._grid.cells(a[some, :2], b[some, :2], wide[some])
+            z = gcode._under_cone(self.x[0] + numbers % self._grid.nx*self.cell,
+                                  self.y[0] + numbers//self._grid.nx*self.cell, a[some][piece], b[some][piece],
+                                  tip, cone, radius).astype(np.float32)
+            self._scratch[numbers] = np.inf                       # of several strokes over a cell the lowest counts
+            np.minimum.at(self._scratch, numbers, z)
+            deep = max(deep, self._lower(numbers, self._scratch[numbers], mark, gap))
+        return deep
+
     def _strokes(self, number, i, j, part=None):
         """cuts the strokes i .. j of a run; part: only so much of this single one"""
         _, shape, place, rapid, radius, cone = self._runs[number]
@@ -368,9 +409,12 @@ class Playback(Clock):
                 dx, dy = self.x[0] + numbers % self._grid.nx*self.cell - b[0, 0], \
                     self.y[0] + numbers//self._grid.nx*self.cell - b[0, 1]
                 size = gcode._float(self.toolpaths[place]["tool"].get("diameter"))/2
-                self._spots[key] = numbers, np.minimum(np.hypot(dx, dy), size)*cone
+                tip = gcode._tip(self.toolpaths[place]["tool"])
+                self._spots[key] = numbers, np.maximum(np.minimum(np.hypot(dx, dy), size) - tip, 0.0)*cone
             numbers, tip = self._spots[key]
             return self._lower(numbers, (z + tip).astype(np.float32), mark, gap)
+        if shape == _CONE:
+            return self._cone_strokes(number, i, j, part, mark, gap)
         if part is not None:
             b = a + (b - a)*part
         if shape == _LEVEL or len(a) == 1:
@@ -606,20 +650,27 @@ class Playback(Clock):
         gcode._stop(cancelled)
         say(80, "Comparing with the part")
         # how deep the tools may go: as deep as the user allows it in the solid part
-        floor, allowed = np.where(part, top, np.float32(-np.inf)), np.zeros((ny, nx), dtype=bool)
+        floor, allowed = np.where(part, top, np.float32(-np.inf)), np.full((ny, nx), np.inf, dtype=np.float32)
         for path in self.toolpaths:
-            own = None if path is None else gcode._lined(self.job, path) or gcode._allowed(self.job, path)
-            for loops, _, _, lowest, tip in own.items if own is not None else ():
-                cells = np.nonzero(self._inside(loops) & part)
+            own = None
+            if path is not None:
+                own = gcode._lined(self.job, path) or gcode._allowed(self.job, path, self.geometry)
+            for (loops, _, _, lowest, tip, highest), drawn in zip(own.items, own.drawn) if own is not None else ():
+                cells = np.nonzero(self._inside(loops) & part & (top <= highest + 0.01))
                 level = np.full(len(cells[0]), lowest)
                 if tip:
                     c = np.asarray(tip["c"], float)
                     level += np.hypot(self.x[cells[1]] - c[0], self.y[cells[0]] - c[1])*gcode._float(tip.get("slope"))
-                allowed[cells] = True
+                if own.topped and path["tool"].get("kind") == "vbit":
+                    level += self._flanks(path, drawn, cells, lowest, highest)
+                allowed[cells] = np.minimum(allowed[cells], level)
                 floor[cells] = np.minimum(floor[cells], level)
         # at a wall a cell belongs to either side: its neighbours have to show the same
-        self._goal = _spread(goal, 1, np.maximum)
-        self._floor = _spread(floor, max(1, round(FACET/self.cell)), np.minimum)
+        facet = max(1, round(FACET/self.cell))
+        if any(path is not None and path["tool"].get("kind") == "vbit" for path in self.toolpaths):
+            self._goal, self._floor = -_beside_walls(-goal, 1), _beside_walls(floor, facet)
+        else:
+            self._goal, self._floor = _spread(goal, 1, np.maximum), _spread(floor, facet, np.minimum)
         # material that this side of the part does not show: under faces that look down
         V, T = np.asarray(self.geometry.V, float).reshape(-1, 3), np.asarray(self.geometry.T, np.int64).reshape(-1, 3)
         P = V[T]
@@ -627,10 +678,27 @@ class Playback(Clock):
         down = (d[:, 0]*e[:, 1] - d[:, 1]*e[:, 0] < -1e-9) & (P[:, :, 2].max(1) > bottom + tol)
         hidden = self._inside(P[down][:, :, :2], turned=True) & part
         roles = np.zeros((ny, nx), dtype=np.uint8)
-        for bit, cells in ((_PART, part), (_TAB, tabs), (_STAYS, stock), (_ALLOWED, allowed), (_HIDDEN, hidden)):
+        for bit, cells in ((_PART, part), (_TAB, tabs), (_STAYS, stock), (_ALLOWED, allowed < np.inf), (_HIDDEN, hidden)):
             roles[cells] |= bit
-        self._roles, self._bottom = roles, bottom
+        self._roles, self._bottom, self._allowed = roles, bottom, allowed
         say(100, "Compared with the part")
+
+    def _flanks(self, path, loops, cells, lowest, highest):
+        """How much higher than its deepest place the cut of a V-bit has to end at the cells: it has the flanks of the
+        cone, down from the outline of a groove (loops), or from that side of the strip of a chamfer that lies in the
+        part. So a cut that is too deep shows also where the user wants one."""
+        a, b = np.concatenate(loops), np.concatenate([np.roll(p, -1, 0) for p in loops])
+        cone = gcode._cone(path["tool"])
+        width = (highest - lowest)/cone
+        if path.get("kind") == "chamfer":
+            inner = self.geometry.section_above(highest - 1e-3).offset(-0.9*width).to_polygons()
+            if not inner:
+                return 0.0
+            c, d = np.concatenate(inner), np.concatenate([np.roll(p, -1, 0) for p in inner])
+            use = gcode._inside(a, c, d) & gcode._inside(b, c, d)
+            a, b = a[use], b[use]
+        points = np.column_stack((self.x[cells[1]], self.y[cells[0]]))
+        return cone*gcode._depths(points, a, b, np.zeros(len(a)), width)
 
     def _cleared(self, part, low):
         """cells the cuts along contours and the pockets of the user are there to clear, down to the table: the way of
@@ -717,6 +785,14 @@ class Playback(Clock):
             i = j
         return np.cumsum(steps.reshape(ny, nx + 1), axis=1)[:, :nx] > 0.5
 
+    def cut_as_allowed(self, rows=slice(None), columns=slice(None)):
+        """cells [rows, columns] where the user lets a tool cut as deep into the solid part as it is cut now. One that
+        is deeper lies at a wall of the part and shows what is beside it."""
+        self.prepare_comparison()
+        at = rows, columns
+        z = self.heights[at]
+        return (z < self._goal[at] - FIT_TOL) & (z >= self._allowed[at] - FIT_TOL)
+
     def comparison(self, rows=slice(None), columns=slice(None)):
         """(what, difference) of the cells [rows, columns], all by default. what (uint8):
 
@@ -734,7 +810,7 @@ class Playback(Clock):
         difference = np.maximum(z - goal, 0.0) + np.minimum(z - self._floor[at], 0.0)
         difference[(roles & _STAYS) > 0] = 0.0
         what = _BY_ROLE[roles]
-        what[(z < goal - FIT_TOL) & ((roles & _ALLOWED) > 0)] = ALLOWED
+        what[self.cut_as_allowed(rows, columns)] = ALLOWED
         what[(what == TAB) & (z <= self._bottom + FIT_TOL)] = STOCK
         what[(roles == 0) & (z > self._bottom + FIT_TOL)] = FITS     # (the wall of the part goes through the cell)
         what[z <= self.low[2] + 1e-3] = GONE
@@ -763,6 +839,23 @@ def _spread(values, cells, pick):
     return values
 
 
+def _beside_walls(values, cells):
+    """_spread(.., np.minimum) for walls only: on a slope a cell keeps its own height, so that a chamfer that is cut
+    too deep shows. A step down to one side counts as far as the other side does not rise as much."""
+    for axis in (0, 1):
+        values = np.moveaxis(values, axis, 0)
+        out = values.copy()
+        for k in range(1, min(cells, len(values) - 1) + 1):
+            one = np.concatenate((np.repeat(values[:1], k, 0), values[:-k]))
+            two = np.concatenate((values[k:], np.repeat(values[-1:], k, 0)))
+            with np.errstate(invalid="ignore"):
+                rise = np.maximum(one, two) - values
+            rise[~(np.isfinite(rise) & (rise > 0))] = 0
+            np.minimum(out, np.minimum(one, two) + rise, out=out)
+        values = np.moveaxis(out, 0, axis)
+    return values
+
+
 def _shade(x, y, z):
     """level of brightness of a surface with this normal (not zero)"""
     lit = 0.5 + 0.5*(x*_LIGHT[0] + y*_LIGHT[1] + z*_LIGHT[2])/np.sqrt(x*x + y*y + z*z)
@@ -787,6 +880,10 @@ class Surface:
         self._x, self._y = play.low[0] + np.arange(nx + 1)*play.cell, play.low[1] + np.arange(ny + 1)*play.cell
         self._x[-1], self._y[-1] = play.high[:2]
         self._low, self._high = np.float32(play.low[2]), np.float32(play.high[2])
+        # steps from cell to cell up to this are a slope, higher ones walls: the flanks of a V-bit are slopes
+        steep = max((gcode._cone(path["tool"]) for path in play.toolpaths
+                     if path is not None and path["tool"].get("kind") == "vbit"), default=0.0)
+        self._slope = min(max(1.2, 1.32*steep), 5.0)*play.cell
         shape = rows*TILE + 2*h, columns*TILE + 2*h
         self._z, self._class = np.full(shape, self._low, dtype=np.float32), np.zeros(shape, dtype=np.uint8)
         self._start, self._room, self._count = (np.zeros(rows*columns, dtype=np.int64) for _ in range(3))
@@ -820,6 +917,7 @@ class Surface:
         if self.kind == COMPARED:
             what, difference = play.comparison(rows, columns)
             kind = _CLASS_OF[what]
+            kind[(what == GONE) & play.cut_as_allowed(rows, columns)] = _CLASS_OF[ALLOWED]     # (for the walls around)
             for value, first, limits, sign in ((REMAINING, FIRST_MORE, MORE, 1), (OVERCUT, FIRST_LESS, LESS, -1)):
                 cells = np.nonzero(what == value)
                 if len(cells[0]):
@@ -931,7 +1029,7 @@ class Surface:
         """brightness of the tops of tiles and one cell around them, None: all are flat. Small steps from cell to cell
         are a slope (ramps, the cone of a drill), large ones are walls."""
         h, some = _HALO, slice(_HALO - 2, _HALO + TILE + 2)
-        z, small = z[:, some, some], 1.2*self.play.cell
+        z, small = z[:, some, some], self._slope
         slopes, any_slope = [], False
         for axis in (2, 1):
             step = np.diff(z, axis=axis)
@@ -965,6 +1063,9 @@ class Surface:
         kinds = kind[t, h - 1 + e, h + k], kind[t, h + e, h + k]
         foot, head = np.where(up, kinds[1], kinds[0]), np.where(up, kinds[0], kinds[1])
         kinds = np.where(self._by_foot[foot], foot, head)
+        if self.kind == COMPARED:
+            # below a chamfer the user wants there is the wall of the part, unless the part was cut away before it too
+            kinds[(kinds == _CLASS_OF[ALLOWED]) & (foot != _CLASS_OF[ALLOWED])] = _CLASS_OF[FITS]
         # the light comes from the direction the steps around have in common: round walls look round
         o = h - _BLUR
         e0, e1, k0 = o - 1 + e, o + e, o + k
@@ -973,7 +1074,7 @@ class Surface:
         plain = np.abs(fall) + np.abs(aside) < 0.08*(high - low)   # (a thin wall: both sides are equally low)
         fall[plain], aside[plain] = np.where(up, 1, -1)[plain], 0
         levels = _shade(*((fall, aside) if across else (aside, fall)), np.float32(0))
-        slope = (high - low <= 1.2*self.play.cell) & (low > self._low)
+        slope = (high - low <= self._slope) & (low > self._low)
         if slope.any():
             of = t[slope], np.where(up, 0, 1)[slope] + e[slope], 1 + k[slope]
             levels[slope] = _FLAT if level is None else level[of]

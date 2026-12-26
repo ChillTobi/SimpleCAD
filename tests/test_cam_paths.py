@@ -32,6 +32,7 @@ except ImportError:
     stub.get_package_dir = lambda: "."
     sys.modules["qt_modern_style"] = stub
 
+from PyQt5.QtWidgets import QApplication  # noqa: E402
 import SimpleCAD as cad                  # noqa: E402
 import simplecad_cam_gcode as gcode      # noqa: E402
 import simplecad_cam_paths as paths      # noqa: E402
@@ -2385,6 +2386,193 @@ class Random(Base):
 
 
 # ── everything else ───────────────────────────────────────────────────────────
+class Cones(Base):
+    """What cone tools and engravings need of this module; their toolpaths are in test_cam_cone_paths.py."""
+
+    @staticmethod
+    def cone(angle=90.0, d=12.0, tip=0.2, **more):
+        return flat_tool(d, **{**dict(uid=f"v{angle:g}", kind="vbit", tip_angle=angle, tip_width=tip, flute_length=5.0,
+                                      data={"Aluminium": {"vc": 120.0, "fz": 0.03}}), **more})
+
+    def test_shape_of_a_cone(self):
+        """90 degrees: 1 mm wider on both sides per mm; 60 degrees: tan 30 = 0.57735"""
+        self.assertAlmostEqual(paths.cone_slope(self.cone()), 1.0, places=9)
+        self.assertAlmostEqual(paths.cone_height(self.cone()), 5.9, places=9)
+        self.assertAlmostEqual(paths.cone_height(self.cone(60, 6, 0.1)), 2.95 / math.tan(math.radians(30)), places=9)
+        for deep, wide in ((-1.0, 0.2), (0.0, 0.2), (1.3, 2.8), (5.9, 12.0), (8.0, 12.0)):
+            self.assertAlmostEqual(paths.groove_width(self.cone(), deep), wide, places=9)
+        self.assertEqual(paths.groove_width(flat_tool(3), 0.1), 3.0)
+
+    def test_depth_of_a_pass(self):
+        """half the diameter, for a cone 1.5 mm at 90 degrees and at most a quarter of it; never more than the flutes"""
+        for tool, step in ((flat_tool(6), 3.0), (flat_tool(6, flute_length=2.0), 2.0), (self.cone(), 1.5),
+                           (self.cone(60, 6, 0.1), 1.5 * math.tan(math.radians(30))), (self.cone(90, 3, 0.1), 0.75),
+                           (self.cone(flute_length=0.4), 0.4)):
+            self.assertAlmostEqual(paths.automatic_stepdown(tool), step, places=9)
+
+    def test_width_and_speed(self):
+        """chamfer 1 mm at 90 degrees, tip 0.3 below it: 0.2 + 2 * 1.3 = 2.8 mm wide"""
+        chamfer = {"kind": "chamfer", "width": 1.0, "tip_below": 0.0}
+        self.assertAlmostEqual(paths.automatic_tip_below(chamfer, self.cone()), 0.3, places=9)
+        self.assertAlmostEqual(paths.automatic_tip_below(chamfer, self.cone(90, 2.4, 0.2)), 0.1 - 0.02, places=9)
+        self.assertEqual(paths.automatic_tip_below(chamfer, self.cone(90, 2.0, 0.2)), 0.0)
+        line, carve = ({"kind": "engrave", "mode": mode, "depth": 0.5, "max_depth": 1.0} for mode in ("line", "carve"))
+        for op, wide in ((chamfer, 2.8), (dict(chamfer, tip_below=1.0), 4.2), (line, 1.2), (carve, 2.2),
+                         (dict(carve, max_depth=0.0), 12.0)):
+            self.assertAlmostEqual(paths.cutting_width(op, self.cone()), wide, places=9)
+            data = paths.cutting_data(op, self.cone(), "Aluminium", None)
+            self.assertAlmostEqual(data["speed"], 120000 / (math.pi * wide), places=6)
+        data = paths.cutting_data(line, self.cone(), "Aluminium", None, 6.0)       # (its path knows it better)
+        self.assertAlmostEqual(data["speed"], 120000 / (math.pi * 6), places=6)
+        self.assertLessEqual(data["ramp"], data["feed"])
+        # the tip of a cone is never fast enough: that the spindle has a limit is no news, but a speed of the user is
+        self.assertFalse([note for note in paths.cutting_data(line, self.cone(), "Aluminium", MACHINE)["notes"]
+                          if note.startswith("Speed")])
+        self.assertTrue([note for note in paths.cutting_data(dict(line, speed=30000.0), self.cone(), "Aluminium",
+                                                             MACHINE)["notes"] if note.startswith("Speed 30000")])
+
+    def test_which_tool_fits(self):
+        blunt, sharp, mill, drill = self.cone(centre_cutting=False), self.cone(), flat_tool(6), drill_tool(5)
+        for op, fitting in (({"kind": "chamfer"}, (blunt, sharp)), ("engrave", (blunt, sharp, mill)), ("face", (mill,)),
+                            ({"kind": "engrave", "mode": "carve"}, (sharp,)), ("pocket", (mill,)), ("drill", (drill,))):
+            for tool in (blunt, sharp, mill, drill):
+                self.assertEqual(paths.tool_fits(op, tool), any(tool is one for one in fitting), (op, tool["name"]))
+        job = make_job([prism(0, 10, ("rect", 0, 0, 30, 20))], [mill, blunt, drill],
+                       sketches=[("S", sketch(("circle", 9, 9, 4)))])
+        geometry = paths.PartGeometry(job)
+        for kind, uid, more, said in (("pocket", blunt["uid"], {}, "cannot be made with a V-bit"),
+                                      ("chamfer", mill["uid"], {}, "A chamfer needs a V-bit"),
+                                      ("chamfer", drill["uid"], {}, "A chamfer needs a V-bit"),
+                                      ("pocket", drill["uid"], {}, "A drill cannot mill sideways"),
+                                      ("engrave", drill["uid"], {"mode": "line"}, "A drill cannot engrave lines"),
+                                      ("engrave", drill["uid"], {"mode": "carve"}, "V-carve needs a V-bit"),
+                                      ("engrave", mill["uid"], {"mode": "carve"}, "V-carve needs a V-bit")):
+            op = operation(job, kind, [{"kind": "sketch", "name": "S", "loop": None}], tool=uid, **more)
+            path = paths.generate(job, op, geometry)
+            self.assertEqual(path["moves"], [])
+            self.assertTrue(any(severity == "error" and said in text for severity, _, text in path["messages"]), kind)
+
+    def test_open_lines_of_a_sketch(self):
+        """a rectangle, and a cross of four lines that meet in one point: two runs straight through it"""
+        sk = sketch(("rect", 0, 0, 10, 10))
+        middle, ends = cad.Vertex(30, 30), [cad.Vertex(*p) for p in ((20, 30), (30, 20), (40, 30), (30, 40))]
+        sk.vertices += [middle, *ends]
+        sk.segments += [cad.Segment(middle, end) for end in ends]
+        chains = paths.sketch_chains(sk)
+        self.assertEqual(sorted(tuple(sorted((c["segs"][0]["a"], c["segs"][-1]["b"]))) for c in chains),
+                         [((20.0, 30.0), (40.0, 30.0)), ((30.0, 20.0), (30.0, 40.0))])
+        self.assertFalse(any(c["closed"] for c in chains))
+        # what an older version compares stays the same without them, the signature of the lines does not
+        plain = paths.sketch_snapshot({"name": "S", "sketch": sketch(("rect", 0, 0, 10, 10))})
+        crossed = paths.sketch_snapshot({"name": "S", "sketch": sk})
+        self.assertEqual(plain["signature"][1], crossed["signature"][1])
+        self.assertNotEqual(plain["chain_signature"], crossed["chain_signature"])
+
+    def test_damaged_open_lines(self):
+        sk = sketch(("rect", 0, 0, 10, 10))
+        sk.vertices += [cad.Vertex(20, 0), cad.Vertex(30, 0), cad.Vertex(30, 9)]
+        sk.segments += [cad.Segment(sk.vertices[-3], sk.vertices[-2]), cad.Segment(sk.vertices[-2], sk.vertices[-1])]
+        good = json.loads(json.dumps(paths.sketch_snapshot({"name": "S", "sketch": sk})))
+        self.assertEqual(paths.snapshot_damage(good), "")
+        for change in (lambda bad: bad["chains"][0]["segs"][0]["a"].__setitem__(0, 19.0), lambda bad: bad["chains"].pop(),
+                       lambda bad: bad.update(text_loops=[0]), lambda bad: bad.pop("chain_signature")):
+            bad = copy.deepcopy(good)
+            change(bad)
+            self.assertEqual(paths.snapshot_damage(bad), "its open lines are not those that were stored")
+        old = {key: value for key, value in good.items() if key not in ("chains", "text_loops", "chain_signature")}
+        self.assertEqual(paths.snapshot_damage(old), "")                     # (written by the version before)
+
+    def test_the_letters_of_a_sketch(self):
+        app = QApplication.instance() or QApplication([])                    # (fonts need it)
+        self.addCleanup(lambda: app)
+        sk = sketch(("rect", 0, 0, 100, 40))
+        sk.add_text_label((50.0, 20.0), "O", {"font_family": "Arial", "font_size": 20.0})
+        copied = paths.sketch_snapshot({"name": "S", "sketch": sk})
+        letters = paths.loop_numbers(copied, paths.TEXT)
+        self.assertEqual(len(letters), 2)
+        self.assertTrue(all(abs(copied["loops"][k]["area"]) < 1000 for k in letters))
+        self.assertEqual(paths.loop_numbers(copied, None), [0, 1, 2])
+        self.assertEqual(paths.loop_numbers(copied, 2), [2])
+        self.assertIsNone(paths.loop_numbers(copied, 3))
+        plain = paths.sketch_snapshot({"name": "S", "sketch": sketch(("circle", 0, 0, 3))})
+        self.assertIsNone(paths.loop_numbers(plain, paths.TEXT))
+
+    def test_ceiling(self):
+        """underside above each place: a plate of 10 mm with a hollow up to 7, and nothing beside it"""
+        part = cut(prism(0, 10, ("rect", 0, 0, 60, 40)), prism(-1, 7, ("rect", 20, 10, 40, 30)))
+        g = paths.PartGeometry(make_job([part], []))
+        ceiling = g.ceiling_heights(np.array([5.0, 30.0, 80.0]), np.array([5.0, 20.0, 20.0]))
+        self.assertAlmostEqual(ceiling[1], 7.0, places=6)
+        self.assertLess(ceiling[0], 1e-6)
+        self.assertFalse(np.isfinite(ceiling[2]) and ceiling[2] > 0)
+
+    def test_what_a_key_depends_on(self):
+        """a Pocket before an engraving clears what is above it; an open line counts for an engraving alone"""
+        sk = sketch(("rect", 5, 5, 25, 15))
+        job = make_job([prism(0, 10, ("rect", 0, 0, 30, 20))], [flat_tool(3), self.cone()], sketches=[("S", sk)])
+        refs = [{"kind": "sketch", "name": "S", "loop": None}]
+        pocket, engrave = operation(job, "pocket", refs), operation(job, "engrave", refs)
+        profile = operation(job, "profile", refs)
+
+        def keys():
+            return [paths.operation_key(job, op) for op in (engrave, profile)]
+
+        first = keys()
+        pocket["stock_to_leave"] = 0.5
+        second = keys()
+        self.assertNotEqual(first[0], second[0])
+        self.assertEqual(first[1], second[1])
+        sk.vertices += [cad.Vertex(1, 1), cad.Vertex(1, 9)]
+        sk.segments.append(cad.Segment(*sk.vertices[-2:]))
+        job["sketches"] = [paths.sketch_snapshot({"name": "S", "sketch": sk})]
+        third = keys()
+        self.assertNotEqual(second[0], third[0])
+        self.assertEqual(second[1], third[1])
+
+
+class Fast(Base):
+    """Short cuts give what the plain way gives."""
+
+    def setUp(self):
+        self.rng = np.random.default_rng(4)
+        turns = np.linspace(0, 2 * math.pi, 700)[:-1]
+        self.star = paths._cross_section([np.column_stack(((20 + 4 * np.sin(9 * turns)) * np.cos(turns),
+                                                           (20 + 4 * np.sin(9 * turns)) * np.sin(turns)))])
+        self.region = paths.Region(self.star).minus(paths.Region.from_circles([(0.0, 0.0, 8.0)]))
+        self.points = self.rng.uniform(-28, 28, (3000, 2))
+
+    def test_inside(self):
+        """against the angles its outlines are seen under"""
+        found, total = self.region.contains(self.points), np.zeros(len(self.points))
+        for loop in self.region.polygons():
+            P = np.asarray(loop)[None] - self.points[:, None]
+            Q = np.roll(P, -1, 1)
+            total += np.arctan2(P[:, :, 0] * Q[:, :, 1] - P[:, :, 1] * Q[:, :, 0], (P * Q).sum(2)).sum(1)
+        self.assertTrue((found == (np.abs(total) > math.pi)).all())
+        self.assertTrue(200 < found.sum() < 2800)
+
+    def test_distance_with_a_limit(self):
+        plain = paths._to_edges(self.points, self.region.edges)
+        for far in (0.05, 1.0, 100.0):
+            near = paths._to_edges(self.points, self.region.edges, far)
+            self.assertTrue((near[plain <= far] == plain[plain <= far]).all(), far)
+            self.assertTrue((near[plain > far] > far).all(), far)
+
+    def test_offset_of_the_polygons_alone(self):
+        for distance in (-0.7, 0.4, 3.0):
+            exact, quick = self.region.offset(distance), self.region.offset(distance, exact=False)
+            both = quick.minus(exact).area + exact.minus(quick).area
+            length = float(np.hypot(*(exact.edges[:, 2:] - exact.edges[:, :2]).T).sum())
+            self.assertLess(both, 3 * paths.CHORD * length, distance)
+
+    def test_union(self):
+        parts = [paths.Region.from_circles([(float(x), float(y), 6.0)]) for x, y in self.rng.uniform(-20, 20, (12, 2))]
+        plain = np.any([part.contains(self.points) for part in parts], axis=0)
+        together = paths.Region.union(parts)
+        self.assertGreaterEqual(float((together.contains(self.points) == plain).mean()), 0.999)
+        self.assertTrue(paths.Region.union([]).empty)
+
+
 class General(Base):
     def test_errors_never_raise(self):
         job = make_job([prism(0, 10, PLATE)], [flat_tool(6), drill_tool(5)])

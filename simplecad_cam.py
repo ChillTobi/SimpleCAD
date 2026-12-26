@@ -8,16 +8,16 @@ upright. There you
 * import a part of the open project (it keeps its source: "outdated" after a change, Update reads
   it again) or a STEP / STL / OBJ file,
 * set the stock, the side of the part that looks to the spindle and the work origin (G54 …),
-* add operations: Face, Profile (with holding tabs), Pocket (with islands) and Drill, on faces,
-  holes and sketches,
+* add operations: Face, Profile (with holding tabs), Pocket (with islands), Drill, Chamfer (also to
+  deburr) and Engrave (along lines, or letters as a V-carve), on faces, holes, edges and sketches,
 * choose tools and the machine from a library of your own (a job keeps a copy of what it uses),
 * calculate the toolpaths, look at them move by move, play the job and watch the stock being cut, and
 * export G-code for GRBL. The output is interpreted again and checked: rapid moves through the
   stock, gouges, the travel of the machine … Errors block the export, warnings need a yes.
 
-The toolpaths come from simplecad_cam_paths.py, G-code and checks from simplecad_cam_gcode.py, the
-stock at any time of the job from simplecad_cam_sim.py. Toolpaths are never saved: a job is calculated
-again after it was opened.
+The toolpaths come from simplecad_cam_paths.py, those of cone tools from simplecad_cam_cone.py, G-code
+and checks from simplecad_cam_gcode.py, the stock at any time of the job from simplecad_cam_sim.py.
+Toolpaths are never saved: a job is calculated again after it was opened.
 
 Units: mm, mm/min, rpm, everywhere.
 """
@@ -42,7 +42,7 @@ from PyQt5.QtWidgets import (
     QStackedWidget, QTabWidget, QTextEdit, QLineEdit, QSlider, QAbstractSpinBox, QTableWidget,
     QTableWidgetItem, QHeaderView, QActionGroup, QStyle, QStyleOptionSlider)
 from PyQt5.QtCore import Qt, QObject, QThread, pyqtSignal, QSize, QPoint, QPointF, QRectF, QEvent, QTimer
-from PyQt5.QtGui import (QIcon, QKeySequence, QFont, QCursor, QColor, QPainter, QPen, QPixmap,
+from PyQt5.QtGui import (QIcon, QKeySequence, QFont, QFontMetrics, QCursor, QColor, QPainter, QPen, QPixmap,
                          QPolygonF, QBrush, QTextCursor, QTextFormat, QPainterPath)
 
 import SimpleCAD as cad        # the running application (SimpleCAD.load_addon registers it)
@@ -51,24 +51,32 @@ import simplecad_cam_gcode as gcode
 import simplecad_cam_sim as sim
 
 ADDON_TITLE = "CAM"
-ADDON_VERSION = "1.0"          # add-on release, shown in SimpleCAD's Help → About
-JOB_VERSION = 1
+ADDON_VERSION = "1.1"          # add-on release, shown in SimpleCAD's Help → About
+JOB_VERSION = 2                # 2: chamfers, engravings and cone tools; a job without them is saved as 1
 
 MATERIALS = ("Aluminium", "Steel", "Brass", "Hardwood", "Softwood", "Plywood", "MDF", "Acrylic",
              "POM", "FR-4")
-KIND_TITLES = {"face": "Face", "profile": "Profile", "pocket": "Pocket", "drill": "Drill"}
+KIND_TITLES = {"face": "Face", "profile": "Profile", "pocket": "Pocket", "drill": "Drill",
+               "chamfer": "Chamfer", "engrave": "Engrave"}
 OPERATION_KINDS = tuple(KIND_TITLES)
+NEW_KINDS = ("chamfer", "engrave")                 # not known to version 1 of a job
+# what an operation can be made on, and the kind of tool in plain words
+OPERATION_REFS = {"face": (), "profile": ("face", "hole", "sketch", "outline"), "pocket": ("face", "hole", "sketch"),
+                  "drill": ("hole", "sketch"), "chamfer": ("face", "hole", "sketch", "outline", "edges"),
+                  "engrave": ("sketch",)}
+TOOL_KINDS = {"flat": "End mill, flat", "drill": "Drill", "vbit": "V-bit, chamfer mill, engraver"}
 UP_SIDES = ("+Z", "-Z", "+X", "-X", "+Y", "-Y")
 WORK_OFFSETS = ("G54", "G55", "G56", "G57", "G58", "G59")
 # never changed in place, so snapshots share them and compare them by identity
 _BODY_SHARED = ("vertices", "triangles", "faces")
-_SKETCH_SHARED = ("frame", "loops", "points")
+_SKETCH_SHARED = ("frame", "loops", "points", "chains")
 
 
 # ── tools, machines and cutting data ──────────────────────────────────────────
-# tool = {"uid", "number", "name", "kind": "flat" | "drill", "diameter", "flutes", "flute_length",
-#         "length" (stick-out from the holder), "tip_angle" (drill), "centre_cutting", "ramp_angle"
-#         (flat), "data": {material: {"vc": m/min, "fz": mm per tooth}}}
+# tool = {"uid", "number", "name", "kind": "flat" | "drill" | "vbit", "diameter", "flutes", "flute_length",
+#         "length" (stick-out from the holder), "tip_angle" (drill, vbit: the full one), "tip_width"
+#         (vbit: the flat at the tip), "centre_cutting", "ramp_angle" (flat, vbit),
+#         "data": {material: {"vc": m/min, "fz": mm per tooth}}}
 # machine = {"uid", "name", "travel" [x, y, z] mm, "max_speed", "min_speed" rpm, "max_feed",
 #            "max_plunge", "rapid", "rapid_z" mm/min, "acceleration" mm/s², "spinup" s}
 LIBRARY_FILE = "cam_library.json"
@@ -96,9 +104,21 @@ _DRILL_SIZES = {1.0: (12, 18), 1.5: (18, 24), 2.0: (24, 30), 2.5: (30, 36), 3.0:
                 3.3: (36, 43), 3.5: (39, 46), 4.0: (43, 50), 4.2: (43, 50), 4.5: (47, 54),
                 5.0: (52, 60), 5.5: (57, 65), 6.0: (57, 65), 6.5: (63, 71), 6.8: (69, 77),
                 7.0: (69, 77), 8.0: (75, 84), 8.5: (75, 84), 9.0: (81, 90), 10.0: (87, 96)}
+# (angle, diameter, width of the tip, flutes, stick-out, does the tip cut) of the cone tools
+_CONE_SIZES = ((60.0, 6.0, 0.1, 2, 20.0, True), (90.0, 6.0, 0.1, 2, 20.0, True), (90.0, 12.0, 0.2, 2, 28.0, True),
+               (90.0, 6.0, 1.0, 4, 24.0, False), (90.0, 10.0, 2.0, 4, 30.0, False),
+               (30.0, 3.0, 0.1, 1, 16.0, True), (20.0, 3.0, 0.2, 1, 16.0, True))
+# {material: (cutting speed m/min, tooth load as a part of the diameter, never more than mm)} of the cone tools
+_CONE_DATA = {"Aluminium": (120, 0.0025, 0.020), "Steel": (45, 0.0015, 0.010), "Brass": (120, 0.0025, 0.020),
+              "Hardwood": (300, 0.006, 0.050), "Softwood": (350, 0.008, 0.060), "Plywood": (300, 0.006, 0.050),
+              "MDF": (300, 0.007, 0.060), "Acrylic": (180, 0.006, 0.050), "POM": (220, 0.007, 0.060),
+              "FR-4": (100, 0.003, 0.020)}
 # Depth of one pass that a light router stands in hard materials, also in the first cut across the full
 # width of the tool: (part of the diameter, never more than mm). The automatic 0.5 suits wood and plastics.
 STEPDOWN_ADVICE = {"Aluminium": (0.08, 0.6), "Steel": (0.03, 0.3), "Brass": (0.06, 0.4), "FR-4": (0.25, 2.0)}
+# the same of the cone tools: this times the tangent of half the angle (the automatic one: 1.5)
+CONE_ADVICE = {"Aluminium": 0.3, "Steel": 0.1, "Brass": 0.3, "FR-4": 0.6}
+TIP_ANGLES = {"drill": (30.0, 180.0), "vbit": (10.0, 170.0)}       # degrees, the full angle
 
 
 def new_uid():
@@ -131,54 +151,106 @@ def _text(value, default="", longest=200):
 
 
 def default_cutting_data(kind, diameter):
-    """{material: {"vc", "fz"}} for a carbide end mill ("flat") or an HSS drill."""
-    table = _DRILL_DATA if kind == "drill" else _MILL_DATA
-    return {material: {"vc": vc, "fz": round(min(largest, max(0.004, ratio * diameter)), 4)}
+    """{material: {"vc", "fz"}} for a carbide end mill ("flat"), a cone tool ("vbit") or an HSS drill."""
+    table, least = {"drill": (_DRILL_DATA, 0.004), "vbit": (_CONE_DATA, 0.002)}.get(kind, (_MILL_DATA, 0.004))
+    return {material: {"vc": vc, "fz": round(min(largest, max(least, ratio * diameter)), 4)}
             for material, (vc, ratio, largest) in table.items()}
 
 
-def automatic_name(kind, diameter, flutes=None):
+def automatic_name(kind, diameter, flutes=None, angle=90.0, tip_width=0.0):
     """Name of a tool made from its data; with the number of flutes when it is given."""
-    return f"{'Drill' if kind == 'drill' else 'End mill'} {diameter:g} mm" + \
-        (f", {flutes} flutes" if flutes is not None else "")
+    end = f", {flutes} flutes" if flutes is not None else ""
+    if kind == "vbit":
+        word = "Chamfer mill" if tip_width >= 0.5 else "Engraving cutter" if angle < 45.0 else "V-bit"
+        return f"{word} {angle:g}°, {diameter:g} mm{end}"
+    return f"{'Drill' if kind == 'drill' else 'End mill'} {diameter:g} mm{end}"
 
 
 def tool_label(tool):
     """Number, name and always the real diameter: the name is free text and may say another one."""
-    return f"T{tool['number']}  {tool['name']}  (Ø {tool['diameter']:g} mm)"
+    cone = f", {tool['tip_angle']:g}°, tip {tool['tip_width']:g} mm" if tool["kind"] == "vbit" else ""
+    return f"T{tool['number']}  {tool['name']}  (Ø {tool['diameter']:g} mm{cone})"
+
+
+def cone_flutes(tool):
+    """The flute length a cone tool has when nobody says another one: all of its cone."""
+    return round(max(0.05, paths.cone_height(tool)), 3)
+
+
+def _ramp_angle(kind, tip_width):
+    """Slope a new tool goes into the material on: the pointed ones hardly have a tip that rubs."""
+    if kind != "vbit":
+        return 3.0
+    return 5.0 if tip_width >= 1.0 else 10.0
 
 
 def change_tool(tool, key, value):
-    """Set a value of a library tool. A name and cutting data that are still the automatic ones follow
-    the diameter, the type and the flutes; what the user has entered stays."""
+    """Set a value of a library tool. A name, cutting data, the flutes and the ramp of a cone that are still the
+    automatic ones follow the other values; what the user has entered stays."""
     kind, diameter, flutes = tool["kind"], tool["diameter"], tool["flutes"]
+    cone, cone_length = (tool["tip_angle"], tool["tip_width"]), cone_flutes(tool)
+    if key == "kind" and value != kind and "vbit" in (kind, value):
+        tool["tip_angle"] = 90.0 if value == "vbit" else 118.0
     tool[key] = value
-    if key not in ("kind", "diameter", "flutes"):
+    if key not in ("kind", "diameter", "flutes", "tip_angle", "tip_width"):
         return
-    if tool["name"] == automatic_name(kind, diameter):
-        tool["name"] = automatic_name(tool["kind"], tool["diameter"])
-    elif tool["name"] == automatic_name(kind, diameter, flutes):
-        tool["name"] = automatic_name(tool["kind"], tool["diameter"], tool["flutes"])
+    # (never a value that tool_settings() would not take: the tool would be another one after the next start)
+    low, high = TIP_ANGLES.get(tool["kind"], TIP_ANGLES["drill"])
+    tool["tip_angle"] = min(max(tool["tip_angle"], low), high)
+    tool["tip_width"] = min(tool["tip_width"], round(0.9 * tool["diameter"], 4))
+    now = tool["tip_angle"], tool["tip_width"]
+    if tool["name"] == automatic_name(kind, diameter, None, *cone):
+        tool["name"] = automatic_name(tool["kind"], tool["diameter"], None, *now)
+    elif tool["name"] == automatic_name(kind, diameter, flutes, *cone):
+        tool["name"] = automatic_name(tool["kind"], tool["diameter"], tool["flutes"], *now)
+    if tool["kind"] == "vbit" and (kind != "vbit" or abs(tool["flute_length"] - cone_length) < 1e-3):
+        tool["flute_length"] = cone_flutes(tool)
+    elif tool["kind"] != "vbit" and kind == "vbit" and abs(tool["flute_length"] - cone_length) < 1e-3:
+        tool["flute_length"] = 3.0 * tool["diameter"]
+    if abs(tool["ramp_angle"] - _ramp_angle(kind, cone[1])) < 1e-6:
+        tool["ramp_angle"] = _ramp_angle(tool["kind"], tool["tip_width"])
     old, new = default_cutting_data(kind, diameter), default_cutting_data(tool["kind"], tool["diameter"])
     for material, values in old.items():
         if tool["data"].get(material) == values:
             tool["data"][material] = new[material]
 
 
+def known_tools(items):
+    """Validated tools of a list from a file. One of a kind only a newer version knows is left out: taken for an
+    end mill it would cut somewhere else than the picture shows. So is a cone without a usable shape."""
+    out = []
+    for item in items:
+        if not isinstance(item, dict) or isinstance(item.get("kind"), str) and item["kind"] not in TOOL_KINDS:
+            continue
+        tool = tool_settings(item)
+        shape = ("diameter", "tip_angle", "tip_width") if tool["kind"] == "vbit" else ()
+        if all(_number(item, key, -1.0) == tool[key] for key in shape):
+            out.append(tool)
+    return out
+
+
 def tool_settings(data):
     """A validated tool; anything missing or unusable gets a sensible value."""
     data = data if isinstance(data, dict) else {}
-    kind = _choice(data, "kind", ("flat", "drill"))
+    kind = _choice(data, "kind", tuple(TOOL_KINDS))
     diameter = _number(data, "diameter", 6.0, 0.05, 200.0)
+    cone = kind == "vbit"
+    angle = _number(data, "tip_angle", 90.0 if cone else 118.0, *TIP_ANGLES.get(kind, TIP_ANGLES["drill"]))
+    tip_width = min(_number(data, "tip_width", 0.1, 0.0, 180.0), round(0.9 * diameter, 4))
+    flute_length, length = 3.0 * diameter, 5.0 * diameter
+    if cone:
+        flute_length = cone_flutes({"diameter": diameter, "tip_angle": angle, "tip_width": tip_width})
+        length = max(3.0 * diameter, flute_length)
     tool = {"uid": _text(data.get("uid")) or new_uid(),
             "number": int(_number(data, "number", 1, 1, 9999)),
-            "name": _text(data.get("name"), automatic_name(kind, diameter), 80), "kind": kind, "diameter": diameter,
+            "name": _text(data.get("name"), automatic_name(kind, diameter, None, angle, tip_width), 80),
+            "kind": kind, "diameter": diameter,
             "flutes": int(_number(data, "flutes", 2, 1, 20)),
-            "flute_length": _number(data, "flute_length", 3.0 * diameter, 0.05, 1000.0),
-            "length": _number(data, "length", 5.0 * diameter, 0.05, 1000.0),
-            "tip_angle": _number(data, "tip_angle", 118.0, 30.0, 180.0),
+            "flute_length": _number(data, "flute_length", flute_length, 0.05, 1000.0),
+            "length": _number(data, "length", length, 0.05, 1000.0),
+            "tip_angle": angle, "tip_width": tip_width,
             "centre_cutting": bool(data.get("centre_cutting", True)),
-            "ramp_angle": _number(data, "ramp_angle", 3.0, 0.1, 45.0), "data": {}}
+            "ramp_angle": _number(data, "ramp_angle", _ramp_angle(kind, tip_width), 0.1, 45.0), "data": {}}
     stored = data.get("data")
     if not isinstance(stored, dict):
         stored = default_cutting_data(kind, diameter)
@@ -224,6 +296,17 @@ def default_tools():
             "uid": f"drill-{diameter:g}", "number": len(tools) + 1, "kind": "drill",
             "name": f"Drill {diameter:g} mm", "diameter": diameter, "flutes": 2,
             "flute_length": flute, "length": length, "centre_cutting": True}))
+    return tools + default_cones(len(tools) + 1)
+
+
+def default_cones(number):
+    """V-bits, chamfer mills and engraving cutters, with numbers from `number` on."""
+    tools = []
+    for angle, diameter, tip, flutes, length, cuts in _CONE_SIZES:
+        tools.append(tool_settings({
+            "uid": f"vbit-{angle:g}-{diameter:g}" + ("" if cuts else "-blunt"), "number": number + len(tools),
+            "kind": "vbit", "diameter": diameter, "tip_angle": angle, "tip_width": tip, "flutes": flutes,
+            "length": length, "centre_cutting": cuts}))
     return tools
 
 
@@ -266,17 +349,24 @@ def _unique(items):
     return out
 
 
+def split_cones(tools):
+    """(all others, cone tools). Files keep the cones in a list of their own: version 1 of the add-on takes a kind
+    of tool it does not know for an end mill, and would mill with it as with one."""
+    return [tool for tool in tools if tool["kind"] != "vbit"], [tool for tool in tools if tool["kind"] == "vbit"]
+
+
 def read_library_file(path):
     """{"tools", "machines"} of a library file; OSError / ValueError when it is none."""
     with open(path, "r", encoding="utf-8") as stream:
         data = json.load(stream)
     if not isinstance(data, dict) or data.get("format") != LIBRARY_FORMAT:
         raise ValueError("not a SimpleCAD CAM library")
-    out = {}
-    for key, settings in (("tools", tool_settings), ("machines", machine_settings)):
-        items = data.get(key)
-        out[key] = _unique([settings(item) for item in items if isinstance(item, dict)]) \
-            if isinstance(items, list) else []
+    def items(key):
+        return data[key] if isinstance(data.get(key), list) else []
+    out = {"tools": _unique(known_tools(items("tools") + items("cone_tools"))),
+           "machines": _unique([machine_settings(item) for item in items("machines") if isinstance(item, dict)])}
+    if _number(data, "version", 1) < 2:
+        out["before_cones"] = True                 # (load_library adds the built-in ones, once)
     if isinstance(data.get("machine"), str):       # the one new jobs start with
         out["machine"] = data["machine"]
     return out
@@ -289,7 +379,8 @@ def write_library_file(path, library):
         os.makedirs(folder, exist_ok=True)
     temporary = path + ".tmp"
     with open(temporary, "w", encoding="utf-8") as stream:
-        data = {"format": LIBRARY_FORMAT, "version": 1, "tools": library["tools"],
+        tools, cones = split_cones(library["tools"])
+        data = {"format": LIBRARY_FORMAT, "version": 2, "tools": tools, "cone_tools": cones,
                 "machines": library["machines"]}
         if library.get("machine"):
             data["machine"] = library["machine"]
@@ -307,6 +398,9 @@ def load_library(path=None):
         if os.path.exists(path):
             loaded = read_library_file(path)
             LIBRARY["tools"] = loaded["tools"]
+            if loaded.get("before_cones"):         # a library from before there were cone tools gets them, once
+                last = max([tool["number"] for tool in loaded["tools"]], default=0)
+                LIBRARY["tools"] = _unique(loaded["tools"] + default_cones(last + 1))
             LIBRARY["machines"] = loaded["machines"] or default_machines()
             if "machine" in loaded:
                 LIBRARY["machine"] = loaded["machine"]
@@ -351,8 +445,11 @@ def advised_stepdown(tool, material):
     """Depth of one pass (mm) for this tool in hard materials on a light router; 0 = the automatic
     one of half a diameter is all right."""
     advice = STEPDOWN_ADVICE.get(material)
-    if advice is None or tool is None or tool.get("kind") != "flat":
+    if advice is None or tool is None or tool.get("kind") == "drill":
         return 0.0
+    if tool["kind"] == "vbit":
+        step = min(CONE_ADVICE[material] * paths.cone_slope(tool), paths.automatic_stepdown(tool))
+        return max(0.02, round(step, 2))
     return max(0.05, round(min(advice[0] * float(tool["diameter"]), advice[1]), 2))
 
 
@@ -385,6 +482,14 @@ OPERATION_FIELDS = {
     "drill": {**_COMMON_FIELDS, "cycle": ("plain", ("plain", "peck", "chip")),
               "peck": (0.0, 0.0, 1000.0), "dwell": (0.0, 0.0, 60.0),
               "breakthrough": (0.5, 0.0, 100.0), **_BOTTOM_FIELDS},
+    # width: on edges that are sharp in the part; tip_below: 0 = automatic
+    "chamfer": {**_COMMON_FIELDS, "width": (0.5, 0.01, 50.0), "tip_below": (0.0, 0.0, 100.0),
+                "direction": ("climb", ("climb", "conventional"))},
+    # surface: where it is engraved: the face the sketch lies on, the top of the part or `level` below that;
+    # depth: along lines; max_depth: of a V-carve, 0 = as deep as the letters are wide
+    "engrave": {**_COMMON_FIELDS, "mode": ("line", ("line", "carve")),
+                "surface": ("auto", ("auto", "part", "value")), "level": (0.0, 0.0, 10000.0),
+                "depth": (0.2, 0.01, 1000.0), "max_depth": (0.0, 0.0, 1000.0)},
 }
 TAB_FIELDS = {"count": (0, 0, 200), "width": (6.0, 0.1, 1000.0), "height": (1.5, 0.05, 1000.0)}
 
@@ -445,8 +550,8 @@ def _ref_from_data(data):
         return None
     kind = data.get("kind")
     try:
-        if kind == "outline":
-            return {"kind": "outline"}
+        if kind in ("outline", "edges"):
+            return {"kind": kind}
         if kind == "face":
             signature = finite(data["signature"])
             if len(signature) != 7:
@@ -465,7 +570,8 @@ def _ref_from_data(data):
             return hole
         if kind == "sketch":
             loop = data.get("loop")
-            return {"kind": "sketch", "name": str(data["name"]), "loop": None if loop is None else int(loop)}
+            return {"kind": "sketch", "name": str(data["name"]),
+                    "loop": loop if loop in (None, paths.TEXT) else int(loop)}
     except (KeyError, TypeError, ValueError, IndexError, OverflowError):
         pass
     return None
@@ -488,13 +594,15 @@ def _entry_from_data(data):
                 entry["now"] = numbers(data["now"], 7)
             return dict(entry, component=str(data["component"]), body=int(data["body"]), face=int(data["face"]),
                         signature=numbers(data["signature"], 7))
-        entry.update(name=str(data["name"]), loop=None if data.get("loop") is None else int(data["loop"]))
+        loop = data.get("loop")
+        single = loop not in (None, paths.TEXT)
+        entry.update(name=str(data["name"]), loop=int(loop) if single else loop)
         if kind == "sketch":
             loops = [{"pts": numbers(loop["pts"], -1, 2), "area": numbers(loop["area"], 1)[0]}
                      for loop in data["loops"]]
-            if entry["loop"] is not None and len(loops) != 1 or not all(loop["pts"] for loop in loops):
+            if single and len(loops) != 1 or not all(loop["pts"] for loop in loops):
                 return None
-            return dict(entry, only=None if entry["loop"] is None else 0, frame=numbers(data["frame"], 4, 3),
+            return dict(entry, only=0 if single else None, frame=numbers(data["frame"], 4, 3),
                         loops=loops, points=numbers(data.get("points") or [], -1, 2))
         if kind == "part" and data["up"] in UP_SIDES:
             entry.update(up=data["up"], contours=numbers(data["contours"], -1, 5),
@@ -590,6 +698,12 @@ def _sketch_from_data(data):
         loops.append(loop)
     snapshot["loops"] = loops
     snapshot["points"] = [list(pair(point)) for point in data.get("points") or []]
+    if "chains" in data:                           # (a copy of version 1 does not know its open lines)
+        snapshot["chains"] = []
+        for chain in data["chains"] or []:
+            segs = [{key: pair(value) if key in ("a", "b", "c") else value for key, value in seg.items()}
+                    for seg in chain["segs"]]
+            snapshot["chains"].append(dict(chain, pts=[pair(point) for point in chain["pts"]], segs=segs))
     snapshot.pop("damaged", None)
     damage = paths.snapshot_damage(snapshot)
     if damage:                                     # kept, but nothing is milled with it: see PartGeometry
@@ -652,7 +766,11 @@ def job_from_data(data):
                              "sketch if the project does not have it any more.")
         except (TypeError, ValueError, KeyError, IndexError, AttributeError, OverflowError):
             notes.append("A sketch of the job could not be read: choose it again.")
-    job["tools"] = _unique([tool_settings(tool) for tool in items("tools") if isinstance(tool, dict)])
+    stored = [*items("tools"), *items("cone_tools")]
+    job["tools"] = _unique(known_tools(stored))
+    if len(job["tools"]) < len(stored):
+        notes.append(f"{len(stored) - len(job['tools'])} tool(s) of the job could not be read or are of a kind this "
+                     "version does not know: choose another one for the operations without a tool.")
     for item in items("operations"):
         op = operation_from_data(item)
         if op is None:
@@ -734,6 +852,10 @@ def job_to_data(job):
             item["bodies"].append(out)
         components.append(item)
     data["components"] = components
+    data["tools"], cones = split_cones(data["tools"])
+    if cones:
+        data["cone_tools"] = cones
+    data["version"] = 2 if cones or any(op["kind"] in NEW_KINDS for op in job["operations"]) else 1
     return data
 
 
@@ -818,7 +940,9 @@ def turn_setup(job, up, turn):
 
 def sketch_matches(snapshot, entry):
     """Was the sketch of a job made from this sketch of the project, as it is now?"""
-    return not snapshot.get("damaged") and _plain(paths.sketch_signature(entry)) == _plain(snapshot.get("signature"))
+    return not snapshot.get("damaged") and \
+        _plain(paths.sketch_signature(entry)) == _plain(snapshot.get("signature")) and \
+        ("chains" not in snapshot or _plain(paths.chain_signature(entry)) == _plain(snapshot.get("chain_signature")))
 
 
 def drop_unused(job):
@@ -832,14 +956,18 @@ def drop_unused(job):
 
 
 # ── faces of the part ─────────────────────────────────────────────────────────
-def _islands(loops, index):
-    """How many contours of a sketch stand as islands in one of its outer contours."""
-    if index is None or loops[index].get("depth", 0) % 2:
+def _islands(loops, index, carve=False):
+    """How many contours of a sketch stand as islands in one of its contours: for a pocket only in an outer one, for a
+    V-carve in every one (the middle of a letter in a frame)."""
+    if index is None or not carve and loops[index].get("depth", 0) % 2:
         return 0
     return sum(loop.get("parent") == index for loop in loops)
 
 
-def _islands_text(count):
+def _islands_text(count, carve=False):
+    """carve: a V-carve goes round the islands of a contour, a pocket mills them away with it."""
+    if carve:
+        return "without its island" if count == 1 else f"without its {count} islands"
     return "its island is milled away" if count == 1 else f"its {count} islands are milled away"
 
 
@@ -940,9 +1068,18 @@ def _sketch_source(name):
 
 def own_depth_operations(job):
     """Those that cut a sketch to a depth the user has entered, also into the solid part. Nothing in the
-    part stops them when it is turned over or lies elsewhere below the sketch, so they are marked then."""
-    return [op for op in job["operations"] if op["kind"] != "face" and op.get("bottom") == "value" and
+    part stops them when it is turned over or lies elsewhere below the sketch, so they are marked then. An
+    engraving and a chamfer along a sketch always do."""
+    return [op for op in job["operations"] if op["kind"] != "face" and
+            (op.get("bottom") == "value" or op["kind"] in NEW_KINDS) and
             any(ref["kind"] == "sketch" for ref in op["geometry"])]
+
+
+def _with_lines(op, sketch):
+    """A sketch as an operation sees it: for an engraving its open lines are contours (without area) as well."""
+    if op["kind"] != "engrave" or sketch is None or not sketch.get("chains"):
+        return sketch
+    return dict(sketch, loops=[*sketch["loops"], *({"pts": chain["pts"], "area": 0.0} for chain in sketch["chains"])])
 
 
 def moved_text(source, text):
@@ -1069,10 +1206,10 @@ def _contours(snapshot, ref, axes, outlines=None):
     origin, u, v = (np.asarray(vector, float) for vector in snapshot["frame"][:3])
     place = lambda points: (origin + np.asarray(points, float).reshape(-1, 2) @ np.array([u, v])) @ axes[:2].T
     loops = snapshot["loops"]
-    if ref["loop"] is not None:
-        if not 0 <= ref["loop"] < len(loops):
-            return None
-        loops = [loops[ref["loop"]]]
+    numbers = paths.loop_numbers(snapshot, ref["loop"])
+    if numbers is None:
+        return None
+    loops = [loops[k] for k in numbers]
     if outlines is not None:
         outlines += [place(loop["pts"]) for loop in loops]
     out = []
@@ -1088,7 +1225,10 @@ def _reshaped(a, b, old, new):
     """What is different about a contour (points b, box and area new) of the same size and place as the one it
     was (a, old), "" when they have the same shape: mirrored, another corner cut out ..."""
     if len(a) == len(b) and np.allclose(a, b, atol=1e-6) or min(len(a), len(b)) < 3:
-        return "", 0.0
+        far = 0.0
+        if len(a) == len(b) == 2:                  # (one line: the same box, but over the other diagonal of it)
+            far = min(max(math.dist(p, q) for p, q in zip(a, way)) for way in (b, b[::-1]))
+        return (f"another direction, up to {far:.2f} mm", far) if far > MOVED else ("", 0.0)
     def points(p):                                 # all along the outline
         way = np.roll(p, -1, 0) - p
         long = np.hypot(*way.T)
@@ -1103,6 +1243,8 @@ def _reshaped(a, b, old, new):
     if apart(a, fitted) <= MOVED:
         return "", 0.0
     far, area = apart(a, b), 0.0
+    if old[4] == 0.0:                              # (an open line has no area)
+        return f"another shape, up to {far:.2f} mm", far
     one, two = (paths.Region(paths._cross_section([p if paths._signed_area(p) > 0 else p[::-1]])) for p in (a, b))
     area = max(one.area + two.area - 2.0 * one.meet(two).area, 0.0)
     return f"another shape, {area:.4g} mm² differ, up to {far:.2f} mm", far
@@ -1130,8 +1272,8 @@ def sketch_moved(job, old, new, ref):
         left.discard(j)
         a, b = before[i], now[j]
         aside, sizes = math.dist(a[:2], b[:2]), np.abs(a[2:4] - b[2:4])
-        larger = bool((sizes > np.maximum(MOVED, 0.1 * a[2:4])).any()) or \
-            a[4] > 0.0 and not 0.8 < b[4] / a[4] < 1.25
+        larger = bool((sizes > np.maximum(MOVED, 0.1 * a[2:4])).any() or
+                      a[4] > 0.0 and not 0.8 < b[4] / a[4] < 1.25)
         shape, far = ("", 0.0) if larger or i >= len(was) or j >= len(are) else _reshaped(was[i], are[j], a, b)
         far = max(far, float(apart[i, j]))
         if (aside > MOVED or larger or shape) and (worst is None or far > worst[0]):
@@ -1172,12 +1314,15 @@ def places_below(job, geometry):
     for op in own_depth_operations(job):
         tool = job_tool(job, op["tool"])
         for ref in op["geometry"]:
-            sketch = sketches.get(ref["name"]) if ref["kind"] == "sketch" else None
+            sketch = _with_lines(op, sketches.get(ref["name"]) if ref["kind"] == "sketch" else None)
             contours = None if sketch is None or sketch.get("damaged") else _contours(sketch, ref, axes)
             if contours is None or not len(contours):
                 continue                               # (a contour that is gone is an error of the operation)
+            wide = 1.0
+            if tool is not None:                   # (a cone: as wide as it cuts, not as thick as it is)
+                wide = paths.cutting_width(op, tool) if tool["kind"] == "vbit" else float(tool["diameter"])
             entry = {"source": "part", "up": up, "name": ref["name"], "loop": ref["loop"], "text": "",
-                     "wide": float(tool["diameter"]) if tool else 1.0, "contours": np.round(contours, 4).tolist(),
+                     "wide": wide, "contours": np.round(contours, 4).tolist(),
                      "boxes": boxes, "top": round(float(geometry.high[2]), 4)}
             entry["heights"] = _heights(job, geometry, _spots(entry["contours"], entry["wide"]))
             places[op["uid"], _entry_ref(ref)] = entry
@@ -1256,11 +1401,12 @@ def replace_sketch(job, index, snapshot):
     old, job["sketches"][index], out, name = job["sketches"][index], snapshot, [], snapshot["name"]
     mine = lambda entry: entry["name"] == name
     def seen(sketch, loop):
-        if loop is not None and not 0 <= loop < len(sketch["loops"]):
+        numbers = paths.loop_numbers(sketch, loop)
+        if numbers is None:
             return None
-        loops = sketch["loops"] if loop is None else [sketch["loops"][loop]]
-        return _plain({"source": "sketch", "name": name, "loop": loop, "only": None if loop is None else 0, "text": "",
-                       "frame": sketch["frame"], "loops": [{key: item[key] for key in ("pts", "area")} for item in loops],
+        loops = [{key: sketch["loops"][k][key] for key in ("pts", "area")} for k in numbers]
+        return _plain({"source": "sketch", "name": name, "loop": loop, "text": "", "frame": sketch["frame"],
+                       "only": None if loop in (None, paths.TEXT) else 0, "loops": loops,
                        "points": (sketch.get("points") or []) if loop is None else []})
     def same(a, b):
         lists = [[entry["frame"], entry["points"], *(loop["pts"] for loop in entry["loops"])] for entry in (a, b)]
@@ -1272,17 +1418,18 @@ def replace_sketch(job, index, snapshot):
             continue
         entries = _confirmed(op, "sketch", _sketch_source(name), mine)
         was = (op.get("moved") or {}).get(_sketch_source(name))
+        was_drawn, drawn = _with_lines(op, old), _with_lines(op, snapshot)
         for ref in refs:
             entry = next((e for e in entries if not e.get("mark") and _entry_ref(e) == _entry_ref(ref)), None)
             if entry is None and old.get("damaged"):   # (nobody knows what the user has seen)
                 entries.append({"source": "sketch", "text": "", "mark": True, "old": DAMAGED})
                 continue
             if entry is None:
-                entry = seen(old, ref["loop"])
+                entry = seen(was_drawn, ref["loop"])
                 if entry is None:
                     continue                           # (it was gone already)
                 entries.append(entry)
-            entry["text"], now = sketch_moved(job, entry, snapshot, ref), seen(snapshot, ref["loop"])
+            entry["text"], now = sketch_moved(job, entry, drawn, ref), seen(drawn, ref["loop"])
             if not entry["text"] and not entry.get("old") and now is not None and same(entry, now):
                 entries.remove(entry)                  # back where it was
         _keep_confirmed(op, "sketch", _sketch_source(name), entries, mine)
@@ -1356,7 +1503,7 @@ def calculate(job, results=None, geometry=None, geometry_key=None, stage="paths"
     if job_part_box(job) is None:
         raise paths.CamError("The job has no visible part: import a part first.")
     if not operations:
-        raise paths.CamError("The job has no ticked operation: add Face, Profile, Pocket or Drill.")
+        raise paths.CamError(f"The job has no ticked operation: add {', '.join(KIND_TITLES.values())}.")
     key = paths.geometry_key(job)
     if geometry is None or geometry_key != key:
         tell(1, "Preparing the part...")
@@ -1427,6 +1574,16 @@ def prepare_playback(job, play=None, toolpaths=(), geometry=None, timeline=None,
             "line_maps": {index: line_pieces(program, timeline, places) for index, program in enumerate(programs)}}
 
 
+def find_edges(job, geometry=None, progress=None, cancelled=None):
+    """Work of a thread of its own: the upper edges of the part for the picture of a chamfer, (n, 2, 3).
+    geometry: that of this job when it is there already. {"geometry", "geometry_key", "edges"}"""
+    if geometry is None:
+        geometry = paths.PartGeometry(job)
+    edges = geometry.upper_edges()
+    return {"geometry": geometry, "geometry_key": paths.geometry_key(job),
+            "edges": np.concatenate(edges) if edges else np.zeros((0, 2, 3))}
+
+
 def _failed_toolpath(job, op, text):
     return {"op": op["uid"], "name": op["name"], "kind": op["kind"], "tool": job_tool(job, op["tool"]),
             "speed": 0.0, "coolant": False, "feeds": {}, "start": (0.0, 0.0, 0.0), "moves": [],
@@ -1467,7 +1624,7 @@ def advice_issues(job):
         rest = min([stock[1][2] - part[1][2]] + [0.0 if depth is None else max(
             0.0, stock[1][2] - depth - part[1][2]) for depth in faces])
         if rest > 0.005:
-            out.append(issue("warning", "thick", f"{rest:.4g} mm of stock stay on top of the part, it gets thicker "
+            out.append(issue("warning", "thick", f"{rest:.4g} mm of stock stays on top of the part, it gets thicker "
                              "than drawn: " + ("let the Face operation go down to the part" if faces else
                                                "add a Face operation") + ", or set Above Z+ under Stock to 0 when "
                              "your material is as thick as the part."))
@@ -1486,7 +1643,10 @@ def advice_issues(job):
             out.append(issue("warning", "tool-number", f"'{other['name']}' and '{tool['name']}' both have "
                              f"the number T{tool['number']}: do not mix them up.", op["uid"]))
         advice = advised_stepdown(tool, job["material"]) if op["kind"] != "drill" else 0.0
-        step = op["stepdown"] or min(0.5 * tool["diameter"], tool["flute_length"])
+        step = op["stepdown"] or paths.automatic_stepdown(tool)
+        step = min(step, tool["flute_length"] or step)        # (the calculation says that it uses no more)
+        if op["kind"] == "engrave":                # (it does not go deeper than that at all)
+            step = min(step, op["depth"] if op["mode"] == "line" else op["max_depth"] or step)
         if advice and step > 1.25 * advice:
             out.append(issue("warning", "stepdown", f"{step:g} mm per pass is deep for {job['material']} "
                              f"on a light router; about {advice:g} mm is usual for this tool.", op["uid"]))
@@ -1637,7 +1797,8 @@ def format_time(seconds, of=None):
 
 # ── background worker ─────────────────────────────────────────────────────────
 class CamWorker(QThread):
-    """Runs calculate(), or prepare_playback(), on a snapshot of the job; the window is locked meanwhile."""
+    """Runs calculate(), or prepare_playback(), on a snapshot of the job; the window is locked meanwhile. With
+    find_edges() it is not."""
     progressed = pyqtSignal(int, str)
     succeeded = pyqtSignal(object)
     failed = pyqtSignal(str)            # "" = cancelled
@@ -1911,10 +2072,13 @@ class CamView3D(cad.AssemblyView3D):
     def _draw_tool(self, tip, tool, alpha=0.78):
         """The tool at the chosen move: cutting part, shank above it, tip cone of a drill."""
         radius, low = 0.5 * tool["diameter"], float(tip[2])
-        cone = radius / math.tan(math.radians(0.5 * tool["tip_angle"])) \
-            if tool["kind"] == "drill" and tool["tip_angle"] < 179.0 else 0.0
+        cone = tip_radius = 0.0
+        if tool["kind"] == "vbit":
+            cone, tip_radius = paths.cone_height(tool), 0.5 * tool["tip_width"]
+        elif tool["kind"] == "drill" and tool["tip_angle"] < 179.0:
+            cone = radius / math.tan(math.radians(0.5 * tool["tip_angle"]))
         flute = max(low + tool["flute_length"], low + cone)
-        rings = [(low, 0.0), (low + cone, radius), (flute, radius)]
+        rings = [(low, tip_radius), (low + cone, radius), (flute, radius)]
         if tool["length"] > tool["flute_length"]:
             rings.append((low + tool["length"], radius))
         angles = np.linspace(0.0, 2.0 * math.pi, 33)
@@ -1999,7 +2163,32 @@ class CamView3D(cad.AssemblyView3D):
 
 # ── small helpers (as in the Simulation add-on, so CAM runs without it) ───────
 HINT_COLOR, WARNING_COLOR, ERROR_COLOR, OK_COLOR = "#aab2bd", "#ffb454", "#ff6b6b", "#7fd88f"
-FIELD_WIDTH = 176          # px, one width for all fields of the property pages
+FIELD_WIDTH = 180          # px, one width for all fields of the property pages (see _field_width)
+
+
+def _field_width():
+    """FIELD_WIDTH, and more with a large font: the longest automatic value has to be seen as a whole."""
+    longest = QFontMetrics(QApplication.font()).horizontalAdvance("auto  10000 mm/min")
+    return max(FIELD_WIDTH, longest + 64)          # (margins and arrows)
+
+
+def _combo_width(combo):
+    """px a combo box needs to show its longest entry, with the margins and the arrow of the style."""
+    combo.ensurePolished()
+    policy = combo.sizeAdjustPolicy()
+    combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+    width = combo.sizeHint().width()
+    combo.setSizeAdjustPolicy(policy)
+    return width
+
+
+def _fit_forms(forms):
+    """One width for the fields of these pages, in which the longest entry of every list is seen as a whole. Font and
+    style decide how much that is, so nothing of it is a fixed number."""
+    forms = list(forms)
+    width = max([_field_width()] + [_combo_width(combo) for form in forms for combo in form.short_lists()])
+    for form in forms:
+        form.set_field_width(width)
 
 
 def _icon(name):
@@ -2049,6 +2238,27 @@ def _drawn_icon(name):
         painter.drawRoundedRect(QRectF(18, 24, 92, 80), 26, 26)
         painter.setPen(cyan); painter.setBrush(fill)
         painter.drawEllipse(QPointF(18, 64), 11, 11)
+    elif name == "chamfer":                        # a cone on the slanted edge of a block
+        painter.setPen(light); painter.setBrush(fill)
+        polygon((12, 72), (46, 72), (66, 92), (66, 114), (12, 114))
+        painter.drawRect(QRectF(67, 12, 34, 26))
+        painter.setPen(cyan); painter.setBrush(blue)
+        polygon((62, 38), (106, 38), (106, 52), (84, 74), (62, 52))
+        thick = QPen(cyan)
+        thick.setWidth(8)
+        painter.setPen(thick)
+        painter.drawLine(46, 72, 66, 92)
+    elif name == "engrave":                        # a pointed tool over a letter with a bottom line
+        thick = QPen(light)
+        thick.setWidth(9)
+        painter.setPen(thick)
+        for line in ((16, 108, 42, 44), (42, 44, 68, 108), (26, 86, 58, 86)):
+            painter.drawLine(*line)
+        painter.setPen(light); painter.setBrush(fill)
+        painter.drawRect(QRectF(78, 12, 28, 26))
+        painter.setPen(cyan); painter.setBrush(blue)
+        polygon((74, 38), (110, 38), (110, 56), (92, 96), (74, 56))
+        painter.drawLine(80, 110, 112, 110)
     elif name == "check":
         painter.setPen(light); painter.setBrush(fill)
         shield = QPainterPath(QPointF(64, 14))
@@ -2132,7 +2342,8 @@ def _guard_wheel(root):
     return guard
 
 
-def _spin(minimum, maximum, suffix="", step=1.0, decimals=3, width=FIELD_WIDTH):
+def _spin(minimum, maximum, suffix="", step=1.0, decimals=3, width=None):
+    width = width or _field_width()
     spin = QDoubleSpinBox()
     spin.setLocale(cad.QLocale.c())
     spin.setDecimals(decimals)
@@ -2140,9 +2351,13 @@ def _spin(minimum, maximum, suffix="", step=1.0, decimals=3, width=FIELD_WIDTH):
     spin.setSingleStep(step)
     spin.setSuffix(suffix)
     spin.setKeyboardTracking(False)
+    _set_spin_width(spin, width)
+    return spin
+
+
+def _set_spin_width(spin, width):
     # (the application's style caps number fields at 63 px; widths here are without padding)
     spin.setStyleSheet(f"QAbstractSpinBox {{ min-width:{width - 25}px; max-width:{width - 25}px; }}")
-    return spin
 
 
 def _header(text):
@@ -2215,22 +2430,51 @@ class _Form(QWidget):
         self.grid.setHorizontalSpacing(8)
         self.grid.setVerticalSpacing(5)
         self.grid.setColumnMinimumWidth(0, 92)
-        self.grid.setColumnMinimumWidth(1, FIELD_WIDTH)
+        self.grid.setColumnMinimumWidth(1, _field_width())
         self.grid.setColumnStretch(2, 1)      # nothing moves when the panel gets wider
         self.fields, self._rows, self._loading = {}, {}, False
+        self._fixed = []                     # the widgets that all have the one width
+        self._stretched, self._long = [], []
+
+    def short_lists(self):
+        """the lists whose entries are known beforehand"""
+        return [widget for widget in self._fixed + self._stretched if isinstance(widget, QComboBox) and
+                widget not in self._long]
+
+    def set_field_width(self, width):
+        # (the captions of rows that are hidden now count as well: nothing moves when they come)
+        captions = [row[0] for row in self._rows.values() if len(row) == 2 and row[1] not in self._long]
+        for caption in captions:
+            caption.ensurePolished()
+        self.grid.setColumnMinimumWidth(0, max([92] + [caption.sizeHint().width() for caption in captions]))
+        self.grid.setColumnMinimumWidth(1, width)
+        for widget in self._stretched:
+            widget.setMinimumWidth(width)
+        for widget in self._fixed:
+            if isinstance(widget, QAbstractSpinBox):
+                _set_spin_width(widget, width)
+            widget.setFixedWidth(width)
 
     def _add(self, key, label, widget, tip="", stretch=False):
+        """stretch: True for a name, as wide as the panel leaves room; "row" for a long one, which has a row of its
+        own below its caption."""
         row = self.grid.rowCount()
         caption = QLabel(label)
         for item in (caption, widget):
             item.setToolTip(tip)
-        self.grid.addWidget(caption, row, 0)
+        self.grid.addWidget(caption, row, 0, 1, 3 if stretch == "row" else 1)
         if stretch:                          # names need the room
-            widget.setMinimumWidth(FIELD_WIDTH)
+            self._stretched.append(widget)
+            widget.setMinimumWidth(_field_width())
             widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-            self.grid.addWidget(widget, row, 1, 1, 2)
+            if stretch == "row":
+                self._long.append(widget)
+                self.grid.addWidget(widget, row + 1, 0, 1, 3)
+            else:
+                self.grid.addWidget(widget, row, 1, 1, 2)
         else:
-            widget.setFixedWidth(FIELD_WIDTH)
+            self._fixed.append(widget)
+            widget.setFixedWidth(_field_width())
             self.grid.addWidget(widget, row, 1, Qt.AlignLeft)
         self._rows[key] = (caption, widget)
         return widget
@@ -2336,6 +2580,30 @@ def _no_default_buttons(dialog):
         button.setAutoDefault(False); button.setDefault(False)
 
 
+def cone_text(op, tool):
+    """What the settings of a chamfer or an engraving come to with its tool."""
+    if tool is None:
+        return ""
+    if tool["kind"] != "vbit":
+        return f"The lines get {tool['diameter']:g} mm wide." if op.get("mode") == "line" else ""
+    reach = min(paths.cone_height(tool), tool["flute_length"])
+    if op["kind"] == "chamfer":
+        height = op["width"] / paths.cone_slope(tool)
+        tip = height + (op["tip_below"] or paths.automatic_tip_below(op, tool))
+        if height > reach + 1e-9:
+            return f"The cone of this tool ends {reach:.3g} mm above its tip: too small for this chamfer."
+        if tip > reach + 1e-9:
+            room = math.floor((reach - height) * 100 + 1e-6) / 100     # (never rounded up)
+            return f"The tip would go {tip:.3g} mm deep, but the cone of this tool ends {reach:.3g} mm above it: " \
+                   f"enter {room:g} mm or less for 'Tip below it', or 0 for automatic."
+        return f"On a sharp edge: {op['width']:g} mm wide and {height:.3g} mm high, the tip goes {tip:.3g} mm deep."
+    if op["mode"] == "line":
+        return f"The lines get {paths.groove_width(tool, op['depth']):.3g} mm wide."
+    deep = min(reach, op["max_depth"] or reach)
+    return f"Lines and letters up to {paths.groove_width(tool, deep):.3g} mm wide come to a point; that is " \
+           f"{deep:.3g} mm deep. In wider ones material stays in the middle."
+
+
 # ── tool and machine library ──────────────────────────────────────────────────
 class LibraryDialog(QDialog):
     """The user's tools and machines. Works on copies; OK writes them to the library file."""
@@ -2344,7 +2612,7 @@ class LibraryDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Tool library and machines")
         self.setWindowIcon(_icon("tools"))
-        self.resize(900, 680)
+        self.resize(1010, 700)
         self.items = {"tools": copy.deepcopy(LIBRARY["tools"]),
                       "machines": copy.deepcopy(LIBRARY["machines"])}
         self._current = {"tools": None, "machines": None}
@@ -2369,22 +2637,44 @@ class LibraryDialog(QDialog):
             self._fill(key, wanted)
         for checkbox in self.findChildren(QCheckBox):
             cad._style_checkbox_like_explorer(checkbox)
-        _no_default_buttons(self)
         self._wheel_guard = _guard_wheel(self)
+        self._fit()
+
+    def _fit(self):
+        """Wide enough for the names in the lists and for all fields, whatever the font and the style."""
+        _fit_forms(self.forms.values())
+        wide = 0
+        for key, listing in self.lists.items():
+            for widget in [listing] + self.forms[key].findChildren(QWidget):
+                widget.ensurePolished()
+            bar = listing.verticalScrollBar().sizeHint().width()
+            for table in self.forms[key].findChildren(QTableWidget):             # the materials as whole words
+                table.setMinimumWidth(bar + 8 + sum(
+                    max(table.sizeHintForColumn(column), table.horizontalHeader().sectionSizeHint(column)) + 6
+                    for column in range(table.columnCount())))
+            names = min(max(405, listing.sizeHintForColumn(0) + bar + 12), 700)     # (a name is free text)
+            listing.setMinimumWidth(names)
+            wide = max(wide, names + self.forms[key].minimumSizeHint().width() + bar + 100)
+        self.resize(min(max(1010, wide), QApplication.desktop().availableGeometry(self).width()), 700)
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        _no_default_buttons(self)                  # (the box with OK makes one of its own when it is shown)
 
     def _page(self, key):
         page = QWidget()
         row = QHBoxLayout(page)
         left = QVBoxLayout()
         listing = QListWidget()
-        listing.setMinimumWidth(300)
+        listing.setMinimumWidth(405)               # (a cone tool has more to say)
         listing.currentRowChanged.connect(lambda index: self._show(key, index))
         self.lists[key] = listing
         left.addWidget(listing, 1)
         grid = QGridLayout()
         if key == "tools":
             buttons = [("New end mill", lambda: self._new("tools", "flat")),
-                       ("New drill", lambda: self._new("tools", "drill"))]
+                       ("New drill", lambda: self._new("tools", "drill")),
+                       ("New V-bit", lambda: self._new("tools", "vbit"))]
         else:
             buttons = [("New machine", lambda: self._new("machines"))]
         buttons += [("Duplicate", lambda: self._duplicate(key)), ("Delete", lambda: self._delete(key)),
@@ -2401,14 +2691,20 @@ class LibraryDialog(QDialog):
         form.section("Tool")
         form.integer("number", "Number (T):", 1, 9999, "The number written in the G-code comments")
         form.line("name", "Name:", stretch=True)
-        form.choice("kind", "Type:", (("End mill, flat", "flat"), ("Drill", "drill")))
+        form.choice("kind", "Type:", [(text, kind) for kind, text in TOOL_KINDS.items()],
+                    "V-bits, chamfer mills and engraving cutters are one type: they differ in angle and tip",
+                    stretch=True)
         form.number("diameter", "Diameter:", 0.05, 200.0, " mm", 0.5)
         form.integer("flutes", "Flutes:", 1, 20)
         form.number("flute_length", "Flute length:", 0.05, 1000.0, " mm", 1.0,
                     tip="Length that cuts: a wall can not be deeper than this")
         form.number("length", "Stick-out:", 0.05, 1000.0, " mm", 1.0,
                     tip="From the tip to the collet: nothing goes deeper than this")
-        form.number("tip_angle", "Tip angle:", 30.0, 180.0, " °", 1.0, 1)
+        form.number("tip_angle", "Tip angle:", 10.0, 180.0, " °", 1.0, 1,
+                    tip="The full angle of the cone: a V-bit of 90° makes a chamfer of 45°")
+        form.number("tip_width", "Width of the tip:", 0.0, 180.0, " mm", 0.05,
+                    tip="The flat at the very tip. Measure it, or cut a line: a tip that is wider than entered makes "
+                        "every line that much wider")
         form.number("ramp_angle", "Ramp angle:", 0.1, 45.0, " °", 0.5, 1,
                     tip="Slope on which the tool goes down into the material")
         form.check("centre_cutting", "Cuts over the centre (may go straight down)")
@@ -2500,8 +2796,9 @@ class LibraryDialog(QDialog):
             form.load(dict(item, **{"travel_" + axis: value for axis, value in zip("xyz", item["travel"])}))
             return
         form.load(item)
-        drill = item["kind"] == "drill"
-        form.show_rows({"tip_angle": drill, "ramp_angle": not drill, "centre_cutting": not drill})
+        drill, cone = item["kind"] == "drill", item["kind"] == "vbit"
+        form.show_rows({"tip_angle": drill or cone, "ramp_angle": not drill, "centre_cutting": not drill,
+                        "tip_width": cone})
         self._show_data(item)
 
     def _show_data(self, item):
@@ -2524,7 +2821,7 @@ class LibraryDialog(QDialog):
                 "travel_" + axis: v for axis, v in zip("xyz", item["travel"])})))
         elif key == "tools":
             change_tool(item, name, value)         # an automatic name and its cutting data follow
-            self.forms[key].fields["name"][1].setText(item["name"])
+            self.forms[key].load(item)
             self._show_data(item)
         else:
             item[name] = value
@@ -2557,8 +2854,7 @@ class LibraryDialog(QDialog):
     def _new(self, key, kind="flat"):
         if key == "tools":
             diameter = 3.0
-            item = tool_settings({"kind": kind, "diameter": diameter, "number": self._free_number(),
-                                  "name": automatic_name(kind, diameter)})
+            item = tool_settings({"kind": kind, "diameter": diameter, "number": self._free_number()})
         else:
             item = machine_settings({"name": "New machine"})
         self.items[key].append(item)
@@ -2652,7 +2948,11 @@ PATH_COLORS = ((0.20, 0.80, 1.00), (0.45, 0.95, 0.45), (0.95, 0.55, 1.00), (0.65
 RAMP_COLOR, RAPID_COLOR, OLD_COLOR = (1.0, 0.45, 0.15), (1.0, 0.95, 0.35), (0.62, 0.64, 0.68)
 PICK_COLOR = (1.0, 0.62, 0.15)
 PART_COLOR = (0.46, 0.50, 0.57)          # the parts' own colours are mixed with this grey
-OPERATION_ICONS = {"face": "face", "profile": "profile", "pocket": "machine.png", "drill": "drilling.png"}
+OPERATION_ICONS = {"face": "face", "profile": "profile", "pocket": "machine.png", "drill": "drilling.png",
+                   "chamfer": "chamfer", "engrave": "engrave"}
+# warnings that must not go by unread: they stand first in the question before the export
+READ_FIRST = ("solid", "moved", "neighbour", "tabs", "mirrored", "thin", "letters", "blocked", "through", "lower",
+              "outline", "beside", "air", "open", "source")
 AUTO_PROGRAM_PIECES = 60000              # up to here the G-code follows the origin at once
 # the playback
 PICK_HINTS = {"faces": "Click faces and the walls of holes; a second click takes one out, Esc ends",
@@ -2746,6 +3046,7 @@ class CamDialog(QDialog):
         self._history, self._history_index = [], -1
         self._worker, self._after, self._running_key = None, "", None
         self._geometry = self._geometry_key = None
+        self._edges = self._edges_key = self._edge_worker = None     # see _upper_edges
         # playback: sim.Playback with its picture, what they were made of, whether the user wants to see the stock
         self._play = self._surface = self._play_key = None
         self._want_stock, self._playing, self._played_at, self._code_at = True, False, 0.0, 0.0
@@ -2755,7 +3056,7 @@ class CamDialog(QDialog):
         self.setWindowFlags(Qt.Window | Qt.WindowMinimizeButtonHint | Qt.WindowMaximizeButtonHint |
                             Qt.WindowCloseButtonHint | Qt.WindowSystemMenuHint)
         room = QApplication.primaryScreen().availableGeometry()
-        self.resize(min(1640, room.width()), min(900, room.height()))    # the whole toolbar is seen
+        self.resize(min(1710, room.width()), min(900, room.height()))    # the whole toolbar is seen
         self._build_ui()
         _no_default_buttons(self)
         self._wheel_guard = _guard_wheel(self)
@@ -2763,6 +3064,10 @@ class CamDialog(QDialog):
         self._program_timer.setSingleShot(True)
         self._program_timer.setInterval(250)
         self._program_timer.timeout.connect(self._rebuild_programs)
+        self._edge_timer = QTimer(self)
+        self._edge_timer.setSingleShot(True)
+        self._edge_timer.setInterval(0)
+        self._edge_timer.timeout.connect(self._find_edges)
         self._play_timer = QTimer(self)
         self._play_timer.setSingleShot(True)
         self._play_timer.setTimerType(Qt.PreciseTimer)
@@ -2833,7 +3138,9 @@ class CamDialog(QDialog):
         tips = {"face": "Face — mill the top of the stock flat",
                 "profile": "Profile — cut around the part, a face, a sketch or in a hole, with holding tabs",
                 "pocket": "Pocket — clear a pocket down to its floor, islands stay",
-                "drill": "Drill — holes, also with chip breaking or full retract"}
+                "drill": "Drill — holes, also with chip breaking or full retract",
+                "chamfer": "Chamfer — bevel or deburr the upper edges with a V-bit or a chamfer mill",
+                "engrave": "Engrave — the lines of a sketch, or its text as V-carve"}
         self._add_actions = [action(OPERATION_ICONS[kind], KIND_TITLES[kind], tips[kind],
                                     lambda k=kind: self._add_operation(k)) for kind in OPERATION_KINDS]
         self.act_generate = action("calculate", "Generate", "Generate (F5) — calculate the toolpaths that "
@@ -3019,14 +3326,12 @@ class CamDialog(QDialog):
             listing.installEventFilter(self)
 
         self._job_panel, self._job_panel_state = _collapsible_panel("Job", left)
-        self._job_panel.setMinimumWidth(330)       # the fields are never cut off
-        self._job_panel_state["minimum_width"] = 330
         self._out_panel, self._out_panel_state = _collapsible_panel("Output", self.tabs)
         split = QSplitter(Qt.Horizontal)
         for widget, stretch in ((self._job_panel, 0), (middle, 1), (self._out_panel, 0)):
             split.addWidget(widget)
             split.setStretchFactor(split.count() - 1, stretch)
-        split.setSizes([352, 768, 360])
+        self._fit_job_panel(split)
         self._panel_splitter, self._panel_view = split, middle       # read by _toggle_panel
         for state in (self._job_panel_state, self._out_panel_state):
             state["button"].clicked.connect(
@@ -3062,6 +3367,27 @@ class CamDialog(QDialog):
         root.addLayout(bottom)
         for checkbox in self.findChildren(QCheckBox):       # as the object explorer
             cad._style_checkbox_like_explorer(checkbox)
+
+    def _fit_job_panel(self, split):
+        """The panel on the left is never narrower than what is in it, whatever the font and the style. It starts wide
+        enough for the longest name of a tool or a machine too, if the view and the G-code leave that much room."""
+        _fit_forms(self.forms.values())
+        areas = [self.pages.widget(index) for index in range(self.pages.count())]
+        for widget in self._job_panel.findChildren(QWidget):
+            widget.ensurePolished()
+        bar = max(area.verticalScrollBar().sizeHint().width() for area in areas)
+        least = max([self._job_panel.minimumSizeHint().width()] +
+                    [area.widget().minimumSizeHint().width() + bar + 2 for area in areas])
+        self._job_panel.setMinimumWidth(least)
+        self._job_panel_state["minimum_width"] = least
+        names = QComboBox()                        # (only measured, never shown)
+        names.addItems([tool_label(tool) for tool in LIBRARY["tools"]] +
+                       [machine["name"] for machine in LIBRARY["machines"]])
+        margins = self.forms["machine"].grid.contentsMargins()
+        wanted = _combo_width(names) + margins.left() + margins.right() + bar + 2
+        room = max(self.width(), 1000)
+        wide = max(least, 352, min(wanted, int(0.36*room)))
+        split.setSizes([wide, max(room - wide - 360, 420), 360])
 
     def _play_bar(self):
         """The time of the job under the view: buttons, speed and slider, below them where the tool is."""
@@ -3102,7 +3428,8 @@ class CamDialog(QDialog):
         for label in (self.lbl_move, self.lbl_next):
             label.setStyleSheet(f"color:{HINT_COLOR};")
             label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)      # (nothing moves with the text)
-        self.lbl_move.setMinimumWidth(330)
+        self.lbl_move.setMinimumWidth(max(330, self.fontMetrics().horizontalAdvance(
+            "Chamfer 1: X -100.000  Y -100.000  Z -10.000  (rapid)")))
         self.lbl_next.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.btn_crash = _button("", self._next_crash, "To the next one")
         self.btn_crash.setStyleSheet(f"color:{ERROR_COLOR};")
@@ -3195,7 +3522,7 @@ class CamDialog(QDialog):
     def _machine_page(self):
         form = self.forms["machine"] = _Form()
         form.section("Machine")
-        form.choice("machine", "Machine:", (), stretch=True)
+        form.choice("machine", "Machine:", (), stretch="row")
         self.lbl_machine = form.wide(_hint())
         form.wide(_button("Edit machines…", lambda: self._open_library(1)))
         form.section("G-code (GRBL)")
@@ -3219,7 +3546,8 @@ class CamDialog(QDialog):
         form.state = form.wide(QLabel())
         form.state.setWordWrap(True)
         form.line("name", "Name:", stretch=True)
-        form.choice("tool", "Tool:", (), stretch=True)
+        form.choice("tool", "Tool:", (), stretch="row")
+        form.pick = None
         if kind != "face":
             form.section("Geometry")
             form.geometry = QListWidget()
@@ -3228,19 +3556,24 @@ class CamDialog(QDialog):
             form.geometry.setTextElideMode(Qt.ElideRight)
             form.geometry.itemSelectionChanged.connect(self._refresh_geometry_view)
             form.wide(form.geometry)
-            form.pick = QPushButton("Pick faces / holes" if kind != "drill" else "Pick holes")
-            form.pick.setCheckable(True)
-            form.pick.setToolTip("Click them in the view; a second click takes one out again")
-            form.pick.clicked.connect(lambda on: self._set_pick("faces" if on else None))
+            if kind != "engrave":                  # (its lines come from sketches only)
+                form.pick = QPushButton("Pick faces / holes" if kind != "drill" else "Pick holes")
+                form.pick.setCheckable(True)
+                form.pick.setToolTip("Click them in the view; a second click takes one out again" + (
+                    ". A face stands for all of its upper edges" if kind == "chamfer" else ""))
+                form.pick.clicked.connect(lambda on: self._set_pick("faces" if on else None))
             form.sketch_menu = QMenu(form)
             form.sketch_menu.aboutToShow.connect(lambda f=form: self._fill_sketch_menu(f.sketch_menu))
             sketch = QPushButton("From a sketch")
             sketch.setMenu(form.sketch_menu)
-            items = [form.pick, sketch]
-            if kind == "profile":
-                items.append(_button("Outline of the part", self._use_outline,
-                                     "Around everything that is seen from the spindle"))
-            if kind == "drill":
+            items = [sketch] if form.pick is None else [form.pick, sketch]
+            if kind == "chamfer":
+                items.append(_button("All edges", lambda: self._use_whole("edges"),
+                                     "Every upper edge of the part the tool can reach: outline, holes and pockets"))
+            if kind in ("profile", "chamfer"):
+                items.append(_button("Outline of the part", lambda: self._use_whole("outline"),
+                                     "Around everything that is seen from the spindle, without the holes in it"))
+            if kind in ("drill", "chamfer"):
                 items += [_button("All holes", lambda: self._add_holes(False)),
                           _button("All of this size", lambda: self._add_holes(True),
                                   "All holes as large as the selected one")]
@@ -3253,6 +3586,26 @@ class CamDialog(QDialog):
             holder = QWidget()
             holder.setLayout(grid)
             form.wide(holder)
+        if kind == "chamfer":
+            form.section("Chamfer")
+            form.number("width", "Width:", 0.01, 50.0, " mm", 0.1,
+                        tip="Seen from above, on edges that are sharp in the part. A chamfer the part has is cut as it "
+                            "is drawn. 0.1 to 0.2 mm only take the burr off")
+            form.number("tip_below", "Tip below it:", 0.0, 100.0, " mm", 0.1, special=_AUTO,
+                        tip="How far the tip goes below the chamfer: the cone cuts better than its very tip")
+        elif kind == "engrave":
+            form.section("Engraving")
+            form.choice("mode", "Cut:", (("Along the lines", "line"), ("V-carve the areas", "carve")),
+                        "V-carve fills closed contours, as letters: where they are wide the V-bit goes deep")
+            form.choice("surface", "Engraved on:", (("Automatic", "auto"), ("Top of the part", "part"),
+                                                    ("Another height", "value")),
+                        "Automatic: the face the sketch lies on, else the top of the part")
+            form.number("level", "Below the top:", 0.0, 10000.0, " mm", 1.0, tip="Of the part")
+            form.number("depth", "Depth:", 0.01, 1000.0, " mm", 0.05, tip="Of the lines, below the engraved face")
+            form.number("max_depth", "Largest depth:", 0.0, 1000.0, " mm", 0.1, special=_AUTO,
+                        tip="0 = as deep as the letters are wide, as far as the tool reaches")
+        if kind in NEW_KINDS:
+            self.__dict__.setdefault("_cone_notes", {})[kind] = form.wide(_hint())
         form.section("Cutting")
         form.number("speed", "Spindle:", 0.0, 200000.0, " rpm", 500.0, 0, special=_AUTO,
                     tip="0 = from the tool's cutting data for the material, within the machine's limits")
@@ -3262,21 +3615,22 @@ class CamDialog(QDialog):
         form.number("plunge", "Feed down:", 0.0, 100000.0, " mm/min", 25.0, 0, special=_AUTO,
                     tip="0 = from the tool's cutting data for the material")
         self.__dict__.setdefault("_notes_labels", {})[kind] = form.wide(_hint())
-        form.section("Depth")
-        form.choice("top", "Starts at:", (("Automatic", "auto"), ("Top of the stock", "stock"),
-                                          ("Top of the part", "part")),
-                    "Automatic: the top of the part after a Face operation, else the top of the stock")
+        if kind not in NEW_KINDS:                  # (theirs follows from the edges and the engraved face)
+            form.section("Depth")
+            form.choice("top", "Starts at:", (("Automatic", "auto"), ("Top of the stock", "stock"),
+                                              ("Top of the part", "part")),
+                        "Automatic: the top of the part after a Face operation, else the top of the stock")
         if kind == "face":
             form.number("depth", "Depth:", 0.0, 10000.0, " mm", 0.5, special="to the part", none=True,
                         tip="How much is taken off the stock; 0 = down to the top of the part")
-        elif kind != "drill":
+        elif kind in ("profile", "pocket"):
             auto = "Through the part" if kind == "profile" else "Floor of the pocket"
             form.choice("bottom", "Ends at:", ((auto, "auto"), ("Depth", "value")),
                         "With Depth a sketch contour is also cut into the solid part, with a warning")
             form.number("depth", "Depth:", 0.0, 10000.0, " mm", 1.0, tip="Measured from the top of the part")
             form.number("extra", "Deeper by:", 0.0, 100.0, " mm", 0.1,
                         tip="Below the part when cutting through, into the board under it")
-        else:
+        elif kind == "drill":
             form.number("breakthrough", "Break-through:", 0.0, 100.0, " mm", 0.1,
                         tip="How far the full diameter of the drill comes out of a through hole")
             form.choice("bottom", "Sketch points:", (("As deep as the hole", "auto"), ("Depth", "value")),
@@ -3286,8 +3640,11 @@ class CamDialog(QDialog):
                         tip="Of the drill tip below the top of the part, where the part has no hole or a smaller one")
         if kind != "drill":
             form.number("stepdown", "Step down:", 0.0, 1000.0, " mm", 0.1, special=_AUTO,
-                        tip="Depth of one pass; 0 = half the diameter, never more than the flute length")
-        form.section("How to cut")
+                        tip="Depth of one pass; 0 = " + (
+                            "a quarter of the diameter, less for a slim tip" if kind in NEW_KINDS else
+                            "half the diameter, never more than the flute length"))
+        if kind != "engrave":
+            form.section("How to cut")
         if kind == "face":
             form.percent("stepover", "Step over:", 5.0, 100.0, "Distance of the lanes, of the diameter")
             form.choice("angle", "Direction:", (("Along X", 0), ("Along Y", 90)))
@@ -3318,7 +3675,9 @@ class CamDialog(QDialog):
             form.number("floor_allowance", "Leave on floor:", 0.0, 100.0, " mm", 0.1)
             form.choice("entry", "Goes down:", (("On a helix", "helix"), ("On a ramp", "ramp"),
                                                 ("Straight", "plunge")))
-        else:
+        elif kind == "chamfer":
+            form.choice("direction", "Direction:", (("Climb", "climb"), ("Conventional", "conventional")))
+        elif kind == "drill":
             form.choice("cycle", "Drilling:", (("In one go", "plain"), ("Pull out fully", "peck"),
                                                ("Break the chip", "chip")),
                         "Pull out fully brings the chips out of deep holes")
@@ -3380,6 +3739,7 @@ class CamDialog(QDialog):
                 status = "missing"
             self._status[id(component)] = status
         self._sketch_state = {}
+        engraved = {ref["name"] for op in self.job["operations"] if op["kind"] == "engrave" for ref in op["geometry"]}
         for sketch in self.job["sketches"]:
             live = self._live_sketch(sketch)
             if sketch.get("damaged"):
@@ -3388,7 +3748,9 @@ class CamDialog(QDialog):
                 state = "missing"
             else:
                 try:
-                    state = "ok" if sketch_matches(sketch, live) else "outdated"
+                    # (a copy made by version 1 does not know the open lines: Update brings them)
+                    whole = "chains" in sketch or sketch["name"] not in engraved
+                    state = "ok" if whole and sketch_matches(sketch, live) else "outdated"
                 except Exception as ex:
                     cad._dbg(f"CAM sketch status failed: {ex}")
                     state = "outdated"
@@ -3489,8 +3851,13 @@ class CamDialog(QDialog):
             e.ignore()
             return
         self._program_timer.stop()
+        self._edge_timer.stop()
         self._drop_worker()
         self._drop_play()
+        worker, self._edge_worker = self._edge_worker, None
+        if worker is not None:                     # (a thread must not outlive its object)
+            worker.blockSignals(True)
+            worker.wait()
         for component in self.job["components"]:      # GL buffers belong to this window's view
             for body in component["bodies"]:
                 body.pop("_render", None)
@@ -4009,11 +4376,11 @@ class CamDialog(QDialog):
         self._after_setup_change()
 
     def _tool_choices(self, kind):
-        """The job's own tools of the right type, then those of the library it does not have."""
-        wanted = "drill" if kind == "drill" else "flat"
-        own = [tool for tool in self.job["tools"] if tool["kind"] == wanted]
-        taken = {tool["uid"] for tool in own}
-        return own + [tool for tool in LIBRARY["tools"] if tool["kind"] == wanted and
+        """The job's own tools of the right type, then those of the library it does not have. kind: also the
+        whole operation (a V-carve does not take every tool of an engraving)."""
+        own = [tool for tool in self.job["tools"] if paths.tool_fits(kind, tool)]
+        taken = {tool["uid"] for tool in self.job["tools"]}
+        return own + [tool for tool in LIBRARY["tools"] if paths.tool_fits(kind, tool) and
                       tool["uid"] not in taken]
 
     def _show_operation(self, op):
@@ -4025,13 +4392,17 @@ class CamDialog(QDialog):
             if job_tool(self.job, op["tool"]) is None:
                 combo.addItem("— choose a tool —")
                 combo.setItemData(0, op["tool"], Qt.UserRole)
-            for tool in sorted(self._tool_choices(kind), key=lambda t: (t["diameter"], t["number"])):
+            for tool in sorted(self._tool_choices(op), key=lambda t: (
+                    t["kind"] == "flat" and kind == "engrave", t["diameter"], t["number"])):
                 combo.addItem(tool_label(tool))
                 combo.setItemData(combo.count() - 1, tool["uid"], Qt.UserRole)
-                combo.setItemData(combo.count() - 1, f"Ø {tool['diameter']:g} mm, {tool['flutes']} flutes, "
+                cone = f"{tool['tip_angle']:g}°, tip {tool['tip_width']:g} mm wide, " if tool["kind"] == "vbit" else ""
+                combo.setItemData(combo.count() - 1, f"Ø {tool['diameter']:g} mm, {cone}{tool['flutes']} flutes, "
                                   f"cuts {tool['flute_length']:g} mm deep", Qt.ToolTipRole)
-            # the closed list is as wide as the other fields, the open one shows whole names
-            combo.view().setMinimumWidth(max(FIELD_WIDTH, combo.view().sizeHintForColumn(0) + 30))
+            # (the closed list is as wide as the panel, the open one always shows whole names)
+            combo.view().setMinimumWidth(max(_field_width(), combo.view().sizeHintForColumn(0) + 30))
+            now = job_tool(self.job, op["tool"])
+            combo.setToolTip(tool_label(now) if now else "")
         finally:
             form._loading = False
         form.uid = op["uid"]
@@ -4049,6 +4420,9 @@ class CamDialog(QDialog):
             visible.update({"tabs.width": op["tabs"]["count"] > 0, "tabs.height": op["tabs"]["count"] > 0,
                             "stock_to_leave": op["side"] != "on", "finish": op["side"] != "on",
                             "lead": op["side"] != "on"})
+        if kind == "engrave":
+            visible = {"level": op["surface"] == "value", "depth": op["mode"] == "line",
+                       "max_depth": op["mode"] == "carve"}
         if kind == "drill":
             sketch = any(ref["kind"] == "sketch" for ref in op["geometry"])
             visible.update(peck=op["cycle"] != "plain", bottom=sketch, depth=sketch and op["bottom"] == "value")
@@ -4060,12 +4434,15 @@ class CamDialog(QDialog):
         """What "automatic" stands for right now, in the fields themselves."""
         form, tool = self.forms[op["kind"]], job_tool(self.job, op["tool"])
         notes = ""
-        words = {key: _AUTO for key in ("speed", "feed", "plunge", "stepdown", "peck")}
+        words = {key: _AUTO for key in ("speed", "feed", "plunge", "stepdown", "peck", "tip_below")}
         if tool is not None:
+            width = None                           # (a cone: what its toolpath really cuts with, once it is known)
+            if self._operation_state(op)[0] == "ok":
+                width = self._results[op["uid"]].get("width")
             try:
-                data = paths.cutting_data(op, tool, self.job["material"], self.job["machine"])
+                data = paths.cutting_data(op, tool, self.job["material"], self.job["machine"], width)
                 free = paths.cutting_data(dict(op, speed=0.0, feed=0.0, plunge=0.0), tool,
-                                          self.job["material"], self.job["machine"])
+                                          self.job["material"], self.job["machine"], width)
                 for key, unit in (("speed", "rpm"), ("feed", "mm/min"), ("plunge", "mm/min")):
                     if free.get(key):
                         words[key] = f"auto  {free[key]:.0f} {unit}"
@@ -4073,11 +4450,16 @@ class CamDialog(QDialog):
                                  for note in data.get("notes") or ())
             except (paths.CamError, KeyError, TypeError, ValueError, ZeroDivisionError) as ex:
                 notes = str(ex)
-            words["stepdown"] = f"auto  {min(0.5 * tool['diameter'], tool['flute_length']):g} mm"
+            words["stepdown"] = f"auto  {paths.automatic_stepdown(tool):.4g} mm"
             words["peck"] = f"auto  {tool['diameter']:g} mm"
+            if tool["kind"] == "vbit":
+                words["tip_below"] = f"auto  {paths.automatic_tip_below(op, tool):g} mm"
         for key, text in words.items():
             if key in form.fields:
                 form.fields[key][1].setSpecialValueText(text)
+                form.fields[key][1].lineEdit().setCursorPosition(0)       # (else a long one shows its end)
+        if op["kind"] in NEW_KINDS:
+            self._cone_notes[op["kind"]].setText(cone_text(op, tool))
         self._notes_labels[op["kind"]].setText(notes)
         self._notes_labels[op["kind"]].setVisible(bool(notes))
 
@@ -4117,11 +4499,14 @@ class CamDialog(QDialog):
             op["tabs"][key[5:]] = value
         else:
             op[key] = value
+            fitted = self._fit_engraver(op) if key == "mode" else ""
+            if fitted:
+                self._set_status(fitted)
         self._changed()
         self._refresh_operation_items()
         if op is not self._operation():
             return
-        if key in ("tool", "bottom", "side", "cycle", "tabs.count"):
+        if key in ("tool", "bottom", "side", "cycle", "tabs.count", "mode", "surface"):
             self._show_page()
         else:
             self._show_automatic(op)
@@ -4316,12 +4701,19 @@ class CamDialog(QDialog):
         lost += self._refresh_holes()
         if lost:
             failed.append(f"{lost} picked face(s) or hole(s) no longer exist: pick others")
+        textless = []
+        for op in self.job["operations"]:              # (said now and not only by the next calculation)
+            for ref in op.get("geometry") or ():
+                sketch = next((s for s in self.job["sketches"] if s["name"] == ref.get("name")), None)
+                if ref["kind"] == "sketch" and ref.get("loop") == paths.TEXT and sketch and not sketch.get("text_loops"):
+                    textless.append(f"{op['name']}: the sketch '{sketch['name']}' has no text any more")
         self._refresh_all()
         self._changed()
         self._set_status((f"Updated {', '.join(updated)}" if updated else "") +
                          (f"   Check the picked face of {'; '.join(moved)}" if moved else "") +
                          (f"   Check the sketch contour of {'; '.join(drawn)}" if drawn else "") +
                          self._shifted_note(shifted) +
+                         ("   Check — " + "; ".join(textless) if textless else "") +
                          ("   Not updated — " + "; ".join(failed) if failed else ""))
 
     def _parts_below(self):
@@ -4404,6 +4796,39 @@ class CamDialog(QDialog):
             QApplication.restoreOverrideCursor()
         return self._geometry
 
+    def _upper_edges(self):
+        """All upper edges of the part for the view, or None as long as they are not known: a thread looks for them
+        (two seconds for a plate with 130 holes) and they are drawn when it is done."""
+        key = paths.geometry_key(self.job)
+        if self._edges_key == key:
+            return self._edges
+        if self._edge_worker is None:              # (not at once: who adds a chamfer prepares the part next)
+            self._edge_timer.start()
+        return None
+
+    def _find_edges(self):
+        key = paths.geometry_key(self.job)
+        if self._edge_worker is not None or self._edges_key == key or job_part_box(self.job) is None:
+            return
+        geometry = self._geometry if self._geometry_key == key else None
+        worker = self._edge_worker = CamWorker(job_state(self.job), {"geometry": geometry}, work=find_edges)
+        worker.succeeded.connect(lambda result: self._on_edges(worker, key, result))
+        worker.failed.connect(lambda _text: self._on_edges(worker, key, None))
+        worker.start()
+
+    def _on_edges(self, worker, key, result):
+        """result: None when the part cannot be used (Generate says why)."""
+        if worker is not self._edge_worker:
+            return
+        worker.wait()
+        worker.deleteLater()
+        self._edge_worker = None
+        self._edges, self._edges_key = result and result["edges"], key
+        if result is not None and self._geometry is None and self._worker is None and \
+                key == paths.geometry_key(self.job):
+            self._geometry, self._geometry_key = result["geometry"], key
+        self._refresh_geometry_view()              # (another part by now: they are looked for again)
+
     def _add_operation(self, kind):
         """A new operation behind the selected one, on what is picked at the moment."""
         if self._worker is not None:
@@ -4412,9 +4837,7 @@ class CamDialog(QDialog):
             QMessageBox.information(self, KIND_TITLES[kind], "Import a part first (Import → Parts of the "
                                                              "open project).")
             return
-        wanted = {"face": (), "profile": ("face", "hole", "sketch", "outline"),
-                  "pocket": ("face", "hole", "sketch"), "drill": ("hole", "sketch")}[kind]
-        refs = [copy.deepcopy(ref) for ref in self._picked if ref["kind"] in wanted]
+        refs = [copy.deepcopy(ref) for ref in self._picked if ref["kind"] in OPERATION_REFS[kind]]
         if kind == "pocket":                       # only a face that looks up can be a floor
             up = job_axes(self.job)[2]
             refs = [ref for ref in refs if ref["kind"] != "face" or float(up @ ref["signature"][3:6]) > 0.999]
@@ -4447,7 +4870,12 @@ class CamDialog(QDialog):
         self._changed()
         self._rebuild_tree()
         self._show_page()
-        if not op["geometry"] and kind in ("pocket", "drill"):
+        if kind == "engrave" and not op["geometry"]:
+            self._set_status(f"Added {op['name']} — From a sketch: choose the sketch with the lines or the text")
+        elif kind == "chamfer" and op["geometry"] == [{"kind": "edges"}]:
+            self._set_pick("faces")
+            self._set_status("All upper edges get the chamfer; click faces or holes to take only theirs")
+        elif not op["geometry"] and kind in ("pocket", "drill"):
             self._set_pick("faces")
             self._set_status("Click the floor of a pocket or the wall of a hole in the view" if kind == "pocket"
                              else "Click the holes in the view, or take All holes")
@@ -4497,11 +4925,15 @@ class CamDialog(QDialog):
     def _ref_text(self, ref):
         if ref["kind"] == "outline":
             return "Outline of the part"
+        if ref["kind"] == "edges":
+            return "All upper edges of the part"
         if ref["kind"] == "sketch":
             state = {"outdated": "  (outdated)", "missing": "  (missing in the project)", "damaged": "  (damaged)"}.get(
                 self._sketch_state.get(ref["name"]), "")
-            return f"Sketch {ref['name']}, " + ("all contours" if ref["loop"] is None
-                                                else f"contour {ref['loop'] + 1}") + state
+            op = self._operation()
+            along = op is not None and op["kind"] == "engrave" and op["mode"] == "line"
+            which = {None: "all lines" if along else "all contours", paths.TEXT: "only the text"}
+            return f"Sketch {ref['name']}, " + (which.get(ref["loop"]) or f"contour {ref['loop'] + 1}") + state
         zero = self._origin_point()
         zero = np.zeros(3) if zero is None else zero
         if ref["kind"] == "hole" and ref.get("setup"):
@@ -4555,7 +4987,7 @@ class CamDialog(QDialog):
                 size = ref["d"]
             elif ref["kind"] == "sketch":
                 sketch = next((s for s in self.job["sketches"] if s["name"] == ref["name"]), {"loops": []})
-                loops = sketch["loops"] if ref["loop"] is None else sketch["loops"][ref["loop"]:][:1]
+                loops = [sketch["loops"][k] for k in paths.loop_numbers(sketch, ref["loop"]) or ()]
                 size = next((2.0 * loop["segs"][0]["r"] for loop in loops
                              if len(loop["segs"]) == 1 and loop["segs"][0]["kind"] == "circle"), None)
             if size is not None:
@@ -4571,6 +5003,28 @@ class CamDialog(QDialog):
         op["tool"] = self._use_tool(best["uid"])["uid"]
         return f" — tool: {best['name']}"
 
+    def _fit_engraver(self, op):
+        """A tool that cannot make what the engraving shall do now is changed; returns a text for the status."""
+        tool, choices = job_tool(self.job, op["tool"]), self._tool_choices(op)
+        if op["kind"] != "engrave" or tool is None or paths.tool_fits(op, tool) or not choices:
+            return ""
+        best = min(choices, key=lambda t: (abs(t["tip_angle"] - 60.0), abs(t["diameter"] - 6.0)))
+        op["tool"] = self._use_tool(best["uid"])["uid"]
+        self._follow_tool(op, tool, self.job["material"])
+        return f"A V-carve needs a tool with a cutting tip — tool: {best['name']}"
+
+    def _suit_engraving(self, op, snapshot, loop):
+        """The first sketch of an engraving says how it is cut: text is carved, open lines alone can only be followed.
+        Everything else stays as the user has it. Returns a note for the status."""
+        letters, loops = snapshot["text_loops"], snapshot["loops"]
+        only_text = loop == paths.TEXT or letters and len(letters) == len(loops) and not snapshot["chains"]
+        mode = "carve" if only_text else op["mode"] if loops else "line"
+        if mode == op["mode"]:
+            return ""
+        op["mode"] = mode
+        notes = ["", "text: V-carve" if only_text else "open lines: along the lines", self._fit_engraver(op)]
+        return " — ".join(notes if notes[-1] else notes[:-1])
+
     def _toggle_ref(self, ref, note=""):
         """note: what else the status has to say."""
         target = self._geometry_target()
@@ -4581,8 +5035,9 @@ class CamDialog(QDialog):
                 break
         else:
             op = self._operation()
-            if op is not None and op["kind"] == "profile":      # a pick replaces the whole outline
-                target[:] = [other for other in target if other["kind"] != "outline"]
+            whole = {"profile": "outline", "chamfer": "edges"}.get(op["kind"]) if op is not None else None
+            if whole:                              # a pick replaces the whole outline, or all edges
+                target[:] = [other for other in target if other["kind"] != whole]
             target.append(ref)
             fitted = self._fit_drill(op) if op is not None and op["kind"] == "drill" and len(target) == 1 else ""
             self._set_status(f"Picked: {self._ref_text(ref)}{fitted}{note}")
@@ -4599,12 +5054,20 @@ class CamDialog(QDialog):
         op["geometry"] = [ref for row, ref in enumerate(op["geometry"]) if row not in rows]
         self.forms[op["kind"]].geometry.clearSelection()
         self._geometry_changed()
+        empty = op["kind"] == "chamfer" and not op["geometry"]
+        self._set_status(f"Taken out of the list: {len(rows)}" + (
+            " — nothing is picked now: click faces or holes, or press All edges" if empty else ""))
 
-    def _use_outline(self):
+    def _use_whole(self, kind):
+        """The outline or all upper edges of the part instead of what was picked."""
         op = self._operation()
         if op is not None and self._worker is None:
-            op["geometry"] = [{"kind": "outline"}]
+            kept = []
+            if op["kind"] == "chamfer" and kind == "outline":      # (it goes together with holes there)
+                kept = [ref for ref in op["geometry"] if ref["kind"] not in ("outline", "edges")]
+            op["geometry"] = kept + [{"kind": kind}]
             self._geometry_changed()
+            self._set_status(f"Picked: {self._ref_text(op['geometry'][-1])}")
 
     def _add_holes(self, same_size):
         op, geometry = self._operation(), None
@@ -4618,11 +5081,17 @@ class CamDialog(QDialog):
             rows = [index.row() for index in self.forms[op["kind"]].geometry.selectedIndexes()]
             picked = [ref for ref in ([op["geometry"][row] for row in rows if row < len(op["geometry"])] or
                                       op["geometry"][::-1]) if ref["kind"] == "hole"]
+            if not picked and op["kind"] == "chamfer":      # (the size of a cone says nothing about a hole)
+                self._set_status("Mark a hole in the list or click one in the view first: all holes as large as it are "
+                                 "added")
+                return
             tool = job_tool(self.job, op["tool"])
             size = picked[0]["d"] if picked else tool["diameter"] if tool else None
             holes = [hole for hole in holes if size is not None and abs(hole["d"] - size) < 0.05]
         new = [hole for hole in holes if not any(self._same_ref(hole, ref) for ref in op["geometry"])]
         first = not op["geometry"]
+        if op["kind"] == "chamfer" and new:        # (they replace the whole part, as a pick does)
+            op["geometry"][:] = [ref for ref in op["geometry"] if ref["kind"] != "edges"]
         op["geometry"].extend(new)
         fitted = self._fit_drill(op) if first and new and op["kind"] == "drill" else ""
         self._geometry_changed()
@@ -4646,21 +5115,34 @@ class CamDialog(QDialog):
                 menu.addAction(f"{entry['name']}   (not parallel to the table)").setEnabled(False)
                 continue
             loops, points = snapshot["loops"], snapshot.get("points") or []
-            if not loops and not points:
-                menu.addAction(f"{entry['name']}   (no closed contour)").setEnabled(False)
+            engrave = op is not None and op["kind"] == "engrave"
+            carve = engrave and op["mode"] == "carve"
+            chains = snapshot["chains"] if engrave else []
+            if not loops and not chains and (engrave or not points):
+                missing = "nothing to engrave" if engrave else "no closed contour"
+                menu.addAction(f"{entry['name']}   ({missing})").setEnabled(False)
                 continue
-            if len(loops) < 2:
+            letters = snapshot["text_loops"] if engrave else []
+            mixed = bool(letters) and (bool(chains) or len(letters) < len(loops))
+            if len(loops) < 2 and not mixed:
                 menu.addAction(entry["name"], lambda e=entry: self._add_sketch(e, None))
                 continue
             sub = menu.addMenu(entry["name"])
-            sub.addAction("All contours", lambda e=entry: self._add_sketch(e, None))
+            if mixed:                              # (a sign: its frame or its lines are for another operation)
+                sub.addAction("Only the text", lambda e=entry: self._add_sketch(e, paths.TEXT))
+            whole = "All lines and contours" if engrave else "All contours"
+            if letters and not mixed:
+                whole = "The whole text"
+            sub.addAction(whole, lambda e=entry: self._add_sketch(e, None))
             sub.addSeparator()
             for index, loop in enumerate(loops[:40]):
                 size = np.ptp(_outline(loop), axis=0)
-                count = _islands(loops, index) if op is not None and op["kind"] == "pocket" else 0
+                count = _islands(loops, index, carve) if carve or op is not None and op["kind"] == "pocket" else 0
                 sub.addAction(f"Contour {index + 1}   {size[0]:.4g} × {size[1]:.4g} mm" +
-                              (f"   ({_islands_text(count)})" if count else ""),
+                              (f"   ({_islands_text(count, carve)})" if count else ""),
                               lambda e=entry, i=index: self._add_sketch(e, i))
+            if len(loops) > 40:
+                sub.addAction(f"… and {len(loops) - 40} more contours: only together with the others").setEnabled(False)
         if not sketches:
             menu.addAction("The project has no sketches").setEnabled(False)
 
@@ -4688,6 +5170,8 @@ class CamDialog(QDialog):
                 note = f"   The sketch was read again. Check the contour of {'; '.join(changed)}"
         self._sketch_state[entry["name"]] = "ok"
         ref = {"kind": "sketch", "name": entry["name"], "loop": loop}
+        if op["kind"] == "engrave" and not op["geometry"]:
+            note = self._suit_engraving(op, snapshot, loop) + note
         count = _islands(snapshot["loops"], loop) if op["kind"] == "pocket" else 0
         if count and not any(self._same_ref(other, ref) for other in op["geometry"]):
             note = f" — {_islands_text(count)}, All contours keeps {'it' if count == 1 else 'them'}" + note
@@ -4735,19 +5219,27 @@ class CamDialog(QDialog):
                 if sketch is None:
                     continue
                 O, u, v = (np.asarray(vector, float) for vector in sketch["frame"][:3])
-                for index, loop in enumerate(sketch["loops"]):
-                    if ref["loop"] is None or ref["loop"] == index:
-                        flat = _outline(loop)
-                        curve((O + flat[:, :1] * u + flat[:, 1:] * v) @ axes.T, color)
+                drawn = [_outline(sketch["loops"][index]) for index in paths.loop_numbers(sketch, ref["loop"]) or ()]
+                if op is not None and op["kind"] == "engrave" and op["mode"] == "line" and ref["loop"] is None:
+                    drawn += [np.array(chain["pts"], float) for chain in sketch.get("chains") or ()]
+                for flat in drawn:
+                    curve((O + flat[:, :1] * u + flat[:, 1:] * v) @ axes.T, color)
                 pixel = 1.5
                 for x, y in (sketch.get("points") or []) if ref["loop"] is None else []:
                     for a, b in ((u, v), (v, u)):
                         curve(np.array([O + x * u + y * v - pixel * a, O + x * u + y * v + pixel * a]) @ axes.T,
                               color)
+            elif ref["kind"] == "edges":
+                edges = self._upper_edges()
+                if edges is not None and len(edges):
+                    lines.append(edges)
+                    colors.append(np.tile(color, (len(edges), 1)))
             elif ref["kind"] == "outline" and box is not None and self._geometry is not None and \
                     self._geometry_key == paths.geometry_key(self.job):
                 # (only when the part is prepared: it is not worth a wait)
                 for loop in self._geometry.outline():
+                    if loop["depth"]:              # (a through hole or a window: "All holes" means those)
+                        continue
                     flat = _outline(loop)
                     curve(np.c_[flat, np.full(len(flat), box[1][2])], color)
         self.view.face_overlays = faces
@@ -4767,7 +5259,7 @@ class CamDialog(QDialog):
         if mode is None and self.status.text() in PICK_HINTS.values():
             self._set_status("")
         for widget, on in [(self.act_pick, mode == "faces"), (self.btn_pick_origin, mode == "origin")] + \
-                [(self.forms[kind].pick, mode == "faces") for kind in OPERATION_KINDS if kind != "face"]:
+                [(self.forms[kind].pick, mode == "faces") for kind in OPERATION_KINDS if self.forms[kind].pick]:
             blocked = widget.blockSignals(True)
             widget.setChecked(on)
             widget.blockSignals(blocked)
@@ -4821,6 +5313,9 @@ class CamDialog(QDialog):
         if geometry is None:
             return
         kind = op["kind"] if op is not None and op["kind"] != "face" else None
+        if kind == "engrave":
+            self._set_status("An engraving takes its lines from a sketch: press From a sketch")
+            return
         entry, face = hit["entry"], hit["face"]
         level = 0.0
         if entry is not None and face >= 0:
@@ -4835,8 +5330,10 @@ class CamDialog(QDialog):
         if hole is not None:
             self._toggle_ref(hole)
         elif entry is not None:
-            self._set_status("That is no hole along the spindle" if kind == "drill" else
-                             "Pick a face that looks to the spindle or the wall of a hole")
+            self._set_status({
+                "drill": "That is no hole along the spindle",
+                "chamfer": "Pick the flat face beside the edge (a chamfer it has already is found by itself) or the "
+                           "wall of a hole"}.get(kind, "Pick a face that looks to the spindle or the wall of a hole"))
 
     def _on_origin_picked(self, item):
         if self._pick != "origin":
@@ -4881,7 +5378,7 @@ class CamDialog(QDialog):
                             if op["tool"] == item["uid"]:
                                 self._follow_tool(op, old, self.job["material"])
                         for op in self.job["operations"]:       # its type may have changed
-                            if op["tool"] == item["uid"] and (op["kind"] == "drill") != (item["kind"] == "drill"):
+                            if op["tool"] == item["uid"] and not paths.tool_fits(op, item):
                                 self._set_status(f"{op['name']}: '{item['name']}' does not fit, choose another tool")
                     else:
                         self.job["machine"] = copy.deepcopy(item)
@@ -5177,6 +5674,7 @@ class CamDialog(QDialog):
         reason = self._why_nothing_plays()
         self.view.path_end = None
         self.lbl_clock.setText(""); self.lbl_next.setText("")
+        self.lbl_next.hide()                       # (the reason needs the whole line)
         if timeline is None or not len(timeline["codes"]):
             self.view.path_shown = self.view.tool_marker = None
             self.view.tool_inside = False
@@ -5269,6 +5767,9 @@ class CamDialog(QDialog):
         self.lbl_move.setText(text)
         self.lbl_move.setToolTip("")
         self.lbl_next.setToolTip(note)
+        if self.lbl_next.isHidden():
+            self.lbl_next.show()
+            self.layout().activate()               # (the width it gets counts below)
         self.lbl_next.setText(self.lbl_next.fontMetrics().elidedText(note, Qt.ElideRight, max(self.lbl_next.width(), 80)))
         if color != self.lbl_next.property("color"):
             self.lbl_next.setProperty("color", color)
@@ -5719,7 +6220,11 @@ class CamDialog(QDialog):
         item = self._shown_issues[index]
         if item["op"] is not None and job_operation(self.job, item["op"]) is not None:
             self._select(f"op:{item['op']}")
-        self.view.issue_point = None if item["point"] is None else [float(v) for v in item["point"]]
+        point, place = item["point"], re.search(r"\bnear x (-?\d+(?:\.\d+)?) y (-?\d+(?:\.\d+)?)", item["text"])
+        box = job_part_box(self.job)
+        if point is None and place is not None and box is not None:        # (the calculation names it in its text only)
+            point = float(place[1]), float(place[2]), box[1][2]
+        self.view.issue_point = None if point is None else [float(v) for v in point]
         piece = self._piece_of(item)
         if piece is not None and not self._preparing():
             self._pause(False)
@@ -5737,7 +6242,7 @@ class CamDialog(QDialog):
             QMessageBox.information(self, "CAM", "Import a part first (Import → Parts of the open project).")
             return
         if not enabled_operations(self.job):
-            QMessageBox.information(self, "CAM", "Add an operation first: Face, Profile, Pocket or Drill.")
+            QMessageBox.information(self, "CAM", f"Add an operation first: {', '.join(KIND_TITLES.values())}.")
             return
         self._set_pick(None)
         self._program_timer.stop()
@@ -5830,12 +6335,23 @@ class CamDialog(QDialog):
         words = [f"{errors} error(s)"] * bool(errors) + [f"{warnings} warning(s)"] * bool(warnings)
         self._set_status(("Checked" if result["issues"] is not None else "Toolpaths calculated") + ": " +
                          (", ".join(words) + " — see Messages" if words else "no problems found"
-                          if result["issues"] is not None else "up to date"))
+                          if result["issues"] is not None else "up to date") + self._deepest_note())
         if errors or result["issues"] is not None:
             self.tabs.setCurrentIndex(1)
         if not same:
             self._after = ""                       # e.g. a part was renamed in the main window
             self._set_status("The job changed meanwhile — start again")
+
+    def _deepest_note(self):
+        """How deep the V-carves go, for the status: that of the selected operation, else all of them. Nobody can
+        see it before the calculation, and it decides whether Largest depth is needed."""
+        carved = {}
+        for op in enabled_operations(self.job):
+            for _severity, code, text in (self._results.get(op["uid"]) or {}).get("messages", ()):
+                if code == "deepest":
+                    carved[op["uid"]] = f"{op['name']}: {text}"
+        texts = [carved[self._selected[3:]]] if self._selected[3:] in carved else list(carved.values())
+        return "   " + "  ".join(texts[:3]) if texts else ""
 
     def _on_failed(self, text, worker):
         if worker is not self._worker:
@@ -5880,8 +6396,7 @@ class CamDialog(QDialog):
         warnings = [item for item in issues if item["severity"] == "warning"]
         names = {op["uid"]: op["name"] for op in self.job["operations"]}
         def listed(items):
-            # what must not go by unread stands first, all of it
-            first = [item for item in items if item["code"] in ("solid", "moved", "neighbour", "tabs")]
+            first = [item for item in items if item["code"] in READ_FIRST]      # (all of them)
             items = first + [item for item in items if item not in first]
             most = max(10, len(first))
             lines = [f"• {names[item['op']] + ': ' if item['op'] in names else ''}{self._work_text(item['text'])}"

@@ -13,7 +13,10 @@ simplecad_cam.py, not an add-on of its own).
     machine and an exact test of the tool against the walls.
   * A toolpath may say that the user lets it cut into the solid part, and where ("allowed", see
     paths.generate). It is held to exactly that; for the operations after it the part is what is
-    really gone then, not what was allowed to go.
+    really gone then, not what was allowed to go. A chamfer is held to a strip of its own width along
+    an edge of the part, an engraving to its own depth.
+  * A V-bit (also chamfer mills and engraving cutters) is a cone with a flat tip: its cut is reckoned
+    exactly at every cell, and the exact test looks at it height by height.
   * run_time() estimates the machining time with the acceleration of the machine.
 
 Coordinates: toolpaths, stock and problems are in setup coordinates, G-code in work coordinates
@@ -21,11 +24,15 @@ Coordinates: toolpaths, stock and problems are in setup coordinates, G-code in w
 
 Codes of the problems check() reports
   errors:   nothing, missing, outdated, toolpath, clearance, feed, speed, arc, program, travel, rapid,
-            gouge, plunge, sideways, flute_length, stick_out, pass_depth, loose (and the errors of a
-            toolpath's messages)
+            gouge, plunge, sideways, flute_length, stick_out, pass_depth, loose, through (an engraving or
+            a chamfer goes through the part), beside, air (an engraving that lies beside the part or above
+            its surface) (and the errors of a toolpath's messages)
   warnings: empty, feed_capped, speed_capped, speed_low, spinup, retract, travel_unknown, tool_data,
             plunge, table, origin, tabs (cut by another operation), neighbour (a contour of another
-            operation loses its wall), gouge (only for a contour of the part cut "on" the line)
+            operation loses its wall), gouge (only for a contour of the part cut "on" the line), through
+            (little is left below an engraving), beside, air (some of it), outline (a V-carve does not reach
+            the drawn lines, a chamfer gets narrower than asked for), thin (chamfers on both sides of a wall
+            make it lower)
 """
 import copy, math, re, unicodedata
 from collections import defaultdict
@@ -44,6 +51,15 @@ WALL_FAR = 0.31                   # a little more than WALL_SEEN of the paths
 RAPID_GAP = 0.05                  # a rapid move stays at least this far above the material
 PLUNGE_LIMIT = 0.5                # straight down with a tool that does not cut at its centre
 TABLE_LIMIT = 0.5                 # below the stock without a warning
+CONE_STEP = 0.25                  # heights at which the cut of a V-bit counts for later operations
+STRAIGHT = 0.002                  # runs of tiny moves of a V-bit as straight as this are one
+FILM = 0.005                      # what is left of the part beside an allowed cut and thinner than this is rounding
+SCRATCH = 0.1                     # a V-carve that stays above this and does not reach its outline is none
+EDGE_FILM = 0.02                  # mm beside an edge where a wall that leans a hair under it is no roof
+AROUND = np.array([(1, 0), (-1, 0), (0, 1), (0, -1), (0.71, 0.71), (-0.71, -0.71), (0.71, -0.71), (-0.71, 0.71)])
+INTO_LOWER = 0.25                 # deeper than this into what lies lower than the engraved face: is that meant?
+LEFT_BELOW = 0.3                  # so much of the part should stay below a cut of a cone, THROUGH of the paths
+SPOTS = 0.25                      # distance of the points at which engravings and chamfers are looked at
 HOLDER_RADIUS = 20.0              # collet nut above the tool: must not meet the material
 CELLS, MAX_CELLS = 1.5e6, 6e6     # of the height map: usual number / most, for thin tools
 JUNCTION = 0.01                   # junction deviation of GRBL ($11)
@@ -298,9 +314,15 @@ def _number(microns):
 
 def _tool_text(tool):
     kind = {"flat": "flat end mill", "drill": "drill"}.get(tool.get("kind"), str(tool.get("kind") or "tool"))
-    size = f"{_float(tool.get('diameter')):g} mm {kind}"
-    name = str(tool.get("name") or "").strip()
-    text = size if not name or name == size else f"{name}, {size}"
+    size, name = f"{_float(tool.get('diameter')):g} mm", str(tool.get("name") or "").strip()
+    if tool.get("kind") == "vbit":
+        angle, tip = _float(tool.get("tip_angle"), 90.0), _float(tool.get("tip_width"))
+        kind = f"{angle:g} deg V-bit" + (f", tip {tip:g} mm" if tip > 0 else "")
+        numbers = {float(number) for number in re.findall(r"\d+(?:\.\d+)?", name)}
+        if {round(angle, 6), round(_float(tool.get("diameter")), 6)} <= numbers:     # (the name says it already)
+            size, kind = "", kind.partition(", ")[2]
+    size = f"{size} {kind}".strip()
+    text = ", ".join(dict.fromkeys(part for part in (name, size) if part))
     return f"tool {tool['number']}: {text}" if tool.get("number") is not None else text
 
 
@@ -1055,7 +1077,7 @@ class _Grid:
 
     def rows(self, a, b, radius):
         """the tool moving straight from a to b (n, 2) covers in every row one run of cells:
-        (piece, row, first column, end column)"""
+        (piece, row, first column, end column). radius: one, or one for every piece"""
         h = self.cell
         low = np.ceil((np.minimum(a[:, 1], b[:, 1]) - radius - self.y0)/h - 1e-9)
         high = np.floor((np.maximum(a[:, 1], b[:, 1]) + radius - self.y0)/h + 1e-9)
@@ -1066,6 +1088,7 @@ class _Grid:
             return own, own, own, own
         row = np.arange(len(own)) - np.repeat(np.cumsum(count) - count, count) + low[own]
         y = self.y0 + row*h
+        radius = radius if np.ndim(radius) == 0 else radius[own]
         left, right = np.full(len(own), np.inf), np.full(len(own), -np.inf)
         for p in (a, b):                            # round ends
             px, dy = p[own, 0], y - p[own, 1]
@@ -1163,15 +1186,18 @@ def _thin(a, b, own, step):
     return (a, b, own) if found is None else (a[found[0]], b[found[1]], own[found[0]])
 
 
-def _runs(kind, a, b, drill, top):
+def _runs(kind, a, b, drill, top, vbit=False, steep=False):
     """What the pieces a - b do to stock that ends at the height top, as runs that are cut together:
     (class of a piece, pieces that matter, first of these of every run and the end). Classes: 0 does not
-    matter, 1 rapid to check, 2 level cut, 3 ramp, 4 straight down"""
+    matter, 1 rapid to check, 2 level cut, 3 ramp, 4 straight down. For a V-bit level, up and down is all
+    the same (3); steep: what goes down steeper than 45 degrees stays by itself (4)"""
     flat, dz = np.hypot(*(b[:, :2] - a[:, :2]).T), b[:, 2] - a[:, 2]
     lowest, rapid, still = np.minimum(a[:, 2], b[:, 2]), kind == RAPID, flat < 1e-6
     what = np.where(np.abs(dz) < 1e-6, 2, 3)
-    what[(still | (np.abs(dz) > flat)) & (dz < 0)] = 4
-    if drill:
+    what[(still | (np.abs(dz) > flat + 1e-9)) & (dz < 0)] = 4       # (a ramp of 45 degrees is one, not a matter of rounding)
+    if vbit and steep:
+        what[what == 2] = 3
+    elif drill or vbit:
         what[~still & (what != 3)] = 3
     what[rapid] = 1
     what[rapid & (still & (dz >= 0) | (lowest >= top + RAPID_GAP))] = 0
@@ -1218,11 +1244,52 @@ def _reach(radius, cell):
 
 
 def _cone(tool):
-    """height of the drill tip per mm of radius, 0 for a flat tool"""
+    """height of the tip of a drill or V-bit per mm of radius, 0 for a flat tool"""
+    if tool.get("kind") == "vbit":
+        return 1.0/math.tan(math.radians(min(max(_float(tool.get("tip_angle"), 90.0), 5.0), 175.0)/2))
     if tool.get("kind") != "drill":
         return 0.0
     angle = _float(tool.get("tip_angle"), 118.0)
     return 1.0/math.tan(math.radians(min(max(angle if angle > 0 else 118.0, 30.0), 179.9)/2))
+
+
+def _tip(tool):
+    """radius of the flat tip of a V-bit"""
+    if tool.get("kind") != "vbit":
+        return 0.0
+    return min(max(_float(tool.get("tip_width")), 0.0), _float(tool.get("diameter")))/2
+
+
+def _wide(tool, height):
+    """radius of the tool at this height above its tip (one or an array); only a V-bit is not as wide everywhere"""
+    radius = _float(tool.get("diameter"))/2
+    if tool.get("kind") != "vbit":
+        return np.full(np.shape(height), radius)
+    return np.minimum(_tip(tool) + np.maximum(height, 0.0)/_cone(tool), radius)
+
+
+def _under_cone(px, py, a, b, tip, cone, radius):
+    """Height the lowest point of a V-bit has over the points p while its tip goes straight from a to b (n, 3) - or one
+    way (1, 3) for all points -, up, down or level: exact. inf where the tool does not come. tip: radius of its flat
+    end, cone: see _cone"""
+    d = b - a
+    long = np.hypot(d[:, 0], d[:, 1])
+    moves, unit = long > 1e-9, np.maximum(long, 1e-12)
+    ux, uy, m = (np.where(moves, d[:, k]/unit, 0.0) for k in range(3))
+    x, y = px - a[:, 0], py - a[:, 1]
+    u, off = x*ux + y*uy, np.where(moves, (x*uy - y*ux)**2, x*x + y*y)
+    half = radius*radius - off                      # the tool is over p from u - half to u + half of the way
+    here = half >= -1e-9*radius
+    half = np.sqrt(np.maximum(half, 0.0))
+    low, high = np.maximum(u - half, 0.0), np.minimum(u + half, long)
+    here &= low <= high + 1e-9
+    # it is lowest where the height falls as fast as the cone rises; within the flat end at its rim
+    steep = cone*cone - m*m
+    w = np.where(steep > 1e-12, np.abs(m)*np.sqrt(off/np.maximum(steep, 1e-12)), 1e9)
+    w = np.maximum(w, np.sqrt(np.maximum(tip*tip - off, 0.0)))
+    s = np.clip(u - np.sign(m)*w, low, np.maximum(low, high))
+    z = np.where(moves, a[:, 2], np.minimum(a[:, 2], b[:, 2])) + m*s
+    return np.where(here, z + np.maximum(np.sqrt((s - u)**2 + off) - tip, 0.0)*cone, np.inf)
 
 
 def simulate(job, toolpaths, geometry, cell=None, progress=None, cancelled=None):
@@ -1244,8 +1311,11 @@ def simulate(job, toolpaths, geometry, cell=None, progress=None, cancelled=None)
     box = np.array([np.maximum(box[0], low[:2] - reach), np.minimum(box[1], high[:2] + reach)])
     size = np.maximum(box[1] - box[0], 1e-3)
     if cell is None:
-        cell = max(math.sqrt(size[0]*size[1]/CELLS), 0.05, min(radii)/20)
-        cell = max(min(cell, min(radii)/1.5), math.sqrt(size[0]*size[1]/MAX_CELLS), 0.02)
+        # (a V-bit is only as wide as what it cuts)
+        thin = min([float(_wide(t["tool"], top - m.b[:, 2].min(initial=top))) for t, m in zip(toolpaths, moves)],
+                   default=3.0)
+        cell = max(math.sqrt(size[0]*size[1]/CELLS), 0.05, thin/20)
+        cell = max(min(cell, thin/1.5), math.sqrt(size[0]*size[1]/MAX_CELLS), 0.02)
     nx, ny = max(int(math.ceil(size[0]/cell)), 1), max(int(math.ceil(size[1]/cell)), 1)
     grid = _Grid(box[0, 0] + cell/2, box[0, 1] + cell/2, nx, ny, cell)
     x, y = grid.x0 + np.arange(nx)*cell, grid.y0 + np.arange(ny)*cell
@@ -1260,8 +1330,12 @@ def simulate(job, toolpaths, geometry, cell=None, progress=None, cancelled=None)
             progress(int(100*number/len(toolpaths)), f"Simulating {path.get('name') or 'operation'}")
         before = heights.copy()
         cut.run(path, m, r, _pass_depth(steps.get(path.get("op")), path["tool"]))
+        if path.get("kind") in ("engrave", "chamfer"):
+            result.problems += _through(path, result, before, geometry)
         tabs.look(number, before, heights)
-        own = _allowed(job, path)
+        own = _allowed(job, path, geometry)
+        if path.get("kind") == "engrave":
+            result.problems += _into_lower(path, result, before, geometry, own)
         if part.gone is not None:
             result.gone[path.get("op")] = part.gone.copy()
         found, severity = part.gouges(heights, before, own), "error"
@@ -1274,7 +1348,8 @@ def simulate(job, toolpaths, geometry, cell=None, progress=None, cancelled=None)
             depth, count, point = found
             result.problems.append(_problem(
                 severity, "gouge",
-                f"{path.get('name') or 'Operation'}: cuts {depth:.2f} mm into the part", path.get("op"), None, point))
+                f"{path.get('name') or 'Operation'}: cuts {depth:.2f} mm into the part near x {point[0]:.1f} "
+                f"y {point[1]:.1f}", path.get("op"), None, point))
     result.problems += tabs.problems(heights)
     if progress is not None:
         progress(100, "Simulated")
@@ -1291,7 +1366,8 @@ def _pass_depth(op, tool):
             return 0.0
         return max(_float(op.get("peck")) or diameter, 0.05*diameter)
     step = _float(op.get("stepdown"))
-    step = step if step > 0 else 0.5*diameter
+    if not step > 0:
+        step = min(1.5/_cone(tool), 0.25*diameter) if tool.get("kind") == "vbit" else 0.5*diameter
     return min(step, flutes) if flutes > 0 else step
 
 
@@ -1307,36 +1383,168 @@ def _lined(job, path):
     if op.get("kind") != "profile" or op.get("side") != "on" or not path.get("lines"):
         return None
     own = _allowed(job, path)
-    return _Allowed(list(path["lines"]) + (list(path["allowed"]) if own is not None else []))
+    return _Allowed(list(path["lines"]) + (_whole_items(path["allowed"]) if own is not None else []))
 
 
 # ── cuts the user allows in the solid part ────────────────────────────────────
-def _allowed(job, path):
-    """_Allowed of a toolpath, or None. Only an operation with a sketch and a depth of the user can
-    have one, whatever the toolpath says."""
-    op = _operation(job, path)
-    if not path.get("allowed") or op.get("kind") not in ("profile", "pocket", "drill") or op.get("bottom") != "value" or \
-            not any(ref.get("kind") == "sketch" for ref in op.get("geometry") or ()):
+def _allowed(job, path, geometry=None):
+    """_Allowed of a toolpath, or None. Only an operation with a sketch and a depth of the user, an engraving
+    of a sketch or a chamfer can have one, whatever the toolpath says. geometry: needed for a chamfer"""
+    op, items = _operation(job, path), _whole_items(path.get("allowed"))
+    kind = op.get("kind")
+    if not items:
         return None
-    return _Allowed(path["allowed"])
+    if kind == "chamfer":
+        known = {}
+        strips = [_strip(item, op, path["tool"], geometry, known) for item in items]
+        own = _Allowed([strip for strip in strips if strip is not None], True)
+        return own if own.items else None
+    if not any(ref.get("kind") == "sketch" for ref in op.get("geometry") or ()):
+        return None
+    if kind == "engrave":                           # not deeper than its settings say (0: automatic)
+        most = _float(op.get("depth" if op.get("mode") == "line" else "max_depth"))
+        items = [_on_its_face(item, geometry) for item in items if most <= 0 or
+                 _float(item.get("top"), math.inf) - _float(item.get("bottom"), -math.inf) <= most + 0.01]
+        if op.get("mode") == "carve":
+            drawn = _drawn(op, job, geometry)
+        else:
+            drawn = _drawn_lines(op, job, geometry, float(_wide(path["tool"], _float(op.get("depth"), 0.2))))
+        if drawn is not None:
+            items = [dict(item, region=(_section(item["region"]) ^ drawn).to_polygons()) for item in items]
+        own = _Allowed(items, True)
+        return own if own.items else None
+    return _Allowed(items) if kind in ("profile", "pocket", "drill") and op.get("bottom") == "value" else None
+
+
+def _whole_items(items):
+    """The items of "allowed" that say all they have to; of anything else nothing may be cut."""
+    if not isinstance(items, (list, tuple)):
+        return []
+    return [item for item in items if isinstance(item, dict) and isinstance(item.get("region"), (list, tuple)) and
+            all(isinstance(loop, (list, tuple, np.ndarray)) for loop in item["region"])]
+
+
+def _drawn(op, job, geometry):
+    """CrossSection a V-carve must stay in, from the copy of the sketch in the job and not from the toolpath. None when
+    the sketch does not tell it."""
+    import manifold3d as m3
+    picks, parts = defaultdict(list), []
+    for ref in op.get("geometry") or ():
+        if ref.get("kind") == "sketch":
+            picks[ref.get("name")].append(ref)
+    try:
+        for name, refs in picks.items():
+            loops = next(sketch for sketch in job.get("sketches") or () if sketch["name"] == name)
+            meant = _meant(loops, refs)
+            region = geometry.resolve({"kind": "sketch", "name": name, "loops": meant, "crossing": True}, job)["region"]
+            # (contours that cross each other are cut as one area: at least it stays inside of them)
+            parts += [region.cs] if region is not None else [
+                geometry.resolve({"kind": "sketch", "name": name, "loops": [number]}, job)["region"].cs
+                for number in meant]
+    except (ValueError, LookupError, StopIteration):        # (the path has said what is wrong with it)
+        return None
+    return m3.CrossSection.batch_boolean(parts, m3.OpType.Add).offset(0.01, m3.JoinType.Round, 2.0, 16)
+
+
+def _meant(sketch, refs):
+    """Numbers of the contours that bound what the references of a V-carve to one sketch stand for. A contour leaves those directly inside it standing when it is carved itself; what was picked inside of these counts again.
+    (Made anew here on purpose: an area nobody has picked must not pass because the toolpath thinks it was.)"""
+    loops, own, text = sketch["loops"], set(), set()
+    for ref in refs:
+        loop = ref.get("loop")
+        if loop == "text":
+            text.update(sketch.get("text_loops") or ())
+        else:
+            own.update(range(len(loops)) if loop is None else [int(loop)])
+    known = {}
+
+    def look(number):
+        """(does the contour bound what is carved, is the place just inside of it carved)"""
+        if number not in known:
+            parent = loops[number].get("parent")
+            _, inside = (False, False) if parent is None else look(parent)
+            bounds = number in own or number in text or inside and parent in own
+            known[number] = bounds, inside != bounds
+        return known[number]
+
+    return [number for number in range(len(loops)) if look(number)[0]]
+
+
+def _drawn_lines(op, job, geometry, half):
+    """CrossSection of the grooves an engraving along the lines may cut, `half` mm to both sides of the lines of the
+    sketches in the job; None when they do not tell it"""
+    import manifold3d as m3
+    bands, known = [], {sketch["name"] for sketch in job.get("sketches") or ()}
+    for ref in op.get("geometry") or ():
+        if ref.get("kind") == "sketch" and ref.get("name") in known:
+            try:
+                bands.append(geometry.line_band(ref, job).cs)
+            except (ValueError, LookupError):       # (the path has said what is wrong with it and cuts nothing of it)
+                continue
+    if not bands:
+        return None
+    return m3.CrossSection.batch_boolean(bands, m3.OpType.Add).offset(half + 0.01, m3.JoinType.Round, 2.0, 64)
+
+
+def _on_its_face(item, geometry):
+    """The item of an engraving without the level faces that lie lower than the engraved one: a drawing that hangs over the
+    edge of its face does not mean the floor of the recess beside it. "drawn" keeps the whole region."""
+    top, bottom = _float(item.get("top"), math.inf), _float(item.get("bottom"), -math.inf)
+    P = np.asarray(geometry.V, float)[np.asarray(geometry.T, np.int64)]
+    normal = np.cross(P[:, 1] - P[:, 0], P[:, 2] - P[:, 0])
+    level = normal[:, 2] > (1 - 1e-6)*np.maximum(np.linalg.norm(normal, axis=1), 1e-9)
+    heights = np.unique(np.round(P[level][:, :, 2].mean(1), 3))
+    region = _section(item["region"])
+    for z in heights[(heights > bottom) & (heights < top - 0.01)].tolist():
+        # (what ends within these 0.002 mm; the wider offset leaves the slivers of slopes out)
+        face = geometry.section_above(z - 1e-3) - geometry.section_above(z + 1e-3)
+        region = region - _thick(face, 0.02)
+    return dict(item, region=region.to_polygons(), drawn=item["region"])
+
+
+def _strip(item, op, tool, geometry, known):
+    """A chamfer may take a strip of its own width along an upper edge of the part and no more, whatever the
+    toolpath says: the item with its region held to that, None when nothing of it is left. known: a dictionary for what
+    chamfers of one height have in common"""
+    import manifold3d as m3
+    width, top = _float(op.get("width")), _float(item.get("top"), math.inf)
+    bottom = _float(item.get("bottom"), -math.inf)
+    if width <= 0 or not math.isfinite(top) or bottom < top - width*_cone(tool) - 0.01:
+        return None
+    if top not in known:
+        part = geometry.section_above(top - 1e-3)
+        inner = part.offset(-width - 0.02, m3.JoinType.Round, 2.0, 64)
+        # (a wall that stands on the edge is no edge)
+        known[top] = part - inner - geometry.section_above(top + 2e-3)
+    region = _section(item["region"]) ^ known[top]
+    return None if region.is_empty() else dict(item, region=region.to_polygons())
 
 
 class _Allowed:
-    """Where an operation may cut into the solid part: outlines with the height it may go down to there."""
-    def __init__(self, items):
-        self.items = []
+    """Where an operation may cut into the solid part: outlines with the height it may go down to there. topped: only
+    from the height "top" of the item down; what of the part stands higher there is not meant. (A pocket or a contour
+    of a sketch goes through everything above it.) drawn: for every item the outlines the user has drawn"""
+    def __init__(self, items, topped=False):
+        self.items, self.drawn, self.topped = [], [], topped
         for item in items:
-            loops = [np.asarray(p, float).reshape(-1, 2) for p in item["region"] if len(p) >= 3]
+            loops, drawn = ([np.asarray(p, float).reshape(-1, 2) for p in region if len(p) >= 3]
+                            for region in (item["region"], item.get("drawn", item["region"])))
             if loops:
+                self.drawn.append(drawn)
                 self.items.append((loops, np.concatenate(loops), np.concatenate([np.roll(p, -1, 0) for p in loops]),
-                                   _float(item.get("bottom"), math.inf), item.get("tip")))
-        self.levels = [bottom for _, _, _, bottom, _ in self.items]
+                                   _float(item.get("bottom"), math.inf), item.get("tip"),
+                                   _float(item.get("top"), -math.inf) if topped else math.inf))
+        tops = [top for *_, top in self.items if math.isfinite(top)]
+        self.levels, self.high = [bottom for _, _, _, bottom, _, _ in self.items] + tops, max(tops, default=-math.inf)
 
-    def heights(self, x, y):
-        """lowest height allowed at the points, inf where nothing is"""
+    def heights(self, x, y, surface=-math.inf):
+        """lowest height allowed at the points, inf where nothing is. surface: heights of the part there, one for
+        every point or one for all"""
         points, out = np.column_stack((np.ravel(x), np.ravel(y))), np.full(np.size(x), np.inf)
-        for _, a, b, bottom, tip in self.items:
-            near = np.flatnonzero((points >= a.min(0)).all(1) & (points <= a.max(0)).all(1))
+        surface = np.broadcast_to(np.ravel(surface), len(points))
+        for _, a, b, bottom, tip, top in self.items:
+            near = (points >= a.min(0)).all(1) & (points <= a.max(0)).all(1) & (surface <= top + 0.01)
+            near = np.flatnonzero(near)
             near = near[_inside(points[near], a, b)] if len(near) else near
             floor = bottom
             if tip:                                 # the cone a drill leaves
@@ -1348,9 +1556,11 @@ class _Allowed:
         """CrossSection of everything that may go at the height z (the tip of a drill: see _tip_depth)"""
         import manifold3d as m3                     # (the program needs it anyway)
         out = m3.CrossSection()
-        for loops, _, _, bottom, _ in self.items:
-            if bottom <= z + 1e-3:
+        for loops, _, _, bottom, _, top in self.items:
+            if bottom <= z + 1e-3 and z <= top + 1e-3:
                 out = out + m3.CrossSection([np.ascontiguousarray(p) for p in loops])
+        if self.topped and not out.is_empty():      # (its edge is the outline of the part with other corners: a film
+            out = out.offset(0.002, m3.JoinType.Miter, 2.0, 16)                    # of rounding would stay there)
         return out
 
     def enclosed(self, x, y):
@@ -1366,12 +1576,21 @@ class _Allowed:
 
 class _Cleared:
     """What the operations before have really cut out of the solid part, inside of what they were
-    allowed: the area under their tools, height by height. Only level moves and drilled holes count."""
+    allowed: the area under their tools, height by height. Only level moves and drilled holes count, and
+    all moves of a V-bit, with the width its cone has at a height."""
     def __init__(self, earlier):
-        self.earlier, levels = [], []
+        self.earlier, levels = [], []               # (allowed, way, height, tool of a V-bit or None, radius)
         for own, m, tool in earlier:
             radius = _float(tool.get("diameter"))/2
             kind, _, a, b = m.pieces(0.005)
+            if tool.get("kind") == "vbit":
+                a, b, _ = _straightened(a[kind != RAPID], b[kind != RAPID])
+                way, z = np.hstack((a[:, :2], b[:, :2])), np.maximum(a[:, 2], b[:, 2])
+                self.earlier.append((own, way, z, tool, radius))
+                if len(z):                          # its outline changes all the way up: in steps
+                    low, high = math.ceil(float(z.min())/CONE_STEP), math.ceil(max(own.high, float(z.max()))/CONE_STEP)
+                    levels += (np.arange(low, high + 1)*CONE_STEP).tolist() + own.levels
+                continue
             flat = np.hypot(*(b[:, :2] - a[:, :2]).T)
             use = (kind != RAPID) & (np.where(flat < 1e-6, 0.0, np.abs(b[:, 2] - a[:, 2])) < 1e-6)
             z = np.minimum(a[use, 2], b[use, 2]) + (radius*_cone(tool) if tool.get("kind") == "drill" else 0.0)
@@ -1380,19 +1599,23 @@ class _Cleared:
             order = np.lexsort((z, *way.T[::-1]))
             way, z = way[order], z[order]
             first = np.r_[True, (way[1:] != way[:-1]).any(1)] if len(way) else np.zeros(0, dtype=bool)
-            self.earlier.append((own, way[first], z[first], radius))
+            self.earlier.append((own, way[first], z[first], None, radius))
             levels += np.unique(z[first]).tolist() + own.levels
         self.levels = levels
 
     def section(self, z):
         import manifold3d as m3
         out = m3.CrossSection()
-        side = np.linspace(-math.pi/2, math.pi/2, 33)
-        for own, way, height, radius in self.earlier:
+        for own, way, height, tool, radius in self.earlier:
+            use, wide, side = height <= z + 1e-4, np.full(len(way), radius), np.linspace(-math.pi/2, math.pi/2, 33)
+            if tool is not None:                    # as wide as at the step below: never too large
+                level = math.floor(z/CONE_STEP + 1e-6)*CONE_STEP
+                wide = _wide(tool, level - height)
+                use, side = (height <= level + 1e-4) & (wide > 0.02), np.linspace(-math.pi/2, math.pi/2, 9)
             shapes = []
-            for ax, ay, bx, by in way[height <= z + 1e-4].tolist():
+            for (ax, ay, bx, by), r in zip(way[use].tolist(), wide[use].tolist()):
                 turn = side + math.atan2(by - ay, bx - ax)
-                ring = radius*np.column_stack((np.cos(turn), np.sin(turn)))
+                ring = r*np.column_stack((np.cos(turn), np.sin(turn)))
                 shapes.append(m3.CrossSection([np.concatenate((ring + (bx, by), -ring + (ax, ay)))]))
             if shapes:
                 out = out + (m3.CrossSection.batch_boolean(shapes, m3.OpType.Add) ^ own.section(z))
@@ -1401,13 +1624,14 @@ class _Cleared:
 
 def _neighbours(cutting, geometry):
     """What the user lets an operation cut into the solid part - the slot beside the contour of a Profile, a
-    Pocket or a hole of a sketch - can take away what stands beside a contour of another operation ("keeps",
-    see paths.generate) or, with a Profile, beside one of its own where the toolpath has not kept off: warns."""
+    Pocket, a hole or an engraving of a sketch - can take away what stands beside a contour of another
+    operation ("keeps", see paths.generate) or, with a Profile, beside one of its own where the toolpath has
+    not kept off: warns."""
     import manifold3d as m3
     out, pairs = [], set()
     for path, own in cutting:
         kind = path.get("kind")
-        if own is None or kind not in ("profile", "pocket", "drill"):
+        if own is None or kind not in ("profile", "pocket", "drill", "engrave"):
             continue
         told = kind != "profile" or any(message[1] == "neighbour" for message in path.get("messages") or ())
         others = [(other, item) for other, _ in cutting if other is not path or not told
@@ -1415,7 +1639,11 @@ def _neighbours(cutting, geometry):
         if not others:
             continue
         top = float(np.asarray(geometry.high, float)[2]) - GOUGE_TOL
-        cut = _Cleared([(own, _Moves(path), path["tool"])]).section(top)
+        if kind == "engrave":                       # all of the drawing, at the height of the engraved face
+            top = min(top, own.high - GOUGE_TOL)
+            cut = own.section(top)
+        else:
+            cut = _Cleared([(own, _Moves(path), path["tool"])]).section(top)
         cut = cut ^ geometry.section_above(min(own.levels) + 1e-3)
         for other, item in others:
             strip = _section(item["region"])
@@ -1438,7 +1666,8 @@ def _neighbours(cutting, geometry):
                 "pocket": ("the pocket goes",
                            "If that is not meant, draw the outline of the pocket farther away from it, or make "
                            "it smaller."),
-                "drill": ("the hole goes", "If that is not meant, move the hole or take a smaller drill.")}[kind]
+                "drill": ("the hole goes", "If that is not meant, move the hole or take a smaller drill."),
+                "engrave": ("the engraving goes", "If that is not meant, move the drawing or make it smaller.")}[kind]
             out.append(_problem(
                 "warning", "neighbour", f"{path.get('name') or 'Operation'}: {what} into what "
                 f"{'it' if other is path else repr(other.get('name') or 'Operation')} leaves standing beside "
@@ -1487,6 +1716,13 @@ def _section(region):
     return m3.CrossSection([np.ascontiguousarray(np.asarray(p, float).reshape(-1, 2)) for p in region if len(p) >= 3])
 
 
+def _thick(section, width):
+    """a CrossSection without what is thinner than this; the rest keeps its true outline"""
+    import manifold3d as m3
+    core = section.offset(-width/2, m3.JoinType.Miter, 2.0, 16)
+    return section ^ core.offset(1.5*width, m3.JoinType.Miter, 4.0, 16)
+
+
 def _filled(section):
     """a CrossSection without its holes"""
     import manifold3d as m3
@@ -1504,15 +1740,19 @@ class _Eased:
         self.levels = [z for p in self.parts for z in p.levels]
 
     def section_above(self, z):
-        out = self.geometry.section_above(z)
+        whole = out = self.geometry.section_above(z)
         for part in self.parts:
             out = out - part.section(z)
-        return out
+        if out.is_empty() or out.area() > whole.area() - 1e-9:
+            return out
+        # along a curved edge the outlines of the part and of the cut have other corners: slivers of a thousandth of a
+        # millimetre stay between them, which no tool could leave standing
+        return _thick(out, FILM)
 
     def top_heights(self, x, y):
         out = np.asarray(self.geometry.top_heights(x, y), float)
         if self.own is not None:
-            out = np.minimum(out, self.own.heights(x, y).reshape(out.shape))
+            out = np.minimum(out, self.own.heights(x, y, out).reshape(out.shape))
         if self.gone is not None:
             out = np.minimum(out, _nearest(*self.gone, np.asarray(x, float), np.asarray(y, float)))
         return out
@@ -1605,7 +1845,8 @@ class _PartHeights:
         if self.gone is None:
             self.gone = np.full(heights.shape, np.inf, dtype=np.float32)
         row, column = np.nonzero(heights < before - 1e-4)
-        floor = own.heights(self.x[column], self.y[row])
+        x, y = self.x[column], self.y[row]
+        floor = own.heights(x, y, np.asarray(self.geometry.top_heights(x, y), float))
         use = np.isfinite(floor)
         row, column, floor = row[use], column[use], floor[use]
         self.gone[row, column] = np.minimum(self.gone[row, column], np.maximum(heights[row, column], floor))
@@ -1661,7 +1902,8 @@ class _Cut:
         tool = path["tool"]
         self.radius, cell = radius, self.grid.cell
         self.wide, self.narrow = _reach(radius, cell)
-        self.cone, self.drill = _cone(tool), tool.get("kind") == "drill"
+        self.cone, self.drill, self.vbit = _cone(tool), tool.get("kind") == "drill", tool.get("kind") == "vbit"
+        self.tip = _tip(tool)
         self.flutes, self.length = _float(tool.get("flute_length")), _float(tool.get("length"))
         self.centre = self.drill or bool(tool.get("centre_cutting"))
         kind, own, a, b = m.pieces(0.005)
@@ -1671,7 +1913,7 @@ class _Cut:
             if len(side):
                 k = side[0]
                 self._note("sideways", 1.0, "a drill moves sideways in the material", own[k], b[k])
-        what, keep, edges = _runs(kind, a, b, self.drill, self.top)
+        what, keep, edges = _runs(kind, a, b, self.drill, self.top, self.vbit, not self.centre)
         what, own, a, b = what[keep], own[keep], a[keep], b[keep]
         for n, (i, j) in enumerate(zip(edges[:-1], edges[1:])):
             if not n % 50:
@@ -1682,6 +1924,9 @@ class _Cut:
             items.sort(key=lambda item: -item[0])
             most = 3 if code == "rapid" else 1
             for depth, severity, text, move, point in items[:most]:
+                if self.vbit and code in ("flute_length", "pass_depth"):    # (it cuts no deeper than its cone is high)
+                    text += ". Take away what stands above the edge or the engraved face first: put the Face, Pocket " \
+                        "or Profile that does it before this operation (a stock to leave of a Pocket stays there)"
                 self.result.problems.append(_problem(severity, code, f"{name}: {text}", path.get("op"), move, point))
             if code == "rapid" and len(items) > most:
                 self.result.problems.append(_problem(
@@ -1696,7 +1941,11 @@ class _Cut:
         numbers = self.grid.cover(a[:, :2], b[:, :2], self.narrow)
         point, worst = b[0], -math.inf
         if len(numbers):
-            over = self.heights[numbers] - self._profile(numbers, b[0], z)
+            if self.vbit:                           # (along the whole way, not only where it ends)
+                down = np.array([0.0, 0.0, 0.71*self.grid.cell*self.cone])
+                over = self.heights[numbers] - self._under(numbers, a - down, b - down)
+            else:
+                over = self.heights[numbers] - self._profile(numbers, b[0], z)
             k = int(np.argmax(over))
             worst = float(over[k])
             if worst > -RAPID_GAP and np.hypot(*(b[0, :2] - a[0, :2])) > 1e-6:
@@ -1715,7 +1964,12 @@ class _Cut:
             return z
         dx = self.result.x[numbers % self.grid.nx] - centre[0]
         dy = self.result.y[numbers//self.grid.nx] - centre[1]
-        return z + np.minimum(np.hypot(dx, dy), self.radius)*self.cone
+        return z + np.maximum(np.minimum(np.hypot(dx, dy), self.radius) - self.tip, 0.0)*self.cone
+
+    def _under(self, numbers, a, b):
+        """height of a V-bit over the cells on its way from a to b: one for each cell, or one for all"""
+        return _under_cone(self.grid.x0 + numbers % self.grid.nx*self.grid.cell,
+                           self.grid.y0 + numbers//self.grid.nx*self.grid.cell, a, b, self.tip, self.cone, self.wide)
 
     def _deep(self, a, b, own, z):
         """material under the tool (n pieces a - b at the heights z) thicker than one pass; before it is
@@ -1746,7 +2000,46 @@ class _Cut:
             self._deep(a, b, own, np.full(len(a), z))
         self.heights[numbers] = np.minimum(self.heights[numbers], z)
 
+    def _sweep(self, a, b, own):
+        """a V-bit along any way: exact heights, whatever the size of the cells"""
+        a, b, first = _straightened(a, b)
+        own, low = own[first], np.minimum(a[:, 2], b[:, 2])
+        self._walls(a[:, :2], b[:, :2], own, low, None)
+        radius = np.minimum(self.wide, self.tip + (self.top - low)/self.cone + 0.01)    # as wide as what it cuts
+        for part in self.grid.chunks(a, b, radius, 2_000_000):
+            _stop(self.cancelled)
+            p, q = a[part], b[part]
+            piece, numbers = self.grid.cells(p[:, :2], q[:, :2], radius[part])
+            if len(piece):
+                # (float32 as the map, else a flank that touches a surface would seem to cut it)
+                z = self._under(numbers, p[piece], q[piece]).astype(np.float32)
+                self._engage(piece, numbers, z, p, q, own[part])
+
+    def _engage(self, piece, numbers, z, a, b, own):
+        """Cuts the cells (of the pieces a - b in their order) down to z and looks how deep the tool goes into the
+        material at once. Where that seems too deep the first half of the way is cut before the second is looked at."""
+        if self.most < math.inf:
+            deep = self.heights[numbers] - z
+            if float(deep.max()) > self.most:
+                first, last = int(piece[0]), int(piece[-1])
+                if last > first:
+                    middle = int(np.searchsorted(piece, (first + last + 1)//2))
+                    for half in (slice(middle), slice(middle, None)):
+                        self._engage(piece[half], numbers[half], z[half], a, b, own)
+                    return
+                # (at the rim a cell belongs to the wall beside the cut)
+                p, d = a[first, :2], b[first, :2] - a[first, :2]
+                x, y = self.result.x[numbers % self.grid.nx] - p[0], self.result.y[numbers//self.grid.nx] - p[1]
+                t = np.clip((x*d[0] + y*d[1])/max(float(d @ d), 1e-30), 0.0, 1.0)
+                deep = float(deep[np.hypot(x - t*d[0], y - t*d[1]) <= self.narrow].max(initial=0.0))
+                if deep > self.most:
+                    self._too_deep(deep, own[first], b[first])
+        np.minimum.at(self.heights, numbers, z)
+
     def _ramp(self, a, b, own):
+        if self.vbit:
+            self._sweep(a, b, own)
+            return
         a, b, own = _thin(a, b, own, 0.5*self.grid.cell)
         if not self.drill and self.top - float(np.minimum(a[:, 2], b[:, 2]).min()) > self.most:
             edges = _turns(a, b, self.step)
@@ -1798,7 +2091,8 @@ class _Cut:
         if self.centre:
             return
         z = float(b[0, 2])
-        numbers = self.grid.cover(b[:, :2], b[:, :2], max(0.3*self.radius, 0.72*self.grid.cell))
+        middle = min(0.3*self.radius, self.tip) if self.vbit else 0.3*self.radius       # what does not cut
+        numbers = self.grid.cover(b[:, :2], b[:, :2], max(middle, 0.72*self.grid.cell))
         deep = float(self.heights[numbers].max()) - z if len(numbers) else 0.0
         if deep > PLUNGE_LIMIT + 1e-3:
             self._note("plunge", deep + 1000.0, f"plunges {deep:.2f} mm straight down with a tool that does not cut "
@@ -1855,6 +2149,7 @@ class _Sections:
         z = np.round(V[:, 2], 3)
         self.z = np.unique(z) if len(z) else np.zeros(1)
         self.sloped = np.zeros(max(len(self.z) - 1, 0), dtype=bool)
+        self.flats = self.z[-1:]                    # heights with a level face
         if len(T):
             P = V[T]
             n = np.cross(P[:, 1] - P[:, 0], P[:, 2] - P[:, 0])
@@ -1865,6 +2160,7 @@ class _Sections:
             count = np.zeros(len(self.z) + 1, dtype=np.int64)
             np.add.at(count, i, 1); np.add.at(count, j, -1)
             self.sloped = np.cumsum(count)[:len(self.z) - 1] > 0
+            self.flats = np.unique(span[span[:, 2] - span[:, 0] <= 0.0021, 2])
 
     def eased(self, geometry):
         """the same for an _Eased part: its outline changes at the bottoms of the cuts as well"""
@@ -1872,7 +2168,8 @@ class _Sections:
         out.geometry, out.cache = geometry, {}
         if len(self.z) > 1:
             more = np.round(np.asarray(geometry.levels, float), 3)
-            out.z = np.union1d(self.z, more[(more > self.z[0]) & (more < self.z[-1])])
+            more = more[(more > self.z[0]) & (more < self.z[-1])]
+            out.z, out.flats = np.union1d(self.z, more), np.union1d(self.flats, more)
             out.sloped = self.sloped[np.searchsorted(self.z, out.z[:-1], side="right") - 1]
         return out
 
@@ -1958,10 +2255,11 @@ def _inside(points, a, b):
 
 
 def _depths(points, a, b, slack, radius):
-    """how far a tool of the radius at the points reaches over the outline (0: not at all)"""
+    """how far a tool of the radius (one, or one for each) at the points reaches over the outline (0: not at all)"""
     deep = np.zeros(len(points))
     if not len(a) or not len(points):
         return deep
+    each, radius = radius, float(np.max(radius))
     low = points.min(0) - radius
     size = max(radius, 0.5)
     pieces = np.maximum(np.ceil(np.hypot(*(b - a).T)/size), 1).astype(np.int64)
@@ -1998,7 +2296,7 @@ def _depths(points, a, b, slack, radius):
         w = points[k] - p[o]
         t = np.clip((w*d[o]).sum(1)/long[o], 0.0, 1.0)
         w -= d[o]*t[:, None]
-        reach = radius - np.sqrt((w*w).sum(1)) - slack[o]
+        reach = (each if np.ndim(each) == 0 else each[k]) - np.sqrt((w*w).sum(1)) - slack[o]
         hit = reach > 0
         k, reach = k[hit], reach[hit]
         sort = np.argsort(reach, kind="stable")     # the largest is written last
@@ -2007,8 +2305,124 @@ def _depths(points, a, b, slack, radius):
     return result
 
 
+def _over_outline(points, tip, geometry, outline, radius):
+    """How far a tool with this radius (one, or one for each) at the points (n, 3) reaches over the outline of
+    the part (see _Sections.edges). Where its middle is inside of that: how deep the lowest point of the part of the
+    tool that is as wide, `tip` above its end, is in the part; at least 2*GOUGE_TOL, and a few places tell."""
+    p, q, slack = outline
+    deep, inside = _depths(points[:, :2], p, q, slack, radius), _inside(points[:, :2], p, q)
+    if inside.any():
+        deep[inside] = 2*GOUGE_TOL
+        some = np.flatnonzero(inside)
+        some = some[::max(len(some)//500, 1)]
+        over = np.asarray(geometry.top_heights(points[some, 0], points[some, 1]), float) - points[some, 2] - tip
+        deep[some] = np.maximum(np.where(np.isfinite(over), over, 0.0), 2*GOUGE_TOL)
+    return deep
+
+
+def _straightened(a, b, tol=STRAIGHT, most=400):
+    """Runs of pieces a - b (n, 3) that are as good as straight, heights included, as one piece each: (start, end,
+    first piece of each). No joint is farther than tol from the piece it is in, and no run longer than `most`."""
+    n = len(a)
+    if n < 3:
+        return a, b, np.arange(n)
+    goes_on = np.r_[False, np.abs(a[1:] - b[:-1]).max(1) < 1e-9]
+    first, size = np.arange(n), 1
+    while size < most and len(first) > 1:           # every run with the one after it, the double of it, ..
+        second, ends = first[1::2], np.r_[first[1:], n][1::2]
+        start = first[::2][:len(second)]
+        own, part = _spread(ends - start)
+        joint, p, d = start[own] + part, a[start], b[ends - 1] - a[start]
+        w = a[joint] - p[own]
+        t = np.clip((w*d[own]).sum(1)/np.maximum((d*d).sum(1), 1e-30)[own], 0.0, 1.0)
+        w -= d[own]*t[:, None]
+        bad = ((w*w).sum(1) > tol*tol) | (part > 0) & ~goes_on[joint]
+        apart = np.zeros(len(start), dtype=bool)
+        apart[own[bad]] = True
+        if apart.all():
+            break
+        keep = np.ones(len(first), dtype=bool)
+        keep[1::2] = apart
+        first, size = first[keep], 2*size
+    return a[first], b[np.r_[first[1:], n] - 1], first
+
+
+def _cone_levels(sections, lowest):
+    """Heights at which a V-bit is compared with the part, upwards, and the keys of the outlines there. The disc of the
+    cone and the outline of the part both change evenly between two levels of the part, so it is enough to look
+    just below every level; between sloped faces also in steps, for a tip that ends there."""
+    z = sections.z
+    levels = z[1:] - np.minimum(0.0005, np.diff(z)/2) if len(z) > 1 else z
+    if sections.sloped.any():
+        low = max(float(z[0]), lowest)
+        step = max(0.1, (float(z[-1]) - low)/100)
+        steps = np.arange(math.ceil(low/step), math.floor(float(z[-1])/step) + 1)*step
+        slab = np.clip(np.searchsorted(z, steps, side="right") - 1, 0, len(z) - 2)
+        if (levels > lowest).sum() > 200:           # a curved part has a level for every row of its facets
+            levels = sections.flats - 0.0005
+        levels = np.unique(np.round(np.concatenate((levels, steps[sections.sloped[slab]])), 5))
+    levels = levels[levels > lowest]
+    keys = sections.keys(levels, 0)
+    return [(level, key) for level, key in zip(levels.tolist(), keys.tolist()) if math.isfinite(key)]
+
+
+def _cone_gouges(path, m, geometry, sections, cancelled=None):
+    """_gouges for a V-bit: at every height above its tip the tool is a disc as wide as the cone is there"""
+    tool = path["tool"]
+    radius, cone, tip = _float(tool.get("diameter"))/2, _cone(tool), _tip(tool)
+    kind, own, a, b = m.pieces(0.003)
+    low, high = np.asarray(geometry.low, float), np.asarray(geometry.high, float)
+    near = np.minimum(a[:, 2], b[:, 2]) < high[2] - GOUGE_TOL
+    near &= (np.minimum(a[:, :2], b[:, :2]) < high[:2] + radius).all(1)
+    near &= (np.maximum(a[:, :2], b[:, :2]) > low[:2] - radius).all(1)
+    keep = np.flatnonzero(near)
+    if not len(keep):
+        return None
+    a, b, first = _straightened(a[keep], b[keep])
+    own, lowest = own[keep][first], np.minimum(a[:, 2], b[:, 2])
+    # as in _gouges, with the width of the cone at the next level face above the tip: a corner of that is what can be
+    # passed between two places
+    above = np.searchsorted(sections.flats, lowest + GOUGE_TOL, side="right")
+    above = np.where(above < len(sections.flats), sections.flats[np.minimum(above, len(sections.flats) - 1)], high[2])
+    step = np.clip(np.sqrt(8*_wide(tool, above - lowest)*0.01), 0.05, 0.5)
+    flat, dz = np.hypot(*(b[:, :2] - a[:, :2]).T), np.abs(b[:, 2] - a[:, 2])
+    count = np.maximum(np.ceil(flat/step), np.where(flat > 1e-3, np.ceil(dz/0.1), 1)).astype(np.int64)
+    levels = _cone_levels(sections, float(lowest.min()))
+    worst = (GOUGE_TOL + 1e-4, None, None)
+    for block in _blocks(np.maximum(count, 1) + 1, 1_000_000):
+        n = np.maximum(count[block], 1)
+        piece, part = _spread(n + 1)
+        t = (part/n[piece])[:, None]
+        piece = piece + block.start
+        points = a[piece] + (b[piece] - a[piece])*t
+        lower = np.where((a[piece, 2] < b[piece, 2])[:, None], a[piece], b[piece])
+        points = np.where((flat[piece] <= 1e-6)[:, None], lower, points)        # straight down: the lowest point
+        _, first = np.unique(np.round(points, 3), axis=0, return_index=True)
+        points, piece = points[first], piece[first]
+        before = -math.inf
+        for level, key in levels:
+            _stop(cancelled)
+            # above the cone the tool gets no wider and the part no larger: the first level there is the last to ask
+            use = np.flatnonzero((level - points[:, 2] > GOUGE_TOL) & (before - points[:, 2] < (radius - tip)*cone))
+            before, outline = level, sections.edges(key)
+            if not len(outline[0]) or not len(use):
+                continue
+            deep = _over_outline(points[use], 0.0, geometry, outline, _wide(tool, level - points[use, 2]))
+            k = int(np.argmax(deep))
+            if deep[k] > worst[0]:
+                worst = (float(deep[k]), piece[use[k]], points[use[k]])
+    if worst[1] is None:
+        return None
+    return _problem("error", "gouge",
+                    f"{path.get('name') or 'Operation'}: cuts {worst[0]:.2f} mm into the part near "
+                    f"x {worst[2][0]:.1f} y {worst[2][1]:.1f}",
+                    path.get("op"), m.index[own[worst[1]]], worst[2])
+
+
 def _gouges(path, m, geometry, sections, cancelled=None):
     """exact test of one toolpath against the part: the problem of its deepest cut into the part, or None"""
+    if path["tool"].get("kind") == "vbit":
+        return _cone_gouges(path, m, geometry, sections, cancelled)
     tool, radius = path["tool"], _float(path["tool"].get("diameter"))/2
     kind, own, a, b = m.pieces(0.005)
     drill, tip = tool.get("kind") == "drill", radius*_cone(tool)
@@ -2050,28 +2464,21 @@ def _gouges(path, m, geometry, sections, cancelled=None):
         for key in exact:
             _stop(cancelled)
             use = np.flatnonzero(keys == key)
-            p, q, slack = sections.edges(float(key))
-            if not len(p):
+            outline = sections.edges(float(key))
+            if not len(outline[0]):
                 continue
             # tiny moves give many samples of nearly the same place
             _, first = np.unique(np.round(points[use, :2], 3), axis=0, return_index=True)
             use = use[first]
-            deep = _depths(points[use, :2], p, q, slack, radius)
-            inside = _inside(points[use, :2], p, q)
-            if inside.any():
-                deep[inside] = 2*GOUGE_TOL          # the whole tool is in the part; how deep, a few tell
-                some = np.flatnonzero(inside)
-                some = some[::max(len(some)//500, 1)]
-                k = use[some]
-                over = np.asarray(geometry.top_heights(points[k, 0], points[k, 1]), float) - points[k, 2] - tip
-                deep[some] = np.maximum(np.where(np.isfinite(over), over, 0.0), 2*GOUGE_TOL)
+            deep = _over_outline(points[use], tip, geometry, outline, radius)
             k = int(np.argmax(deep))
             if deep[k] > worst[0]:
                 worst = (float(deep[k]), piece[use[k]], points[use[k]])
     if worst[1] is None:
         return None
     return _problem("error", "gouge",
-                    f"{path.get('name') or 'Operation'}: cuts {worst[0]:.2f} mm into the part",
+                    f"{path.get('name') or 'Operation'}: cuts {worst[0]:.2f} mm into the part near "
+                    f"x {worst[2][0]:.1f} y {worst[2][1]:.1f}",
                     path.get("op"), m.index[own[worst[1]]], worst[2])
 
 
@@ -2095,6 +2502,348 @@ def _tip_depth(points, geometry, radius, tip):
             spots[None, :, 2]
         out[k] = np.maximum(np.where(np.isfinite(over), over, 0.0).max(1), 0.0)
     return out
+
+
+# ── chamfers and engravings ───────────────────────────────────────────────────
+def _rims_below(path, simulation, before, geometry):
+    """Places at the rims of hollows below a cut, in between the cells of the map: (points (n, 2), heights the tool
+    leaves there). A cell beside the rim knows nothing of the hollow, and at the next one the cone is higher again by
+    more than what has to stay. Only of places where it matters."""
+    heights, cell = simulation.heights, simulation.cell
+    cut, lowest = heights < before - 1e-4, heights.astype(float)
+    if not cut.any():
+        return np.zeros((0, 2)), np.zeros(0)
+    for axis in (0, 1):                             # the lowest height of a cell and of those around it
+        for grid, better in ((cut, np.logical_or), (lowest, np.minimum)):
+            padded = np.concatenate((grid.take([0], axis), grid, grid.take([-1], axis)), axis)
+            one, two = (padded.take(range(k, k + grid.shape[axis]), axis) for k in (0, 2))
+            grid[...] = better(better(one, two), grid)
+    row, column = np.nonzero(cut)
+    spots = np.column_stack((simulation.x[column], simulation.y[row]))
+    under = np.asarray(geometry.ceiling_heights(*spots.T), float)
+    use = np.isfinite(under) & (lowest[row, column] - under < LEFT_BELOW)
+    # the corners of the hollows as well: they lie between the places on their straight rims
+    V, T = np.asarray(geometry.V, float), np.asarray(geometry.T, np.int64)
+    normal = np.cross(V[T[:, 1]] - V[T[:, 0]], V[T[:, 2]] - V[T[:, 0]])
+    corners = V[np.unique(T[normal[:, 2] < 0])]
+    corners = corners[corners[:, 2] > float(geometry.low[2]) + 1e-3, :2]
+    points = np.concatenate([corners + shift for shift in ((0, 0), (0.005, 0), (-0.005, 0), (0, 0.005), (0, -0.005))] +
+                            [corners + shift for shift in 1.25*EDGE_FILM*AROUND])
+    j, i = np.rint((points[:, 0] - simulation.x[0])/cell), np.rint((points[:, 1] - simulation.y[0])/cell)
+    known = (i >= 0) & (j >= 0) & (i < cut.shape[0]) & (j < cut.shape[1])
+    points, i, j = points[known], i[known].astype(np.int64), j[known].astype(np.int64)
+    found = [points[cut[i, j]]]
+    spots, under = spots[use], under[use]
+    for step in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, -1), (1, -1), (-1, 1)) if len(spots) else ():
+        there = spots + np.array(step)*cell
+        beside = np.asarray(geometry.ceiling_heights(*there.T), float)
+        rim = np.flatnonzero(beside < under - 0.02)
+        # (beside the part there is no height at all: then the hollow is open there and the lip ends)
+        half = np.where(np.isfinite(beside), (beside + under)/2, under - 1.0)[rim]
+        near, far = np.zeros(len(rim)), np.ones(len(rim))   # of the way: still over the hollow, not any more
+        for _ in range(8):
+            middle = (near + far)/2
+            place = spots[rim] + (there - spots)[rim]*middle[:, None]
+            over = np.asarray(geometry.ceiling_heights(*place.T), float) >= half
+            near, far = np.where(over, middle, near), np.where(over, far, middle)
+        place = spots[rim] + (there - spots)[rim]*near[:, None]
+        # (where the rim lies in the film of _edge_film, the hollow counts from the end of that on)
+        found += [place, place - np.array(step)/math.hypot(*step)*1.25*EDGE_FILM]
+    points = np.unique(np.round(np.concatenate(found), 4), axis=0)
+    kind, _, a, b = _Moves(path).pieces(0.003)
+    a, b = a[kind != RAPID], b[kind != RAPID]
+    if not len(points) or not len(a):
+        return points[:0], np.zeros(0)
+    return points, _surface_below(points, *_straightened(a, b)[:2], path["tool"])
+
+
+def _edge_film(x, y, under, geometry):
+    """Which places lie less than EDGE_FILM beside an edge the part ends at, while it goes on below them only further
+    in? A wall that is a hair off upright lies over nothing there: that is no roof, and the chamfer takes it all."""
+    out = np.zeros(len(x), bool)
+    for step in EDGE_FILM*AROUND:
+        beside = np.asarray(geometry.top_heights(x + step[0], y + step[1]), float)
+        out |= ~(beside > under + 1e-3)
+    return out
+
+
+def _runs_out(x, y, under, geometry):
+    """Which places lie beside an edge the part ends at, over a side that leans inwards below it by up to 60 degrees?
+    The material always runs out there to the edge: that is the shape of the part and no thin layer."""
+    out = np.zeros(len(x), bool)
+    for step in LEFT_BELOW*AROUND:
+        beside = np.asarray(geometry.top_heights(x + step[0], y + step[1]), float)
+        inside = np.asarray(geometry.ceiling_heights(x - step[0], y - step[1]), float)
+        out |= ~(beside > under + 1e-3) & (inside < under - LEFT_BELOW/2)
+    return out
+
+
+def _through(path, simulation, before, geometry):
+    """How much of the part an engraving or a chamfer leaves below what it has cut out of it, everywhere the tool was
+    and not only below its middle. before: heights of the stock before the operation; it has to be the last one the
+    simulation has cut, a later one may go deeper there."""
+    op, name = path.get("op"), path.get("name") or "Operation"
+    heights, chamfer = simulation.heights, path.get("kind") == "chamfer"
+    row, column = np.nonzero((heights < before - 1e-4) & (heights < float(np.asarray(geometry.high, float)[2]) - 0.01))
+    if not len(row):
+        return []
+    x, y, z = simulation.x[column], simulation.y[row], heights[row, column].astype(float)
+    points, reached = _rims_below(path, simulation, before, geometry)
+    x, y, z = np.r_[x, points[:, 0]], np.r_[y, points[:, 1]], np.r_[z, reached]
+    top, under = (np.asarray(surface(x, y), float) for surface in (geometry.top_heights, geometry.ceiling_heights))
+    # (a chamfer the part has may come down to a sharp edge: only what is cut out of the part counts)
+    left = np.where(np.isfinite(top) & np.isfinite(under) & (z < top - GOUGE_TOL), z - under, np.inf)
+    low = np.flatnonzero(left < 0.05)
+    if chamfer and len(low):
+        left[low[_edge_film(x[low], y[low], under[low], geometry)]] = np.inf
+    thin = np.flatnonzero((left >= 0.05) & (left < LEFT_BELOW))
+    if chamfer and len(thin):
+        left[thin[_runs_out(x[thin], y[thin], under[thin], geometry)]] = np.inf
+    k = int(np.argmin(left))
+    point = (x[k], y[k], z[k])
+    if left[k] < 0.05:
+        return [_problem("error", "through", f"{name}: goes through the part, which is only "
+                         f"{max(top[k] - under[k], 0.0):.2f} mm thick there, near x {x[k]:.1f} y {y[k]:.1f}. Take "
+                         f"{'a smaller Width, or pick the edges without that place' if chamfer else 'less depth'}.",
+                         op, None, point)]
+    if left[k] < LEFT_BELOW - 1e-3:                         # (the path leaves exactly so much: rounding is no fault)
+        return [_problem("warning", "through", f"{name}: leaves only {left[k]:.2f} mm of the part below it"
+                         f"{', a layer that breaks easily. Take a smaller Width' if chamfer else ''}.",
+                         op, None, point)]
+    return []
+
+
+def _into_lower(path, simulation, before, geometry, own):
+    """A drawing that hangs over the edge of the engraved face cuts into what lies lower beside it, a rounded edge or a
+    slope: asks when that is more than a little. (Lower level faces are no matter of asking, see _on_its_face.) before: see
+    _through, own: _Allowed of the operation"""
+    heights = simulation.heights
+    row, column = np.nonzero(heights < before - 1e-4)
+    if own is None or not len(row):
+        return []
+    x, y, z = simulation.x[column], simulation.y[row], heights[row, column].astype(float)
+    top = np.asarray(geometry.top_heights(x, y), float)
+    deep = np.zeros(len(x))
+    for loops, a, b, _, _, face in own.items:
+        lower = np.flatnonzero(np.isfinite(top) & (top < face - GOUGE_TOL) & (top - z > INTO_LOWER))
+        lower = lower[_inside(np.column_stack((x[lower], y[lower])), a, b)] if len(lower) else lower
+        deep[lower] = (top - z)[lower]
+    if not deep.any():
+        return []
+    k = int(np.argmax(deep))
+    return [_problem("warning", "lower", f"{path.get('name') or 'Operation'}: cuts up to {deep[k]:.2f} mm deep into the "
+                     f"surface beside the engraved face that lies lower, near x {x[k]:.1f} y {y[k]:.1f}. If that is not "
+                     "meant, move the drawing or make it smaller.", path.get("op"), None, (x[k], y[k], z[k]))]
+
+
+def _engraved(path, m, geometry):
+    """What an engraving can do wrong besides a gouge and what _through and _less find: beside the part, in the air"""
+    out, op, name = [], path.get("op"), path.get("name") or "Operation"
+    kind, move, a, b = m.pieces(0.02)
+    use = (kind != RAPID) & (np.minimum(a[:, 2], b[:, 2]) < float(geometry.stock_high[2]) - 0.01)
+    a, b, move = a[use], b[use], move[use]
+    if not len(a):
+        return out
+    # of several passes over a place the lowest one counts
+    count = np.maximum(np.ceil(np.sqrt(((b - a)**2).sum(1))/SPOTS), 1).astype(np.int64)
+    piece, part = _spread(count)
+    points, move = a[piece] + (b[piece] - a[piece])*((part + 1.0)/count[piece])[:, None], move[piece]
+    order = np.argsort(points[:, 2], kind="stable")
+    _, first = np.unique(np.round(points[order, :2]/SPOTS), axis=0, return_index=True)
+    points, move = points[order[first]], move[order[first]]
+    top = np.asarray(geometry.top_heights(points[:, 0], points[:, 1]), float)
+    told = any(message[1] == "blocked" for message in path.get("messages") or ())      # (said with the length)
+    beside = ~np.isfinite(top)
+    share = float(beside.mean())
+    if share > (0.98 if told else 0.05):
+        k = int(np.argmax(beside))
+        what = "lies beside the part and not on it" if share > 0.98 else f"{100*share:.0f} % of it lies beside the part"
+        out.append(_problem("error" if share > 0.98 else "warning", "beside", f"{name}: {what}. Move the drawing or "
+                            "choose another one.", op, m.index[move[k]], points[k]))
+    air = np.isfinite(top) & (points[:, 2] > top + 0.005)
+    share = float(air.mean())
+    if share > (0.98 if told else 0.05):
+        k = int(np.argmax(air))
+        advice = "Choose the height of the face it lies on." if share > 0.5 else \
+            "It crosses a lower place there, or it does not lie at the height of its face."
+        out.append(_problem("error" if share > 0.98 else "warning", "air", f"{name}: {100*share:.0f} % of it stays "
+                            f"above the surface of the part and leaves nothing there. {advice}", op, m.index[move[k]],
+                            points[k]))
+    return out
+
+
+def _surface_below(points, a, b, tool):
+    """height of what a V-bit leaves at points (n, 2) when its tip goes the straight ways a - b (n, 3): exact, inf
+    where it does not come"""
+    out = np.full(len(points), np.inf)
+    radius, cone, tip = _float(tool.get("diameter"))/2, _cone(tool), _tip(tool)
+    low, high = np.minimum(a[:, :2], b[:, :2]) - radius, np.maximum(a[:, :2], b[:, :2]) + radius
+    for k in range(0, len(points), 64):             # (points in a row lie near each other)
+        p = points[k:k+64]
+        near = np.flatnonzero((high >= p.min(0)).all(1) & (low <= p.max(0)).all(1))
+        for i in range(0, len(near), 20000):
+            way = near[i:i+20000]
+            z = _under_cone(p[:, :1], p[:, 1:], a[way], b[way], tip, cone, radius)
+            out[k:k+64] = np.minimum(out[k:k+64], z.min(1))
+    return out
+
+
+def _spots(loop):
+    """points along an outline at the middle of pieces of at most SPOTS: (points, length each stands for, directions to
+    the left there)"""
+    p = np.asarray(loop, float).reshape(-1, 2)
+    d = np.roll(p, -1, 0) - p
+    size = np.hypot(*d.T)
+    p, d, size = p[size > 1e-6], d[size > 1e-6], size[size > 1e-6]
+    count = np.maximum(np.ceil(size/SPOTS), 1).astype(np.int64)
+    piece, part = _spread(count)
+    left = np.column_stack((-d[:, 1], d[:, 0]))/size[:, None]
+    return p[piece] + d[piece]*((part + 0.5)/count[piece])[:, None], (size/count)[piece], left[piece]
+
+
+def _inside_groove(region, top, bottom, tool):
+    """Places a hair inside of the lines of a V-carve, with the height the tool has to come down to there: (points,
+    length each stands for, heights). How far inside goes by the groove and by the stroke: a narrow groove beside the
+    line does not come farther in, and in the thinnest letter the other line is near."""
+    cone, a = _cone(tool), [np.asarray(loop, float).reshape(-1, 2) for loop in region if len(loop) >= 3]
+    if not a:
+        return []
+    spots, size, normals = (np.concatenate(some) for some in zip(*map(_spots, a)))
+    a, b = np.concatenate(a), np.concatenate([np.roll(p, -1, 0) for p in a])
+    a, b = a[(a != b).any(1)], b[(a != b).any(1)]
+    left = np.column_stack((a[:, 1] - b[:, 1], b[:, 0] - a[:, 0]))/np.hypot(*(b - a).T)[:, None]
+    most = min(0.1, 0.5*float(_wide(tool, top - bottom)))
+    out = []
+    for k in range(0, len(spots), 256):
+        p, n = spots[k:k+256], normals[k:k+256]
+        p = p + n*np.minimum(most, 0.25*_across(p, n, a, b, left, 8*most, 0.0))[:, None]
+        near = (np.maximum(a, b) >= p.min(0) - most).all(1) & (np.minimum(a, b) <= p.max(0) + most).all(1)
+        d, w = (b - a)[near], p[:, None] - a[near]
+        t = np.clip((w*d).sum(2)/(d*d).sum(1), 0.0, 1.0)
+        aside = np.sqrt(((w - d*t[:, :, None])**2).sum(2)).min(1, initial=most)          # (less in a corner)
+        # a third of what a sharp groove would have there
+        out.append((p, size[k:k+256], top - 0.35*np.minimum(aside*cone, top - bottom)))
+    return out
+
+
+def _inside_strip(region, top, width, tool, geometry):
+    """The same for a chamfer: in the middle of the width that is asked for, along the edge of the part, with a quarter
+    of its height missing."""
+    line = [np.asarray(loop, float).reshape(-1, 2) for loop in geometry.section_above(top - 1e-3).to_polygons()]
+    strip = [np.asarray(loop, float).reshape(-1, 2) for loop in region if len(loop) >= 3]
+    if not line or not strip:
+        return []
+    points, size, normals = (np.concatenate(some) for some in zip(*map(_spots, line)))
+    a, b = np.concatenate(strip), np.concatenate([np.roll(p, -1, 0) for p in strip])
+    here = _inside(points + normals*min(0.01, 0.1*width), a, b)      # (the strip begins at this edge ...)
+    points = points + normals*0.5*width
+    here &= _inside(points, a, b)                   # (... and at a thin wall it does not come from the other one)
+    return [(points[here], size[here], np.full(int(here.sum()), top - 0.25*width*_cone(tool)))] if here.any() else []
+
+
+def _less(path, m, geometry, width):
+    """Does the groove of a V-carve reach the lines of the drawing, does a chamfer get its width? Reckoned from the way
+    of the tool, not from the map of the stock: a deburring is narrower than a cell of that. So a path made for
+    another tool shows as well. width: of a chamfer, as it is asked for"""
+    name, tool, chamfer = path.get("name") or "Operation", path["tool"], path.get("kind") == "chamfer"
+    told = any(message[1] == "blocked" for message in path.get("messages") or ())
+    if tool.get("kind") != "vbit" or told and not chamfer:
+        return []
+    found = []                                      # (points, length each stands for, heights it has to come down to)
+    for item in _whole_items(path.get("allowed")):
+        top, bottom = _float(item.get("top")), _float(item.get("bottom"))
+        if chamfer:
+            found += _inside_strip(item["region"], top, width, tool, geometry)
+        elif item.get("groove"):
+            found += _inside_groove(item["region"], top, bottom, tool)
+    if not found:
+        return []
+    points, length, limits = (np.concatenate(some) for some in zip(*found))
+    kind, _, a, b = m.pieces(0.003)
+    use = (kind != RAPID) & (np.minimum(a[:, 2], b[:, 2]) < limits.max(initial=-math.inf))
+    less = np.ones(len(points), dtype=bool)         # (a tool that only rubs over the surface reaches nothing)
+    if use.any():
+        less = _surface_below(points, *_straightened(a[use], b[use])[:2], tool) > limits
+    share, k = float(length[less].sum()/length.sum()), int(np.argmax(less))
+    if share <= (0.15 if chamfer else 0.10):
+        return []
+    severity = "warning"
+    if chamfer:
+        text = f"the chamfer gets narrower than asked for in {100*share:.0f} % of its length."
+    else:
+        text = f"does not reach {100*share:.0f} % of the drawn outline"
+        deep = max(_float(item.get("top")) for item in _whole_items(path["allowed"])) - b[kind != RAPID, 2].min(initial=math.inf)
+        if share > 0.8 and deep < SCRATCH:
+            severity, text = "error", f"{text}: next to nothing would be engraved."
+        else:
+            text += ": the letters get thinner there."
+        if _tip(tool) > 0:                          # (a wider angle or more depth is no help in thin strokes)
+            text += f" The flat tip of the tool is {2*_tip(tool):.3g} mm wide: a tool with a smaller tip reaches more."
+    return [_problem(severity, "outline", f"{name}: {text}", path.get("op"), None, (*points[k], limits[k]))]
+
+
+def _thin_walls(cutting, geometry):
+    """Two chamfers on the two sides of a wall that meet make it lower than it is drawn, whichever operations cut
+    them: at every edge that is cut the way straight across the wall is asked for. cutting: (toolpath, _Allowed)"""
+    import manifold3d as m3
+    out, levels = [], defaultdict(list)
+    for path, own in cutting:
+        for loops, _, _, bottom, _, top in own.items if own is not None else ():
+            levels[round(top, 3)].append((path, _section(loops), (top - bottom)/_cone(path["tool"])))
+    for top, items in levels.items():
+        strips = m3.CrossSection.batch_boolean([strip for _, strip, _ in items], m3.OpType.Add)
+        far = 0.1 + 2*max(width for *_, width in items)
+        outline = [np.asarray(loop, float).reshape(-1, 2) for loop in geometry.section_above(top - 1e-3).to_polygons()]
+        outline = [p for p in outline if len(p) > 2]
+        if not outline or strips.is_empty():
+            continue
+        a, b = np.concatenate(outline), np.concatenate([np.roll(p, -1, 0) for p in outline])
+        size = np.hypot(*(b - a).T)
+        a, b, size = a[size > 1e-6], b[size > 1e-6], size[size > 1e-6]
+        d = b - a
+        inward = np.column_stack((-d[:, 1], d[:, 0]))/size[:, None]             # (material on the left)
+        count = np.ceil(size/0.5).astype(np.int64)
+        piece, part = _spread(count)
+        points, normals = a[piece] + d[piece]*((part + 0.5)/count[piece])[:, None], inward[piece]
+        edges = [np.asarray(loop, float).reshape(-1, 2) for loop in strips.to_polygons()]
+        c, e = np.concatenate(edges), np.concatenate([np.roll(p, -1, 0) for p in edges])
+        cut = _inside(points + 0.01*normals, c, e)
+        points, normals = points[cut], normals[cut]
+        for k in range(0, len(points), 256):
+            p, n = points[k:k+256], normals[k:k+256]
+            thick = _across(p, n, a, b, inward, far)
+            some = np.flatnonzero(np.isfinite(thick))
+            if not len(some):
+                continue
+            along = thick[some][:, None]*np.linspace(0.02, 0.98, 25)
+            spots = p[some][:, None] + n[some][:, None]*along[:, :, None]
+            gone = _inside(spots.reshape(-1, 2), c, e).reshape(len(some), -1).all(1)
+            if not gone.any():
+                continue
+            i = some[int(np.argmax(gone))]
+            place = _section([np.array([[-1, -1], [1, -1], [1, 1], [-1, 1]])*0.1 + p[i] + n[i]*0.02])
+            by = [path for path, strip, _ in items if not (strip ^ place).is_empty()] or [path for path, *_ in items]
+            out.append(_problem(
+                "warning", "thin", f"{by[-1].get('name') or 'Operation'}: the wall near x {p[i, 0]:.1f} "
+                f"y {p[i, 1]:.1f} is only {thick[i]:.2f} mm thick: its chamfers take all of its top away, it gets "
+                "lower. Take a smaller Width.", by[-1].get("op"), None, (*p[i], top)))
+            break                                   # (one place of a height is enough)
+    return out
+
+
+def _across(points, normals, a, b, inward, far, facing=-0.9):
+    """way from the points straight into the material (along the normals) to an edge a - b of the outline that looks
+    the other way (inward: normals of the edges into the material; facing: largest cosine between the two); inf when
+    there is none nearer than far"""
+    near = (np.maximum(a, b) >= points.min(0) - far).all(1) & (np.minimum(a, b) <= points.max(0) + far).all(1)
+    a, d, inward = a[near], (b - a)[near], inward[near]
+    w, nx, ny = a[None] - points[:, None], normals[:, :1], normals[:, 1:]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        cross = nx*d[:, 1] - ny*d[:, 0]
+        t = (w[:, :, 0]*d[:, 1] - w[:, :, 1]*d[:, 0])/cross                     # on the way across, in mm
+        u = (w[:, :, 0]*ny - w[:, :, 1]*nx)/cross                               # on the edge, 0 .. 1
+    hit = (np.abs(cross) > 1e-12) & (t > 0.01) & (t < far) & (u >= -1e-6) & (u <= 1 + 1e-6)
+    return np.where(hit & (normals @ inward.T < facing), t, np.inf).min(1, initial=np.inf)
 
 
 # ── all checks ────────────────────────────────────────────────────────────────
@@ -2180,15 +2929,16 @@ def check(job, toolpaths, geometry, progress=None, cancelled=None, keys=None):
     simulation = simulate(job, cutting, geometry, None, lambda p, t: say(20 + int(0.5*p), t), cancelled)
     out += _loose_parts(job, cutting, geometry, simulation)
     sections, exact, earlier = _Sections(geometry), [], []
+    allowed = [_allowed(job, path, geometry) for path in cutting]
     for number, path in enumerate(cutting):
         say(70 + int(30*number/len(cutting)), f"Checking {path.get('name') or 'operation'} against the part")
-        m, own = _Moves(path), _allowed(job, path)
-        def gouge(allowed):
-            part = geometry if allowed is None else _Eased(geometry, allowed)
-            found = _gouges(path, m, part, sections if allowed is None else sections.eased(part), cancelled)
+        m, own = _Moves(path), allowed[number]
+        def gouge(ease):
+            part = geometry if ease is None else _Eased(geometry, ease)
+            found = _gouges(path, m, part, sections if ease is None else sections.eased(part), cancelled)
             if found is not None and earlier:       # is that place gone already?
                 gone = simulation.gone.get(path.get("op"))
-                part = _Eased(geometry, allowed, _Cleared(earlier),
+                part = _Eased(geometry, ease, _Cleared(earlier),
                               None if gone is None else (gone, simulation.x, simulation.y))
                 found = _gouges(path, m, part, sections.eased(part), cancelled)
             return found
@@ -2199,7 +2949,12 @@ def check(job, toolpaths, geometry, progress=None, cancelled=None, keys=None):
             exact.append(found)
         if own is not None:
             earlier.append((own, m, path["tool"]))
-    out += _neighbours([(path, _allowed(job, path)) for path in cutting], geometry)
+        if path.get("kind") in ("engrave", "chamfer"):
+            out += _less(path, m, geometry, _float(_operation(job, path).get("width")))
+        if path.get("kind") == "engrave":
+            out += _engraved(path, m, geometry)
+    out += _thin_walls([pair for pair in zip(cutting, allowed) if pair[0].get("kind") == "chamfer"], geometry)
+    out += _neighbours(list(zip(cutting, allowed)), geometry)
     gouged = {p["op"] for p in exact}
     out += exact + [p for p in simulation.problems if p["code"] != "gouge" or p["op"] not in gouged]
     say(100, "Checked")
@@ -2331,11 +3086,11 @@ def _tool_changed(job, path):
     now = next((t for t in job.get("tools") or [] if t.get("uid") and t.get("uid") == tool.get("uid")), None)
     if now is None:
         return False
-    if any(abs(_float(now.get(k)) - _float(tool.get(k))) > 1e-9 for k in ("diameter", "flute_length", "length")):
+    if now.get("kind") != tool.get("kind"):
         return True
-    return now.get("kind") != tool.get("kind") or \
-        now.get("kind") == "drill" and \
-        abs(_float(now.get("tip_angle"), 118.0) - _float(tool.get("tip_angle"), 118.0)) > 1e-9
+    same = {"diameter": 0.0, "flute_length": 0.0, "length": 0.0}
+    same.update({"drill": {"tip_angle": 118.0}, "vbit": {"tip_angle": 90.0, "tip_width": 0.0}}.get(now.get("kind"), {}))
+    return any(abs(_float(now.get(key), value) - _float(tool.get(key), value)) > 1e-9 for key, value in same.items())
 
 
 def _limits(path, machine, name, bottom):

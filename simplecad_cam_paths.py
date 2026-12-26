@@ -4231,6 +4231,12 @@ def generate(job, op, geometry, progress=None, cancelled=None):
 _CODES = {"cut": 1, "ramp": 2, "plunge": 2, "lead": 3}
 
 
+def _code(name):
+    """the code of a feed; those of a file that was read have their value behind the name ("cut 600")"""
+    code = _CODES.get(name)
+    return _CODES[name.partition(" ")[0]] if code is None else code
+
+
 def move_points(toolpath, chord=0.02):
     """Polyline of a toolpath for drawing: (n, 3) points, and for each of the n - 1 pieces between
     them its code (0 rapid, 1 cut, 2 ramp / plunge, 3 lead) and the index of its move."""
@@ -4251,10 +4257,10 @@ def move_points(toolpath, chord=0.02):
             for k in range(1, n):
                 angle = a + sweep * k / n
                 points.append((cx + r * math.cos(angle), cy + r * math.sin(angle), z + (end[2] - z) * k / n))
-            codes += [_CODES[move[7]]] * n
+            codes += [_code(move[7])] * n
             owners += [number] * n
         else:
-            codes.append(0 if move[0] == "rapid" else _CODES[move[4]])
+            codes.append(0 if move[0] == "rapid" else _code(move[4]))
             owners.append(number)
         points.append(end)
         x, y, z = end

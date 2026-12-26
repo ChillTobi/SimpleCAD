@@ -25,6 +25,7 @@ Units: mm, mm/min, rpm, everywhere.
 import copy
 import ctypes
 import datetime
+import hashlib
 import json
 import math
 import os
@@ -49,18 +50,23 @@ from PyQt5.QtGui import (QDesktopServices, QIcon, QKeySequence, QFont, QFontMetr
 import SimpleCAD as cad        # the running application (SimpleCAD.load_addon registers it)
 import simplecad_cam_paths as paths
 import simplecad_cam_gcode as gcode
+import simplecad_cam_import as importer
 import simplecad_cam_sheet as setup_sheet
 import simplecad_cam_sim as sim
 
 ADDON_TITLE = "CAM"
 ADDON_VERSION = "1.1"          # add-on release, shown in SimpleCAD's Help → About
-JOB_VERSION = 2                # 2: chamfers, engravings and cone tools; a job without them is saved as 1
+JOB_VERSION = 3                # 2: chamfers, engravings and cone tools, 3: G-code of another program; saved is the lowest
+                               # version that knows what is in the job
 
 MATERIALS = ("Aluminium", "Steel", "Brass", "Hardwood", "Softwood", "Plywood", "MDF", "Acrylic",
              "POM", "FR-4")
 KIND_TITLES = {"face": "Face", "profile": "Profile", "pocket": "Pocket", "drill": "Drill",
                "chamfer": "Chamfer", "engrave": "Engrave"}
 OPERATION_KINDS = tuple(KIND_TITLES)
+# a job with the G-code of another program (job["program"], see program_job) has operations of this kind and no others: one
+# for every tool that is put in. It is only looked at, played and checked, never written
+READ_KIND = "gcode"
 NEW_KINDS = ("chamfer", "engrave")                 # not known to version 1 of a job
 # what an operation can be made on, and the kind of tool in plain words
 OPERATION_REFS = {"face": (), "profile": ("face", "hole", "sketch", "outline"), "pocket": ("face", "hole", "sketch"),
@@ -621,6 +627,12 @@ def _entry_from_data(data):
 
 def operation_from_data(data):
     """A validated operation; None when the kind is not known. Unknown keys are kept."""
+    if isinstance(data, dict) and data.get("kind") == READ_KIND:
+        number = data.get("number")
+        return {"uid": _text(data.get("uid")) or new_uid(), "kind": READ_KIND, "name": _text(data.get("name"), "Program", 80),
+                "enabled": bool(data.get("enabled", True)), "tool": str(data.get("tool") or ""), "geometry": [],
+                "run": int(_number(data, "run", 0, 0)), "guessed": bool(data.get("guessed", False)),
+                "number": None if number is None else int(_number(data, "number", 0, -10 ** 6))}
     if not isinstance(data, dict) or data.get("kind") not in OPERATION_KINDS:
         return None
     kind = data["kind"]
@@ -787,6 +799,7 @@ def job_from_data(data):
                     text += ", the operation is not ticked any more"
                 notes.append(text + ": pick them again.")
     _unique(job["operations"])
+    _program_from_data(job, data.get("program"), notes)
     output = data.get("output") if isinstance(data.get("output"), dict) else {}
     job["output"]["split"] = _choice(output, "split", ("tool", "pause"))
     job["output"]["comments"] = bool(output.get("comments", True))
@@ -797,6 +810,30 @@ def job_from_data(data):
     if notes:
         job["_notes"] = notes
     return job
+
+
+def _program_from_data(job, program, notes):
+    """job["program"] of saved data, together with its operations; one without the other is of no use"""
+    reads = [op for op in job["operations"] if op["kind"] == READ_KIND]
+    if program is None and not reads:
+        return
+    job["operations"] = reads
+    try:
+        box = np.array(program["box"], float)
+        if box.shape != (2, 3) or not np.isfinite(box).all() or not (box[1] - box[0] > 1e-3).all():
+            raise ValueError("the size of the stock is missing")
+        inches = program.get("inches")
+        job["program"] = {"name": _text(program.get("name"), "program.nc"), "path": str(program.get("path") or ""),
+                          "text": str(program["text"]), "inches": None if inches is None else bool(inches),
+                          "box": box.tolist(), "guessed": bool(program.get("guessed", False))}
+        count = len(importer.runs(read_program(job)))
+        job["operations"] = [op for op in reads if op["run"] < count]
+        if len({op["run"] for op in job["operations"]}) != count:
+            raise ValueError("the runs of its tools do not fit")
+    except (TypeError, ValueError, KeyError, AttributeError) as ex:
+        job.pop("program", None)
+        job["operations"] = []
+        notes.append(f"The G-code of this job could not be read ({ex}): open its file again.")
 
 
 def job_state(job):
@@ -858,7 +895,8 @@ def job_to_data(job):
     data["tools"], cones = split_cones(data["tools"])
     if cones:
         data["cone_tools"] = cones
-    data["version"] = 2 if cones or any(op["kind"] in NEW_KINDS for op in job["operations"]) else 1
+    data["version"] = 3 if job.get("program") else \
+        2 if cones or any(op["kind"] in NEW_KINDS for op in job["operations"]) else 1
     return data
 
 
@@ -893,10 +931,27 @@ def job_part_box(job):
     return np.min(lows, axis=0), np.max(highs, axis=0)
 
 
+def own_stock(job):
+    """The stock is a box of its own, in the coordinates of a G-code file without a part."""
+    return bool(job.get("program")) and not job["components"]
+
+
+def job_geometry_key(job):
+    """paths.geometry_key and what this module adds: the stock without a part"""
+    return paths.geometry_key(job) + (json.dumps(job["program"]["box"]) if own_stock(job) else "")
+
+
+def part_geometry(job):
+    geometry = paths.PartGeometry(job)
+    if own_stock(job):
+        geometry.stock_low, geometry.stock_high = job_stock_box(job)
+    return geometry
+
+
 def job_stock_box(job):
     box = job_part_box(job)
     if box is None:
-        return None
+        return tuple(np.array(corner, float) for corner in job["program"]["box"]) if own_stock(job) else None
     margin = np.asarray(job["setup"]["stock"]["margin"], float)
     return box[0] - margin[[0, 2, 4]], box[1] + margin[[1, 3, 5]]
 
@@ -1474,6 +1529,8 @@ def make_programs(job, toolpaths, geometry, title=""):
     usable = [toolpath for toolpath in toolpaths if toolpath["moves"]]
     if not usable:
         return []
+    if job.get("program"):
+        return shown_program(job, usable)
     named = dict(job, name=title)
     return gcode.programs(named, usable, geometry, date=datetime.date.today().isoformat())
 
@@ -1504,27 +1561,28 @@ def calculate(job, results=None, geometry=None, geometry_key=None, stage="paths"
                  more if more and full == 100.0 else text)
         return inner
     operations = enabled_operations(job)
-    if job_part_box(job) is None:
+    if job_stock_box(job) is None:
         raise paths.CamError("The job has no visible part: import a part first.")
     if not operations:
         raise paths.CamError(f"The job has no ticked operation: add {', '.join(KIND_TITLES.values())}.")
-    key = paths.geometry_key(job)
+    key = job_geometry_key(job)
     if geometry is None or geometry_key != key:
         tell(1, "Preparing the part...")
-        geometry = paths.PartGeometry(job)
+        geometry = part_geometry(job)
     end = 55 if stage == "check" else 88
     toolpaths = []
     for index, op in enumerate(operations):
         if cancelled is not None and cancelled():
             raise paths.Cancelled()
         low, high = 5 + (end - 5) * index / len(operations), 5 + (end - 5) * (index + 1) / len(operations)
-        op_key = paths.operation_key(job, op)
+        op_key = operation_key(job, op)
         toolpath = results.get(op["uid"])
         if toolpath is None or toolpath.get("key") != op_key:
             text = f"{op['name']} ({index + 1} of {len(operations)})..."
             tell(low, text)
             try:
-                toolpath = paths.generate(job, op, geometry, share(low, high, text, 1.0), cancelled)
+                toolpath = read_toolpath(job, op, geometry) if op["kind"] == READ_KIND else \
+                    paths.generate(job, op, geometry, share(low, high, text, 1.0), cancelled)
             except paths.CamError as ex:
                 toolpath = _failed_toolpath(job, op, str(ex))
             except CANCELLED:
@@ -1543,11 +1601,12 @@ def calculate(job, results=None, geometry=None, geometry_key=None, stage="paths"
     total, op_times = estimate_time(job, toolpaths, geometry)
     issues = None
     if stage == "check":
-        keys = {op["uid"]: paths.operation_key(job, op) for op in operations}
+        keys = {op["uid"]: operation_key(job, op) for op in operations}
         names = {op["uid"]: op["name"] + ": " for op in operations}
         issues = []
-        for item in gcode.check(job, toolpaths, geometry, share(end + 5, 99, "Checking the program..."),
-                                cancelled, keys=keys):
+        say = share(end + 5, 99, "Checking the program...")
+        for item in check_program(job, toolpaths, geometry, say, cancelled) if job.get("program") else \
+                gcode.check(job, toolpaths, geometry, say, cancelled, keys=keys):
             item = dict(issue("error", "", ""), **item)
             name = names.get(item["op"])
             if name and item["text"].startswith(name):      # the window puts the name in front itself
@@ -1568,7 +1627,7 @@ def prepare_playback(job, play=None, toolpaths=(), geometry=None, timeline=None,
     if play is None:
         if geometry is None:
             tell(0, "Preparing the part...")
-            geometry = paths.PartGeometry(job)
+            geometry = part_geometry(job)
         play = sim.Playback(job, toolpaths, geometry, timeline, cancelled=cancelled,
                             progress=lambda percent, text: tell(int(percent*end/100), text + "..."))
     if compare:
@@ -1582,9 +1641,9 @@ def find_edges(job, geometry=None, progress=None, cancelled=None):
     """Work of a thread of its own: the upper edges of the part for the picture of a chamfer, (n, 2, 3).
     geometry: that of this job when it is there already. {"geometry", "geometry_key", "edges"}"""
     if geometry is None:
-        geometry = paths.PartGeometry(job)
+        geometry = part_geometry(job)
     edges = geometry.upper_edges()
-    return {"geometry": geometry, "geometry_key": paths.geometry_key(job),
+    return {"geometry": geometry, "geometry_key": job_geometry_key(job),
             "edges": np.concatenate(edges) if edges else np.zeros((0, 2, 3))}
 
 
@@ -1617,6 +1676,8 @@ def advice_issues(job):
     """What this window knows by itself: passes too deep for a light router, tool numbers used
     twice, a part cut free before it is finished, stock that stays on top of the part."""
     out, numbers, operations = [], {}, enabled_operations(job)
+    if job.get("program"):                         # (it is as it is: check_program says what has to be known)
+        return out
     names = [sketch["name"] for sketch in job["sketches"]]
     for name in sorted({name for name in names if names.count(name) > 1}):
         out.append(issue("error", "sketch-name", f"Two different sketches of this job are called '{name}': the "
@@ -1654,6 +1715,168 @@ def advice_issues(job):
         if advice and step > 1.25 * advice:
             out.append(issue("warning", "stepdown", f"{step:g} mm per pass is deep for {job['material']} "
                              f"on a light router; about {advice:g} mm is usual for this tool.", op["uid"]))
+    return out
+
+
+# ── G-code of another program ─────────────────────────────────────────────────
+MOST_PROGRAM = 50 << 20                    # bytes of a file that is read
+AUTO_CHECK_MOVES = 60000                   # a file with more moves is not checked at once (about 15 seconds)
+
+
+def read_program(job):
+    """The program of the job as importer.Imported. Raises importer.Unreadable (a ValueError)."""
+    return importer.cached(job["program"]["text"], job["program"]["inches"])
+
+
+def _guessed_tool(number, drilling, size, tools):
+    """A tool for a run of the file: one of the diameter a comment of the file names, else a usual one"""
+    kind = "drill" if drilling else "flat"
+    known = [tool for tool in tools if tool["kind"] == kind]
+    if size is not None:
+        same = next((tool for tool in known if abs(tool["diameter"] - size) < 0.005), None)
+        if same is not None:
+            return copy.deepcopy(same)
+        return tool_settings({"kind": kind, "diameter": round(size, 3), "number": number or 1})
+    if known:
+        return copy.deepcopy(min(known, key=lambda tool: abs(tool["diameter"] - (3.0 if drilling else 6.0))))
+    return tool_settings({"kind": kind, "diameter": 3.0 if drilling else 6.0, "number": number or 1})
+
+
+def _tools_named(text, tools):
+    """The tools the comments at the beginning of a file of SimpleCAD name, as far as they are known here"""
+    known = {}
+    for tool in tools:
+        known.setdefault(gcode._comment(gcode._heading(gcode._tool_text(tool))), tool)
+    return [known[line.strip()] for line in text[:20000].splitlines()[:200] if line.strip() in known]
+
+
+def program_job(name, text, inches=None, path="", tools=()):
+    """A job that shows the G-code of another program. The work zero of the file is the zero of the setup coordinates as long
+    as there is no part; the stock is a box around the cuts. tools: those to choose from. Raises importer.Unreadable."""
+    job = job_new()
+    job["program"] = {"name": name, "path": path, "text": text, "inches": inches, "box": None, "guessed": True}
+    program = read_program(job)
+    sizes, chosen, seen, runs = importer.tool_sizes(text, program.inches), {}, {}, importer.runs(program)
+    named = _tools_named(text, tools)              # SimpleCAD writes its tools in their order into the first lines
+    if len(named) == len(runs) == len({run["number"] for run in runs}):
+        for run, tool in zip(runs, named):
+            sizes[run["number"]], chosen[run["number"]] = tool["diameter"], copy.deepcopy(tool)
+            if job_tool(job, tool["uid"]) is None:
+                job["tools"].append(chosen[run["number"]])
+    elif len(sizes) == len(runs) and all(run["number"] is None or run["number"] < 0 for run in runs):
+        sizes = {run["number"]: size for run, size in zip(runs, sizes.values())}     # (named in a comment, never put in)
+    for index, run in enumerate(runs):
+        number = run["number"]
+        if number not in chosen:
+            chosen[number] = _guessed_tool(number, run["drilling"], sizes.get(number), tools)
+            if job_tool(job, chosen[number]["uid"]) is None:
+                job["tools"].append(chosen[number])
+        seen[number] = seen.get(number, 0) + 1
+        title = f"Tool {number} of the file" if number is not None and number >= 0 else "Program" if not program.stops else \
+            "Program up to the first stop" if number is None else f"After the stop in line {program.stops[number]}"
+        job["operations"].append(operation_from_data({
+            "kind": READ_KIND, "name": title + (f" ({seen[number]})" if seen[number] > 1 else ""), "run": index,
+            "number": number, "tool": chosen[number]["uid"], "guessed": number not in sizes}))
+    guess_stock(job)
+    return job
+
+
+def guess_stock(job):
+    """The box around the cuts, and rapid ways between the tools at the height the file itself uses"""
+    radii = {op["number"]: job_tool(job, op["tool"])["diameter"] / 2 for op in job["operations"] if job_tool(job, op["tool"])}
+    low, high = importer.stock_guess(read_program(job), radii)
+    job["program"]["box"] = [[math.floor(v * 100 + 0.01) / 100 for v in low], [math.ceil(v * 100 - 0.01) / 100 for v in high]]
+    fit_clearance(job)
+
+
+def fit_clearance(job):
+    """The way between two tools is shown at the greatest height of the file. Without a part the zero is that of the file."""
+    if own_stock(job):
+        job["setup"]["origin"].update(x="point", y="point", z="point", point=[0.0, 0.0, 0.0])
+        job["setup"].update(up="+Z", turn=0)
+    box = job_stock_box(job)
+    if job.get("program") and box is not None:
+        top = read_program(job).bounds()[1][2] + gcode.stock_origin(job, *box)[2] - box[1][2]
+        job["setup"]["clearance"] = round(min(max(float(top), 0.5), 1000.0), 3)
+
+
+def operation_key(job, op):
+    if op["kind"] != READ_KIND:
+        return paths.operation_key(job, op)
+    program, tool = job["program"], job_tool(job, op["tool"]) or {}
+    zero = gcode.stock_origin(job, *job_stock_box(job))
+    return hashlib.sha1(json.dumps(_plain([
+        hashlib.sha1(program["text"].encode("utf-8", "replace")).hexdigest(), program["inches"], op["run"],
+        {key: value for key, value in tool.items() if key != "data"}, [round(float(v), 6) for v in zero],
+        job_geometry_key(job)]), sort_keys=True).encode()).hexdigest()
+
+
+def read_toolpath(job, op, geometry):
+    """The toolpath of a run of the file"""
+    program, tool = read_program(job), job_tool(job, op["tool"])
+    if tool is None:
+        raise paths.CamError("Choose the tool this part of the file was made for.")
+    out = importer.toolpath(program, importer.runs(program)[op["run"]],
+                            gcode.stock_origin(job, geometry.stock_low, geometry.stock_high))
+    out.update(op=op["uid"], name=op["name"], kind=READ_KIND, tool=copy.deepcopy(tool), coolant=False, messages=[])
+    return out
+
+
+def shown_program(job, toolpaths):
+    """What stands in the G-code tab: the file as it is, in the form of gcode.programs"""
+    marks = [None] * read_program(job).lines
+    for index, toolpath in enumerate(toolpaths):
+        for line, move in toolpath["marks"].items():
+            marks[line - 1] = (index, move)
+    return [{"title": job["program"]["name"], "tool": None, "text": job["program"]["text"], "toolpaths": list(toolpaths),
+             "lines": marks, "surface": 0.0, "faced": False, "stops": [], "read": True}]
+
+
+def check_program(job, toolpaths, geometry, progress=None, cancelled=None):
+    """gcode.check for a file of another program: what it does to the stock, the part and the machine. How it is written is
+    not judged: it may be meant for another controller."""
+    program, machine, out = read_program(job), job["machine"], []
+    shown = {op["run"] for op in enabled_operations(job)}
+    runs = importer.runs(program)
+    place = {line: (path["op"], move) for path in toolpaths for line, move in path.get("marks", {}).items()}
+    for severity, code, line, text in program.notes:
+        if code == "units":                        # (the size tells which of the two it is)
+            low, high = program.bounds(True) or program.bounds()
+            text += (" It is read as " + ("inches" if program.inches else "mm") + ": what it cuts is " +
+                     f"{high[0] - low[0]:.1f} × {high[1] - low[1]:.1f} mm large and reaches down to Z {low[2]:.2f}. If that is wrong, choose the other "
+                     "unit on the page of the file.")
+        op, move = place.get(line, (None, None))
+        out.append(issue(severity, code, text if line is None else f"Line {line} {text}", op, move))
+    if program.inches and program.named:
+        out.append(issue("info", "inches", "The file is in inches. All that is shown here is converted to mm; the file itself is not "
+                         "changed."))
+    for op in enabled_operations(job):
+        tool = job_tool(job, op["tool"])
+        if op["guessed"] and tool is not None:     # (without one its toolpath says so)
+            out.append(issue("warning", "guessed", f"The file does not say how large its tool is. Shown is {tool_label(tool)}: choose "
+                             "the one you use.", op["uid"]))
+    if own_stock(job) and job["program"]["guessed"]:
+        top = job["program"]["box"][1][2]
+        out.append(issue("warning", "stock", "The size of the stock does not stand in the file. Shown is a box around the cuts" + (
+            f", from the table at zero up to the highest cut at Z {top:.2f}; the real one is higher" if top > 0.5 else "") +
+            ": enter the real one under Stock."))
+    box = program.bounds(True)
+    if box is not None:
+        zero = gcode.stock_origin(job, geometry.stock_low, geometry.stock_high)
+        low, high = (np.asarray(corner) + zero for corner in box)
+        if (low > geometry.stock_high - 0.001).any() or (high < geometry.stock_low + 0.001).any():
+            out.append(issue("warning", "beside", "Nothing is cut: the ways of the file lie beside or above the stock. " + (
+                "Check the size of the stock." if own_stock(job) else "Set the work origin to the place where the file has its "
+                "zero point.")))
+    written = importer.Imported()
+    written.moves = [move for index, run in enumerate(runs) if index in shown
+                     for move in program.moves[run["first"]:run["last"]]]
+    usable = [path for path in toolpaths if path["moves"]]
+    for path in usable:
+        out += gcode._limits(path, machine, path["name"], float(geometry.stock_low[2]))
+    out += gcode._travel(machine, [written])
+    out += gcode.simulate(job, usable, geometry, None, progress and (lambda percent, text: progress(percent, text)),
+                          cancelled).problems
     return out
 
 
@@ -1703,6 +1926,14 @@ def line_pieces(program, timeline, places):
     for piece, key in enumerate(zip(timeline["ops"].tolist(), timeline["moves"].tolist())):
         first.setdefault(key, piece)
         last[key] = piece
+    if program.get("read"):                        # a file of another program: every line has its own moves
+        out, before = {}, None
+        for number, mark in enumerate(program["lines"], 1):
+            piece = None if mark is None else last.get((places.get(program["toolpaths"][mark[0]]["op"]), mark[1]))
+            before = before if piece is None else piece
+            if before is not None:
+                out[number] = before
+        return out
     points, moves = timeline["points"], timeline["moves"]
     def upright(piece):                            # up or down, not across
         return bool((np.abs(points[piece, :2] - points[piece + 1, :2]) < 1e-9).all())
@@ -3131,7 +3362,10 @@ class CamDialog(QDialog):
         self.import_menu.setIcon(_icon("import.png"))
         self.import_menu.addAction("Parts of the open project…", self._import_project_parts)
         self.import_menu.addAction("STEP / STL / OBJ file…", self._import_files)
-        self.act_import = action("import.png", "Import", "Import — parts of the open project or a file",
+        self.import_menu.addSeparator()
+        self.import_menu.addAction("G-code of another program…", self._import_program).setToolTip(
+            "Look at a G-code file, play and check it: in a job of its own")
+        self.act_import = action("import.png", "Import", "Import — parts of the open project, a file, or G-code of another program",
                                  lambda: None)
         self.act_import.setMenu(self.import_menu)
         self.act_update = action("update_all.png", "Update parts",
@@ -3265,7 +3499,7 @@ class CamDialog(QDialog):
         self.pages, self.forms = QStackedWidget(), {}
         self._page_index = {}
         for name, page in (("none", QWidget()), ("part", self._part_page()), ("stock", self._stock_page()),
-                           ("origin", self._origin_page()), ("machine", self._machine_page()),
+                           ("origin", self._origin_page()), ("machine", self._machine_page()), ("program", self._program_page()), (READ_KIND, self._run_page()),
                            *((kind, self._operation_page(kind)) for kind in OPERATION_KINDS)):
             self._page_index[name] = self.pages.addWidget(_scroll(page))
         left = QSplitter(Qt.Vertical)
@@ -3509,7 +3743,7 @@ class CamDialog(QDialog):
 
     def _stock_page(self):
         form = self.forms["stock"] = _Form()
-        form.section("Part on the table")
+        form.section("Part on the table", "place")
         names = {"+Z": "+Z  (as drawn)", "-Z": "−Z  (upside down)", "+X": "+X", "-X": "−X", "+Y": "+Y",
                  "-Y": "−Y"}
         form.choice("setup.up", "Side on top:", [(names[side], side) for side in UP_SIDES],
@@ -3525,17 +3759,60 @@ class CamDialog(QDialog):
                 ("Below  Z−:", "Stock under the part"),
                 ("Above  Z+:", "Stock on top of the part, taken off by a Face operation"))):
             form.number(f"margin{index}", label, 0.0, 1000.0, " mm", 1.0, tip=tip)
+        for index, axis in enumerate("XYZ"):       # of a G-code file without a part
+            for end, word in enumerate(("from", "to")):
+                form.number(f"box{end}{index}", f"{axis} {word}:", -10000.0, 10000.0, " mm", 1.0,
+                            tip="Edge of the stock, counted from the zero point of the file")
+        self.btn_fit_stock = QPushButton("Around the cuts")
+        self.btn_fit_stock.setToolTip("The smallest box around everything the file cuts")
+        self.btn_fit_stock.clicked.connect(self._fit_stock)
+        form.wide(self.btn_fit_stock, "fit")
         self.lbl_stock = form.wide(_hint())
-        form.section("Heights")
+        form.section("Heights", "heights")
         form.number("setup.clearance", "Clearance:", 0.1, 1000.0, " mm", 1.0,
                     tip="Rapid moves between the operations run this high above the stock: higher than all "
                         "clamps and screws. Inside an operation they run at the Retract height only")
         form.number("setup.retract", "Retract:", 0.1, 1000.0, " mm", 0.5,
                     tip="Rapid moves inside an operation, from hole to hole or pocket to pocket, run this high "
                         "above the stock: higher than every clamp and screw on their way")
-        self.lbl_clamps = form.wide(_hint())
+        self.lbl_clamps = form.wide(_hint(), "clamps")
         form.grid.setRowStretch(form.grid.rowCount(), 1)
         form.edited.connect(self._on_stock_edited)
+        return form
+
+    def _program_page(self):
+        """The G-code file of another program"""
+        form = self.forms["program"] = _Form()
+        form.section("G-code of another program")
+        self.lbl_file = form.wide(QLabel())
+        self.lbl_file.setWordWrap(True)
+        form.choice("unit", "Read as:", (("mm", False), ("inches", True)),
+                    "The unit of the numbers in the file. When it is written there (G20 or G21), that counts")
+        self.btn_read_again = QPushButton("Read the file again")
+        self.btn_read_again.setToolTip("After a change in the other program. Tools and stock stay as you have set them")
+        self.btn_read_again.clicked.connect(self._read_again)
+        form.wide(self.btn_read_again)
+        form.wide(_hint("The file is shown, played and checked here as it is. It cannot be changed or exported, and the check "
+                        "cannot know what your machine makes of commands that are missing here: do a dry run all the same."))
+        form.wide(_hint("Import a part as well to compare it with what the file leaves, and set the work origin to the place "
+                        "where the file has its zero point."))
+        form.grid.setRowStretch(form.grid.rowCount(), 1)
+        form.edited.connect(self._on_program_edited)
+        return form
+
+    def _run_page(self):
+        """What one tool of the file cuts: only the tool can be chosen"""
+        form = self.forms[READ_KIND] = _Form()
+        form.state = form.wide(QLabel())
+        form.state.setWordWrap(True)
+        form.line("name", "Name:", stretch=True)
+        form.choice("tool", "Tool:", (), stretch="row")
+        form.wide(_hint("The tool the file was made for. The playback cuts the stock with it and the check looks for its shaft "
+                        "and holder. Other sizes are added in the tool library."))
+        form.pick = None
+        form.grid.setRowStretch(form.grid.rowCount(), 1)
+        form.uid = None
+        form.edited.connect(lambda key, value: self._on_operation_edited(key, value, form.uid))
         return form
 
     def _origin_page(self):
@@ -3557,7 +3834,7 @@ class CamDialog(QDialog):
                         tip="Coordinates of the part as it lies on the table")
         form.choice("wcs", "Offset:", [(name, name) for name in WORK_OFFSETS],
                     "Coordinate system of the machine the zero is stored in (G54 is the usual one)")
-        form.wide(_hint("On the machine: move the tool to this point and set X, Y and Z to zero there."))
+        form.wide(_hint("On the machine: move the tool to this point and set X, Y and Z to zero there."), "hint")
         self.lbl_origin = form.wide(_hint())
         form.grid.setRowStretch(form.grid.rowCount(), 1)
         form.edited.connect(self._on_origin_edited)
@@ -3993,7 +4270,7 @@ class CamDialog(QDialog):
             return int(self._selected[5:]) < len(self.job["components"])
         if self._selected.startswith("op:"):
             return self._operation() is not None
-        return True
+        return self._selected != "program" or bool(self.job.get("program"))
 
     def _operation(self):
         """The selected operation, or None."""
@@ -4079,7 +4356,11 @@ class CamDialog(QDialog):
                 if key == self._selected:
                     self.tree.setCurrentItem(item)
                 return item
-            group = add(self.tree, "Part" if self.job["components"] else "Part  (import one)", "parts")
+            program = self.job.get("program")
+            if program:
+                add(self.tree, f"G-code   {program['name']}", "program", tip=program["path"] or program["name"])
+            group = add(self.tree, "Part" if self.job["components"] else
+                        "Part  (none, import one to compare)" if program else "Part  (import one)", "parts")
             for index, component in enumerate(self.job["components"]):
                 suffix, color = {"ok": ("", None), "outdated": ("   (outdated)", WARNING_COLOR),
                                  "missing": ("   (source missing)", ERROR_COLOR)}[
@@ -4088,7 +4369,7 @@ class CamDialog(QDialog):
             size = "" if box is None else "   " + " × ".join(f"{v:.4g}" for v in box[1] - box[0]) + " mm"
             add(self.tree, f"Stock{size}", "stock",
                 tip=f"{self.job['material']}{size}, {setup['up'].replace('-', '−')} looks to the spindle")
-            add(self.tree, "Work origin   " + self._origin_text(), "origin")
+            add(self.tree, "Work origin   " + ("zero point of the file" if own_stock(self.job) else self._origin_text()), "origin")
             add(self.tree, f"Machine   {self.job['machine']['name']}", "machine")
             group = add(self.tree, "Operations" if self.job["operations"] else "Operations  (none yet)",
                         "operations")
@@ -4113,7 +4394,8 @@ class CamDialog(QDialog):
                     continue
                 state, text = self._operation_state(op)
                 tool = job_tool(self.job, op["tool"])
-                tool_text = f"T{tool['number']} Ø {tool['diameter']:g}" if tool else "no tool"
+                tool_text = "no tool" if tool is None else f"Ø {tool['diameter']:g}" + "?" * op["guessed"] \
+                    if op["kind"] == READ_KIND else f"T{tool['number']} Ø {tool['diameter']:g}"
                 item.setText(0, f"{op['name']}   {tool_text}   ({text})")
                 item.setToolTip(0, item.text(0))
                 item.setForeground(0, QBrush(QColor(colors[state])))
@@ -4161,6 +4443,11 @@ class CamDialog(QDialog):
 
     def _update_buttons(self):
         op, idle = self._operation(), self._worker is None
+        read = bool(self.job.get("program"))       # (a file of another program is only looked at)
+        for act in (self.act_pick, *self._add_actions, self.act_export, self.act_sheet):
+            act.setEnabled(idle and not read)
+        if read:
+            op = None
         order = [other["uid"] for other in self.job["operations"]]
         place = order.index(op["uid"]) if op is not None else -1
         self.btn_up.setEnabled(idle and place > 0)
@@ -4214,7 +4501,8 @@ class CamDialog(QDialog):
     def _show_page(self):
         op, component = self._operation(), self._component()
         name = op["kind"] if op is not None else "part" if component is not None else \
-            self._selected if self._selected in ("stock", "origin", "machine") else "none"
+            self._selected if self._selected in ("stock", "origin", "machine") or \
+            self._selected == "program" and self.job.get("program") else "none"
         focus, index = self.focusWidget(), self._page_index[name]
         if index != self.pages.currentIndex() and focus is not None and self.pages.isAncestorOf(focus):
             self.view.setFocus()                   # (else the first field or button of the new page would get it)
@@ -4227,6 +4515,8 @@ class CamDialog(QDialog):
             self._show_origin()
         elif name == "machine":
             self._show_machine()
+        elif name == "program":
+            self._show_file()
         elif op is not None:
             self._show_operation(op)
         self._refresh_geometry_view()
@@ -4255,8 +4545,32 @@ class CamDialog(QDialog):
                     "project, also after Update. Import the file again to get the coordinates of the file."
         self.lbl_part_place.setText(place + " Which side looks to the spindle is set under Stock.")
 
+    def _show_file(self):
+        program, form = self.job["program"], self.forms["program"]
+        read = read_program(self.job)
+        low, high = read.bounds(True) or (None, None)
+        escape = lambda text: str(text).replace("&", "&amp;").replace("<", "&lt;")
+        self.lbl_file.setText(f"<b>{escape(program['name'])}</b><br>{read.lines} lines, {len(read.moves)} moves<br>" +
+                              ("cuts nothing<br>" if low is None else "cuts from " + ", ".join(f"{axis} {v:.2f}" for axis, v in zip("XY", low)) + " to " +
+                              ", ".join(f"{axis} {v:.2f}" for axis, v in zip("XY", high)) + f" mm, down to Z {low[2]:.2f}<br>") +
+                              ("in inches, shown in mm" if read.inches else "in mm") +
+                              ("" if read.named else f" <span style='color:{WARNING_COLOR}'>(not written in the file)</span>"))
+        form.load({"unit": read.inches})
+        form.fields["unit"][1].setEnabled(not read.named)
+        self.btn_read_again.setEnabled(bool(program["path"]))
+
     def _show_stock(self):
-        form, job = self.forms["stock"], self.job
+        form, job, own = self.forms["stock"], self.job, own_stock(self.job)
+        read = bool(job.get("program"))
+        form.show_rows({**{key: not own for key in ("place", "setup.up", "setup.turn", *(f"margin{i}" for i in range(6)))},
+                        **{key: not read for key in ("material", "heights", "setup.clearance", "setup.retract", "clamps")},
+                        "fit": own, **{f"box{end}{axis}": own for end in range(2) for axis in range(3)}})
+        if own:
+            box = job["program"]["box"]
+            form.load({**{f"box{end}{axis}": box[end][axis] for end in range(2) for axis in range(3)}})
+            self.lbl_stock.setText("Stock " + " × ".join(f"{b - a:.2f}" for a, b in zip(*box)) + " mm. The numbers count from the "
+                                   "zero point of the file.")
+            return
         self._keep_choice(form, "material", job["material"], MATERIALS)
         self.lbl_clamps.setText(self._clamp_text())
         form.load(dict(job, **{f"margin{i}": v for i, v in enumerate(job["setup"]["stock"]["margin"])}))
@@ -4289,8 +4603,21 @@ class CamDialog(QDialog):
         finally:
             form._loading = False
 
+    def _fit_stock(self):
+        if self._worker is None and own_stock(self.job):
+            guess_stock(self.job)
+            self.job["program"]["guessed"] = False    # (it was asked for)
+            self._after_setup_change()
+
     def _on_stock_edited(self, key, value):
         job, setup = self.job, self.job["setup"]
+        if key.startswith("box"):
+            end, axis = int(key[3]), int(key[4])
+            box = [list(corner) for corner in job["program"]["box"]]
+            box[end][axis] = min(value, box[1][axis] - 0.1) if end == 0 else max(value, box[0][axis] + 0.1)
+            job["program"].update(box=box, guessed=False)
+            self._after_setup_change()
+            return
         turned = key in ("setup.up", "setup.turn")
         if turned:
             up = value if key == "setup.up" else setup["up"]
@@ -4322,6 +4649,7 @@ class CamDialog(QDialog):
             self.view.fit_all()
 
     def _after_setup_change(self):
+        fit_clearance(self.job)
         self._refresh_setup_view()
         self._changed()
         self._rebuild_tree()
@@ -4331,8 +4659,10 @@ class CamDialog(QDialog):
         origin = self.job["setup"]["origin"]
         form = self.forms["origin"]
         form.load(dict(origin, **{f"point{i}": v for i, v in enumerate(origin["point"])}))
-        used = [origin[axis] == "point" for axis in "xyz"]
-        form.show_rows({f"point{i}": on for i, on in enumerate(used)})
+        used, own = [origin[axis] == "point" for axis in "xyz"], own_stock(self.job)
+        form.show_rows({**{f"point{i}": on and not own for i, on in enumerate(used)}, "x": not own, "y": not own, "z": not own,
+                        "wcs": not own, "hint": not own})
+        self.btn_pick_origin.setVisible(not own)
         self.btn_pick_origin.setEnabled(bool(self.job["components"]))
         zero = self._origin_point()
         box = job_stock_box(self.job)
@@ -4340,7 +4670,7 @@ class CamDialog(QDialog):
             self.lbl_origin.setText("")
             return
         low, high = box[0] - zero, box[1] - zero
-        self.lbl_origin.setText("The stock then reaches from " + ", ".join(
+        self.lbl_origin.setText(("The zero point is that of the file. " if own else "") + "The stock then reaches from " + ", ".join(
             f"{axis} {a:.2f}" for axis, a in zip("XYZ", low)) + " to " + ", ".join(
             f"{axis} {b:.2f}" for axis, b in zip("XYZ", high)) + " mm.")
 
@@ -4425,10 +4755,11 @@ class CamDialog(QDialog):
     def _tool_choices(self, kind):
         """The job's own tools of the right type, then those of the library it does not have. kind: also the
         whole operation (a V-carve does not take every tool of an engraving)."""
-        own = [tool for tool in self.job["tools"] if paths.tool_fits(kind, tool)]
+        fits = (lambda tool: True) if (kind["kind"] if isinstance(kind, dict) else kind) == READ_KIND else \
+            (lambda tool: paths.tool_fits(kind, tool))
+        own = [tool for tool in self.job["tools"] if fits(tool)]
         taken = {tool["uid"] for tool in self.job["tools"]}
-        return own + [tool for tool in LIBRARY["tools"] if paths.tool_fits(kind, tool) and
-                      tool["uid"] not in taken]
+        return own + [tool for tool in LIBRARY["tools"] if fits(tool) and tool["uid"] not in taken]
 
     def _show_operation(self, op):
         form, kind = self.forms[op["kind"]], op["kind"]
@@ -4454,6 +4785,9 @@ class CamDialog(QDialog):
             form._loading = False
         form.uid = op["uid"]
         form.load(op)
+        if kind == READ_KIND:
+            self._show_operation_state(op)
+            return
         if kind != "face":
             self._fill_geometry_list(op)
         visible = {}
@@ -4537,6 +4871,13 @@ class CamDialog(QDialog):
                 return
             op["tool"] = value
             self._follow_tool(op, old, self.job["material"])
+            if op["kind"] == READ_KIND:            # (the file means the same tool wherever it has this number)
+                for other in self.job["operations"]:
+                    if other["number"] == op["number"]:
+                        other.update(tool=value, guessed=False)
+                if own_stock(self.job) and self.job["program"]["guessed"]:
+                    guess_stock(self.job)
+                self._refresh_setup_view()
         elif key == "name":
             if not value or value == op["name"]:
                 self.forms[op["kind"]].fields["name"][1].setText(op["name"])
@@ -4553,7 +4894,7 @@ class CamDialog(QDialog):
         self._refresh_operation_items()
         if op is not self._operation():
             return
-        if key in ("tool", "bottom", "side", "cycle", "tabs.count", "mode", "surface"):
+        if key in ("tool", "bottom", "side", "cycle", "tabs.count", "mode", "surface") or op["kind"] == READ_KIND:
             self._show_page()
         else:
             self._show_automatic(op)
@@ -4579,7 +4920,7 @@ class CamDialog(QDialog):
     def _follow_stepdown(self, op, old_tool, old_material):
         """A step down that was the suggestion for the old tool and material becomes the one for
         the new; a value of the user stays."""
-        if op["kind"] == "drill" or old_tool is None:
+        if "stepdown" not in op or op["kind"] == "drill" or old_tool is None:
             return
         if abs(op["stepdown"] - advised_stepdown(old_tool, old_material)) < 1e-6:
             op["stepdown"] = advised_stepdown(job_tool(self.job, op["tool"]), self.job["material"])
@@ -4630,6 +4971,93 @@ class CamDialog(QDialog):
             QApplication.restoreOverrideCursor()
         self._import_done(added, failed)
 
+    def _import_program(self):
+        """A G-code file of another program, in a job of its own"""
+        if self._worker is not None:
+            return
+        folder = getattr(self, "_export_folder", None) or os.path.dirname(self._window._file or "")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "G-code of another program", folder,
+            "G-code (*.nc *.gcode *.ngc *.tap *.cnc *.gc *.txt);;All files (*)")
+        if not path:
+            return
+        job = self._read_file(path)
+        if job is None or not self._confirm_close():
+            return
+        self._window._cam_entry = None
+        job["machine"] = copy.deepcopy(self.job["machine"])
+        self.load_job(job)
+        self._select("program")
+        self._check_program()
+
+    def _read_file(self, path, inches=None):
+        """The job of a G-code file, or None after a message"""
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            if os.path.getsize(path) > MOST_PROGRAM:
+                raise ValueError(f"It is larger than {MOST_PROGRAM >> 20} MB.")
+            with open(path, "rb") as stream:
+                text = importer.decode(stream.read())
+            return program_job(os.path.basename(path), text, inches, path, LIBRARY["tools"])
+        except (OSError, ValueError) as ex:
+            problem = f"{os.path.basename(path)} cannot be shown.\n\n{getattr(ex, 'strerror', None) or ex}"
+        except Exception as ex:                    # (whatever a strange file does, the window stays)
+            cad._trace("CAM G-code import:\n" + traceback.format_exc())
+            problem = f"{os.path.basename(path)} cannot be shown.\n\ninternal error ({type(ex).__name__}: {ex})"
+        finally:
+            QApplication.restoreOverrideCursor()
+        QMessageBox.critical(self, "G-code of another program", problem)
+        return None
+
+    def _read_again(self):
+        program = self.job.get("program")
+        if self._worker is None and program:
+            self._replace_program(self._read_file(program["path"], program["inches"]))
+
+    def _on_program_edited(self, key, value):
+        """The other unit for a file that does not name one"""
+        program = self.job["program"]
+        try:
+            self._replace_program(program_job(program["name"], program["text"], bool(value), program["path"], LIBRARY["tools"]))
+        except ValueError as ex:
+            QMessageBox.critical(self, "G-code of another program", str(ex))
+            self._show_page()
+
+    def _replace_program(self, new):
+        """The file was read again or in another unit: tools, stock and everything else that was set stay"""
+        if new is None:
+            return
+        old, tools = self.job["program"], {}
+        for op in self.job["operations"]:
+            if not op["guessed"]:
+                tools[op["number"]] = op["tool"]
+        before = {(op["run"], op["number"]): op for op in self.job["operations"]}
+        for op in new["operations"]:
+            same = before.get((op["run"], op["number"]))
+            if same is not None:
+                op.update(uid=same["uid"], name=same["name"], enabled=same["enabled"])
+            if op["number"] in tools:
+                op.update(tool=tools[op["number"]], guessed=False)
+        self.job["tools"] += [tool for tool in new["tools"] if job_tool(self.job, tool["uid"]) is None]
+        self.job["operations"] = new["operations"]
+        self.job["program"] = new["program"]
+        if not old["guessed"]:
+            self.job["program"].update(box=old["box"], guessed=False)
+            fit_clearance(self.job)
+        else:                                      # (with the tools that stay)
+            guess_stock(self.job)
+        self._refresh_all()
+        self._changed()
+        self.view.fit_all()
+        self._check_program()
+
+    def _check_program(self):
+        """At once, unless it takes long: then the ways are shown and F6 checks them"""
+        if len(read_program(self.job).moves) <= AUTO_CHECK_MOVES:
+            self._start("check")
+        else:
+            self._start(after="large")
+
     def _import_done(self, added, failed):
         if failed:
             QMessageBox.critical(self, "Import failed", "\n".join(failed))
@@ -4648,6 +5076,7 @@ class CamDialog(QDialog):
             component["visible"] = True
             _split_plain_meshes(component)
             self.job["components"].append(component)
+        fit_clearance(self.job)
         self._picked, shifted = [], self._mark_shifted(before)
         self._refresh_all()
         self._changed()
@@ -4657,7 +5086,7 @@ class CamDialog(QDialog):
 
     def _keep_in_project(self):
         """The first part makes the job an item of the project; returns a note for the status."""
-        if self._window._bound_cam_entry() is not None:
+        if self._window._bound_cam_entry() is not None or self.job.get("program"):
             return ""
         entry = self._window._create_cam_entry(job_to_data(self.job))
         self._mark_saved()
@@ -4767,7 +5196,7 @@ class CamDialog(QDialog):
         """Before the part changes: how it lies below the operations with a sketch and a depth of their own."""
         if not own_depth_operations(self.job) or job_part_box(self.job) is None:
             return None, {}
-        return paths.geometry_key(self.job), places_below(self.job, self._part_geometry())
+        return job_geometry_key(self.job), places_below(self.job, self._part_geometry())
 
     def _mark_shifted(self, before):
         """After it (Update, a part that came, went or was hidden): marks those of them that would cut another
@@ -4778,7 +5207,7 @@ class CamDialog(QDialog):
         if job_part_box(self.job) is None:             # (the marks wait for a part, what was seen last is kept)
             return mark_shifted(self.job, None, places)
         # (the same part: only what is marked already can be right again, by a sketch that has followed)
-        return mark_shifted(self.job, self._part_geometry(), places if key != paths.geometry_key(self.job) else {})
+        return mark_shifted(self.job, self._part_geometry(), places if key != job_geometry_key(self.job) else {})
 
     @staticmethod
     def _shifted_note(shifted):
@@ -4815,6 +5244,7 @@ class CamDialog(QDialog):
             before = self._parts_below()
             self.job["components"] = [c for c in self.job["components"] if c is not component]
             self._selected, self._picked, shifted = "stock", [], self._mark_shifted(before)
+            fit_clearance(self.job)
         else:
             return
         self._refresh_all()
@@ -4828,12 +5258,12 @@ class CamDialog(QDialog):
         if job_part_box(self.job) is None:
             self._set_status("The job has no visible part: import a part first.")
             return None
-        key = paths.geometry_key(self.job)
+        key = job_geometry_key(self.job)
         if self._geometry is not None and self._geometry_key == key:
             return self._geometry
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            self._geometry, self._geometry_key = paths.PartGeometry(job_state(self.job)), key
+            self._geometry, self._geometry_key = part_geometry(job_state(self.job)), key
         except Exception as ex:
             self._geometry = self._geometry_key = None
             if not isinstance(ex, paths.CamError):
@@ -4846,7 +5276,7 @@ class CamDialog(QDialog):
     def _upper_edges(self):
         """All upper edges of the part for the view, or None as long as they are not known: a thread looks for them
         (two seconds for a plate with 130 holes) and they are drawn when it is done."""
-        key = paths.geometry_key(self.job)
+        key = job_geometry_key(self.job)
         if self._edges_key == key:
             return self._edges
         if self._edge_worker is None:              # (not at once: who adds a chamfer prepares the part next)
@@ -4854,7 +5284,7 @@ class CamDialog(QDialog):
         return None
 
     def _find_edges(self):
-        key = paths.geometry_key(self.job)
+        key = job_geometry_key(self.job)
         if self._edge_worker is not None or self._edges_key == key or job_part_box(self.job) is None:
             return
         geometry = self._geometry if self._geometry_key == key else None
@@ -4872,7 +5302,7 @@ class CamDialog(QDialog):
         self._edge_worker = None
         self._edges, self._edges_key = result and result["edges"], key
         if result is not None and self._geometry is None and self._worker is None and \
-                key == paths.geometry_key(self.job):
+                key == job_geometry_key(self.job):
             self._geometry, self._geometry_key = result["geometry"], key
         self._refresh_geometry_view()              # (another part by now: they are looked for again)
 
@@ -5229,12 +5659,12 @@ class CamDialog(QDialog):
         list are brighter."""
         op = self._operation()
         target = self._geometry_target() if self._selected.startswith("op:") else self._picked
-        if op is not None and op["kind"] == "face":
+        if op is not None and op["kind"] in ("face", READ_KIND):
             target = []
         if op is not None and op["kind"] == "profile" and not target:
             target = [{"kind": "outline"}]
         marked = set()
-        if op is not None and op["kind"] != "face":
+        if op is not None and op["kind"] not in ("face", READ_KIND):
             marked = {index.row() for index in self.forms[op["kind"]].geometry.selectedIndexes()}
         faces, lines, colors = [], [], []
         entries = {entry["_cam_body"]: entry for entry in self._scene}
@@ -5282,7 +5712,7 @@ class CamDialog(QDialog):
                     lines.append(edges)
                     colors.append(np.tile(color, (len(edges), 1)))
             elif ref["kind"] == "outline" and box is not None and self._geometry is not None and \
-                    self._geometry_key == paths.geometry_key(self.job):
+                    self._geometry_key == job_geometry_key(self.job):
                 # (only when the part is prepared: it is not worth a wait)
                 for loop in self._geometry.outline():
                     if loop["depth"]:              # (a through hole or a window: "All holes" means those)
@@ -5487,11 +5917,11 @@ class CamDialog(QDialog):
     def _refresh_keys(self):
         """The key every toolpath has to have; an operation that cannot have one gets None."""
         self._keys = {}
-        if job_part_box(self.job) is None:
+        if job_stock_box(self.job) is None:
             return
         for op in self.job["operations"]:
             try:
-                self._keys[op["uid"]] = paths.operation_key(self.job, op)
+                self._keys[op["uid"]] = operation_key(self.job, op)
             except Exception as ex:
                 if not isinstance(ex, paths.CamError):
                     cad._dbg(f"CAM operation key failed: {ex!r}")
@@ -5536,7 +5966,7 @@ class CamDialog(QDialog):
     def _rebuild_programs(self):
         """New G-code for a moved origin or other output settings; the toolpaths stay."""
         if self._worker is not None or not self._all_current() or self._geometry is None or \
-                self._geometry_key != paths.geometry_key(self.job):
+                self._geometry_key != job_geometry_key(self.job):
             return
         toolpaths = [self._results[op["uid"]] for op in enabled_operations(self.job)]
         for op, toolpath in zip(enabled_operations(self.job), toolpaths):
@@ -5625,10 +6055,10 @@ class CamDialog(QDialog):
     def _why_nothing_plays(self):
         """"" when the job can be played, else what is missing."""
         operations = enabled_operations(self.job)
-        if not self.job["components"] or not self.job["operations"]:
+        if not (self.job["components"] or self.job.get("program")) or not self.job["operations"]:
             return "Nothing to play yet: " + "import a part, " * (not self.job["components"]) + \
                 "add operations, then Generate (F5)"
-        if job_part_box(self.job) is None or not operations:
+        if job_stock_box(self.job) is None or not operations:
             return f"Nothing to play: no {'operation' if not operations else 'part'} is ticked in the job"
         for word, some in (("not calculated", [op["name"] for op in operations if op["uid"] not in self._results]),
                            ("outdated", [op["name"] for op in operations if op["uid"] in self._results and
@@ -5958,7 +6388,7 @@ class CamDialog(QDialog):
         state = job_state(self.job)
         fits = self._programs and self._programs_key == self._program_key()
         options = {"play": self._play, "toolpaths": [toolpath for _op, toolpath in self._shown],
-                   "geometry": self._geometry if self._geometry_key == paths.geometry_key(self.job) else None,
+                   "geometry": self._geometry if self._geometry_key == job_geometry_key(self.job) else None,
                    "timeline": self._timeline, "programs": self._programs if fits else (),
                    "compare": self._stock_kind() == sim.COMPARED}
         self._run(CamWorker(state, options, work=prepare_playback), self._on_play_ready, after,
@@ -5974,7 +6404,7 @@ class CamDialog(QDialog):
             return
         self._play, self._play_key = result["play"], self._running_key[1]
         if result["geometry"] is not None and self._geometry is None:
-            self._geometry, self._geometry_key = result["geometry"], paths.geometry_key(self.job)
+            self._geometry, self._geometry_key = result["geometry"], job_geometry_key(self.job)
         if worker.options["programs"] is self._programs:
             self._line_maps, self._line_tables = result["line_maps"], {}
         crashes = self._play.crashes
@@ -6285,8 +6715,11 @@ class CamDialog(QDialog):
         if self._worker is not None:
             return
         self.commit_field()
-        if not self.job["components"]:
+        if not self.job["components"] and not self.job.get("program"):
             QMessageBox.information(self, "CAM", "Import a part first (Import → Parts of the open project).")
+            return
+        if not enabled_operations(self.job) and self.job.get("program"):
+            QMessageBox.information(self, "CAM", "No tool of the file is ticked under Operations.")
             return
         if not enabled_operations(self.job):
             QMessageBox.information(self, "CAM", f"Add an operation first: {', '.join(KIND_TITLES.values())}.")
@@ -6428,6 +6861,9 @@ class CamDialog(QDialog):
             self._finish_sheet()
         elif after == "play":
             self._play_on()
+        elif after == "large" and self._all_current():
+            self._set_status("The file is large: it is shown, but not checked yet. Check (F6) does it in about "
+                             f"{max(1, round(len(read_program(self.job).moves) / 240000))} minutes")
 
     # ── export ────────────────────────────────────────────────────────────────
     def _export(self):
@@ -6562,11 +6998,11 @@ class CamDialog(QDialog):
         """Write the setup sheet of the checked job. Returns what went wrong, "" if nothing did."""
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            geometry = self._geometry if self._geometry_key == paths.geometry_key(self.job) else None
+            geometry = self._geometry if self._geometry_key == job_geometry_key(self.job) else None
             written = getattr(self, "_written", None)
             there = written is not None and written[0] == self._programs_key and all(map(os.path.exists, written[1]))
             setup_sheet.write_sheet(path, setup_sheet.new_sheet(
-                self.job, self._programs, geometry or paths.PartGeometry(self.job), self._op_times,
+                self.job, self._programs, geometry or part_geometry(self.job), self._op_times,
                 title=self._job_title(), project=os.path.basename(self._window._file or ""),
                 files=[os.path.basename(name) for name in written[1]] if there else None,
                 written=time.strftime("%Y-%m-%d %H:%M"), seconds=self._time, warnings=self._sheet_warnings(warnings)))

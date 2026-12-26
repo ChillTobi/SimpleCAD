@@ -156,7 +156,7 @@ class _Moves:
 
     def __init__(self, toolpath):
         kinds, index, ends, centres, ccws, feeds, self.dwells = [], [], [], [], [], [], defaultdict(float)
-        rates = {name: _feed_of(toolpath, name) for name in ("cut", "ramp", "plunge", "lead")}
+        rates = {name: _feed_of(toolpath, name) for name in ("cut", "ramp", "plunge", "lead", *(toolpath.get("feeds") or ()))}
         for k, move in enumerate(toolpath.get("moves") or ()):
             what = move[0]
             if what == "line":

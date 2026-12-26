@@ -16,7 +16,8 @@ upright. There you
   stock, gouges, the travel of the machine … Errors block the export, warnings need a yes.
 
 The toolpaths come from simplecad_cam_paths.py, those of cone tools from simplecad_cam_cone.py, G-code
-and checks from simplecad_cam_gcode.py, the stock at any time of the job from simplecad_cam_sim.py.
+and checks from simplecad_cam_gcode.py, the stock at any time of the job from simplecad_cam_sim.py, the setup
+sheet from simplecad_cam_sheet.py.
 Toolpaths are never saved: a job is calculated again after it was opened.
 
 Units: mm, mm/min, rpm, everywhere.
@@ -41,13 +42,14 @@ from PyQt5.QtWidgets import (
     QProgressBar, QAbstractItemView, QScrollArea, QListWidget, QListWidgetItem, QDialogButtonBox,
     QStackedWidget, QTabWidget, QTextEdit, QLineEdit, QSlider, QAbstractSpinBox, QTableWidget,
     QTableWidgetItem, QHeaderView, QActionGroup, QStyle, QStyleOptionSlider)
-from PyQt5.QtCore import Qt, QObject, QThread, pyqtSignal, QSize, QPoint, QPointF, QRectF, QEvent, QTimer
-from PyQt5.QtGui import (QIcon, QKeySequence, QFont, QFontMetrics, QCursor, QColor, QPainter, QPen, QPixmap,
+from PyQt5.QtCore import Qt, QObject, QThread, pyqtSignal, QSize, QPoint, QPointF, QRectF, QEvent, QTimer, QUrl
+from PyQt5.QtGui import (QDesktopServices, QIcon, QKeySequence, QFont, QFontMetrics, QCursor, QColor, QPainter, QPen, QPixmap,
                          QPolygonF, QBrush, QTextCursor, QTextFormat, QPainterPath)
 
 import SimpleCAD as cad        # the running application (SimpleCAD.load_addon registers it)
 import simplecad_cam_paths as paths
 import simplecad_cam_gcode as gcode
+import simplecad_cam_sheet as setup_sheet
 import simplecad_cam_sim as sim
 
 ADDON_TITLE = "CAM"
@@ -501,7 +503,7 @@ def setup_new():
 
 
 def output_new():
-    return {"split": "tool", "tool_change": None, "comments": True}
+    return {"split": "tool", "tool_change": None, "comments": True, "sheet": True}
 
 
 def job_new():
@@ -788,6 +790,7 @@ def job_from_data(data):
     output = data.get("output") if isinstance(data.get("output"), dict) else {}
     job["output"]["split"] = _choice(output, "split", ("tool", "pause"))
     job["output"]["comments"] = bool(output.get("comments", True))
+    job["output"]["sheet"] = bool(output.get("sheet", True))
     if output.get("tool_change") is not None:
         change = _vector(output["tool_change"], 2, (math.inf, 0.0))
         job["output"]["tool_change"] = change if math.isfinite(change[0]) else None
@@ -1459,7 +1462,8 @@ def output_key(job, title=""):
     """Everything the G-code depends on besides the toolpaths."""
     setup, stock = job["setup"], job_stock_box(job)
     return json.dumps(_plain([title, setup["origin"], setup["clearance"], setup["retract"],
-                              job["output"], job["machine"], job["material"],
+                              {key: value for key, value in job["output"].items() if key != "sheet"},
+                              job["machine"], job["material"],
                               [(op["uid"], op["name"]) for op in enabled_operations(job)],
                               None if stock is None else [stock[0], stock[1]]]), sort_keys=True)
 
@@ -2260,6 +2264,16 @@ def _drawn_icon(name):
         painter.setPen(cyan); painter.setBrush(blue)
         polygon((74, 38), (110, 38), (110, 56), (92, 96), (74, 56))
         painter.drawLine(80, 110, 112, 110)
+    elif name == "sheet":                          # a page with a part on it and a list to tick off
+        painter.setPen(light); painter.setBrush(fill)
+        polygon((26, 12), (80, 12), (102, 34), (102, 116), (26, 116))
+        painter.drawPolyline(QPolygonF([QPointF(80, 12), QPointF(80, 34), QPointF(102, 34)]))
+        painter.setPen(cyan); painter.setBrush(blue)
+        painter.drawRect(QRectF(40, 46, 48, 24))
+        painter.setBrush(Qt.NoBrush)
+        for y in (86, 101):
+            painter.drawLine(40, y, 45, y + 5); painter.drawLine(45, y + 5, 52, y - 5)
+            painter.setPen(light); painter.drawLine(62, y, 88, y); painter.setPen(cyan)
     elif name == "check":
         painter.setPen(light); painter.setBrush(fill)
         shield = QPainterPath(QPointF(64, 14))
@@ -3151,6 +3165,8 @@ class CamDialog(QDialog):
                                 "the machine", lambda: self._start("check"), shortcut="F6")
         self.act_export = action("gcode.png", "Export G-code", "Export G-code — checks the job and writes "
                                  "the file(s) for the machine", self._export, shortcut="Ctrl+E")
+        self.act_sheet = action("sheet", "Setup sheet", "Setup sheet — checks the job and writes a page (PDF) for "
+                                "the machine: stock, zero point, tools, checklist", self._export_sheet)
         self.act_tools = action("tools", "Tool library", "Tool library — your tools and their cutting data",
                                 lambda: self._open_library(0))
         self.act_machine = action("settings2.png", "Machine", "Machine and output — travel, speeds, tool "
@@ -3197,20 +3213,20 @@ class CamDialog(QDialog):
         for act in (self.act_new, self.act_save, None, self.act_import, self.act_update, None,
                     self.act_undo, self.act_redo, self.act_remove, None, self.act_stock,
                     self.act_work_origin, None, self.act_pick, *self._add_actions, None,
-                    self.act_generate, self.act_check, self.act_cut, self.act_export, None, self.act_tools,
+                    self.act_generate, self.act_check, self.act_cut, self.act_export, self.act_sheet, None, self.act_tools,
                     self.act_machine, None, *self._view_actions, self.act_origin, self.act_show_all):
             toolbar.addSeparator() if act is None else toolbar.addAction(act)
 
         menu_bar = QMenuBar(self)
         for title, items in (
                 ("&File", (self.act_new, self.act_save, None, self.import_menu, self.act_update, None,
-                           self.act_export, None, self.act_close)),
+                           self.act_export, self.act_sheet, None, self.act_close)),
                 ("&Edit", (self.act_undo, self.act_redo, None, self.act_remove, None, self.act_tools)),
                 ("&View", (*self._view_actions, None, self.act_origin, self.act_show_all, None,
                            self.act_show_stock, self.act_show_rapids, None, self.act_cut, self.stock_menu)),
                 ("&Machining", (self.act_stock, self.act_work_origin, self.act_machine, None, self.act_pick,
                                 *self._add_actions, None, self.act_generate, self.act_check,
-                                self.act_export))):
+                                self.act_export, self.act_sheet))):
             menu = menu_bar.addMenu(title)
             for item in items:
                 if item is None:
@@ -3565,6 +3581,8 @@ class CamDialog(QDialog):
         form.number("change_y", "Change Y:", -100000.0, 100000.0, " mm", 5.0,
                     tip="Work coordinates: measured from the work origin")
         form.check("comments", "Comments in the G-code", "Name of the job, the tools and the operations")
+        form.check("sheet", "Export with a setup sheet (PDF)", "A page for the machine beside the G-code files: stock, "
+                   "zero point, tools in their order, warnings and a checklist")
         form.grid.setRowStretch(form.grid.rowCount(), 1)
         form.edited.connect(self._on_machine_edited)
         return form
@@ -4357,7 +4375,8 @@ class CamDialog(QDialog):
             form._loading = False
         change = job["output"]["tool_change"]
         form.load({"machine": job["machine"]["uid"], "split": job["output"]["split"],
-                   "comments": job["output"]["comments"], "change": change is not None,
+                   "comments": job["output"]["comments"], "sheet": job["output"]["sheet"],
+                   "change": change is not None,
                    "change_x": change[0] if change else 0.0, "change_y": change[1] if change else 0.0})
         machine = job["machine"]
         self.lbl_machine.setText(
@@ -4395,7 +4414,7 @@ class CamDialog(QDialog):
             if machine is not None:
                 self.job["machine"] = copy.deepcopy(machine)
                 remember_machine(value)            # new jobs start with it
-        elif key in ("split", "comments"):
+        elif key in ("split", "comments", "sheet"):
             output[key] = value
         else:
             fields = form.fields
@@ -5445,7 +5464,7 @@ class CamDialog(QDialog):
         if job is not self.job:
             self.job.clear(); self.job.update(job)
         self._selected, self._picked = "stock", []
-        self._geometry = self._geometry_key = None
+        self._geometry = self._geometry_key = self._written = self._export_stem = None
         self._forget_results()
         self._refresh_all()
         self._reset_history()
@@ -6320,7 +6339,7 @@ class CamDialog(QDialog):
         self._focus_view()                         # (much is disabled now, or Cancel goes away)
         for act in (self.act_new, self.act_save, self.act_import, self.act_update, self.act_stock,
                     self.act_work_origin, self.act_pick, *self._add_actions, self.act_generate, self.act_check,
-                    self.act_export, self.act_tools, self.act_machine, self.act_show_all):
+                    self.act_export, self.act_sheet, self.act_tools, self.act_machine, self.act_show_all):
             act.setEnabled(not running)
         self.import_menu.setEnabled(not running)
         self._update_history_actions()
@@ -6405,6 +6424,8 @@ class CamDialog(QDialog):
         self._programs_fit()                       # (it may have been about to be written)
         if after == "export":
             self._finish_export()
+        elif after == "sheet":
+            self._finish_sheet()
         elif after == "play":
             self._play_on()
 
@@ -6413,15 +6434,28 @@ class CamDialog(QDialog):
         """Check first, then write: nothing leaves this window unchecked."""
         self._start("check", after="export")
 
-    def _finish_export(self):
+    def _issues_to_write(self):
+        """(errors, warnings) of a job that was just checked, or None when that is not what the window shows now"""
         if self._issues is None or self._issues_key != self._program_key() or \
                 self._programs_key != self._program_key() or not self._all_current():
             self._set_status("Not exported: the job is not up to date — export again")
-            return
+            return None
         self._refresh_status()                     # sources may have changed during the calculation
         issues = self._all_issues()
-        errors = [item for item in issues if item["severity"] not in ("warning", "info")]
-        warnings = [item for item in issues if item["severity"] == "warning"]
+        return ([item for item in issues if item["severity"] not in ("warning", "info")],
+                [item for item in issues if item["severity"] == "warning"])
+
+    def _suggested_file(self, ending):
+        folder = getattr(self, "_export_folder", None) or os.path.dirname(self._window._file or "")
+        stem = getattr(self, "_export_stem", None) or \
+            re.sub(r"[^A-Za-z0-9._-]+", "_", self._job_title()).strip("_.") or "job"
+        return os.path.join(folder, stem + ending)
+
+    def _finish_export(self):
+        found = self._issues_to_write()
+        if found is None:
+            return
+        errors, warnings = found
         names = {op["uid"]: op["name"] for op in self.job["operations"]}
         def listed(items):
             first = [item for item in items if item["code"] in READ_FIRST]      # (all of them)
@@ -6440,10 +6474,7 @@ class CamDialog(QDialog):
                 "anyway?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             self._set_status("Not exported")
             return
-        folder = getattr(self, "_export_folder", None) or \
-            os.path.dirname(self._window._file or "")
-        stem = re.sub(r"[^A-Za-z0-9._-]+", "_", self._job_title()).strip("_.") or "job"
-        path, _ = QFileDialog.getSaveFileName(self, "Export G-code", os.path.join(folder, stem + ".nc"),
+        path, _ = QFileDialog.getSaveFileName(self, "Export G-code", self._suggested_file(".nc"),
                                               "G-code (*.nc *.gcode *.ngc *.tap *.cnc)")
         if not path:
             self._set_status("Not exported")
@@ -6452,6 +6483,9 @@ class CamDialog(QDialog):
         files = program_file_names(path, self._programs)
         # the file dialog asks about the name that was typed; the others have to be asked for here
         old = [name for name in files if name != path and os.path.exists(name)]
+        sheet = os.path.splitext(program_file_names(path, self._programs[:1])[0])[0] + "_setup.pdf"
+        if self.job["output"]["sheet"] and os.path.exists(sheet) and not any(map(os.path.exists, files)):
+            old.append(sheet)                      # (with old programs beside it, it is the sheet of these)
         if old and QMessageBox.question(
                 self, "Export G-code", "These files are there already:\n\n" +
                 "\n".join(f"• {os.path.basename(name)}" for name in old) + "\n\nReplace them?",
@@ -6459,6 +6493,7 @@ class CamDialog(QDialog):
             self._set_status("Not exported")
             return
         written, there = [], [name for name in files if os.path.exists(name)]
+        self._written = None                       # (from here on the earlier files may be gone)
         try:
             write_programs(files, [program["text"] for program in self._programs], written)
         except (OSError, ValueError) as ex:
@@ -6474,8 +6509,86 @@ class CamDialog(QDialog):
         for op in enabled_operations(self.job):    # said, confirmed and written
             forget_moved(op, everything=True)
         self._refresh_messages()
-        self._set_status(f"Exported {len(files)} file(s) to {os.path.dirname(files[0]) or '.'}")
-        QMessageBox.information(self, "Export G-code", self._export_text(path, files))
+        self._written = (self._programs_key, files)
+        self._export_stem = os.path.splitext(os.path.basename(path))[0]
+        failed = self._write_sheet(sheet, warnings) if self.job["output"]["sheet"] else ""
+        self._set_status(f"Exported {len(files)} file(s) to {os.path.dirname(files[0]) or '.'}" +
+                         (" — but not the setup sheet" if failed else ""))
+        text = self._export_text(path, files)
+        if failed:
+            text = f"The G-code is written, the setup sheet is NOT: {failed}\n\n{text}"
+        elif self.job["output"]["sheet"]:
+            text += f"\n\nAll of this is also on the setup sheet {os.path.basename(sheet)}."
+        elif os.path.exists(sheet):
+            text += f"\n\n{os.path.basename(sheet)} is the setup sheet of an EARLIER export: do not use it."
+        (QMessageBox.warning if failed else QMessageBox.information)(self, "Export G-code", text)
+
+    # ── setup sheet ───────────────────────────────────────────────────────────
+    def _export_sheet(self):
+        """The page for the machine alone, also of a job that has just been checked"""
+        self._start("check", after="sheet")
+
+    def _finish_sheet(self):
+        found = self._issues_to_write()
+        if found is None:
+            return
+        errors, warnings = found
+        if errors or not self._programs:
+            self._set_status("No setup sheet: the job has errors — see Messages")
+            QMessageBox.critical(self, "Setup sheet not written", "The job has errors, so it cannot be cut as it is and gets "
+                                 "no setup sheet. They stand under Messages.")
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Setup sheet", self._suggested_file("_setup.pdf"), "PDF (*.pdf)")
+        if not path:
+            self._set_status("Setup sheet not written")
+            return
+        if not path.lower().endswith(".pdf"):      # (the file dialog has asked about the name without it)
+            path += ".pdf"
+            if os.path.exists(path) and QMessageBox.question(
+                    self, "Setup sheet", f"{os.path.basename(path)} is there already. Replace it?",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                self._set_status("Setup sheet not written")
+                return
+        self._export_folder = os.path.dirname(path)
+        failed = self._write_sheet(path, warnings)
+        if failed:
+            self._set_status("Setup sheet not written")
+            QMessageBox.critical(self, "Setup sheet not written", failed)
+            return
+        self._set_status(f"Setup sheet written: {path}")
+        QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+
+    def _write_sheet(self, path, warnings):
+        """Write the setup sheet of the checked job. Returns what went wrong, "" if nothing did."""
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            geometry = self._geometry if self._geometry_key == paths.geometry_key(self.job) else None
+            written = getattr(self, "_written", None)
+            there = written is not None and written[0] == self._programs_key and all(map(os.path.exists, written[1]))
+            setup_sheet.write_sheet(path, setup_sheet.new_sheet(
+                self.job, self._programs, geometry or paths.PartGeometry(self.job), self._op_times,
+                title=self._job_title(), project=os.path.basename(self._window._file or ""),
+                files=[os.path.basename(name) for name in written[1]] if there else None,
+                written=time.strftime("%Y-%m-%d %H:%M"), seconds=self._time, warnings=self._sheet_warnings(warnings)))
+        except Exception as ex:                    # (the G-code is written: what it says about that must not be lost)
+            old = " The sheet that is there now is OLD: do not use it." if os.path.exists(path) else ""
+            if not isinstance(ex, OSError):
+                cad._trace("CAM setup sheet:\n" + traceback.format_exc())
+                return f"{os.path.basename(path)} could not be drawn ({type(ex).__name__}: {ex}).{old}"
+            return (f"{os.path.basename(path)} could not be written ({ex.strerror or ex}). Is it open in another program? "
+                    "Close it there and export again." + old)
+        finally:
+            QApplication.restoreOverrideCursor()
+        return ""
+
+    def _sheet_warnings(self, warnings):
+        """The warnings as texts, those to be read first at the top; what several operations have in common once"""
+        names, together = {op["uid"]: op["name"] for op in self.job["operations"]}, {}
+        for item in sorted(warnings, key=lambda item: item["code"] not in READ_FIRST):
+            owners = together.setdefault(self._work_text(item["text"]), [])
+            if item["op"] in names and names[item["op"]] not in owners:
+                owners.append(names[item["op"]])
+        return [(", ".join(owners) + ": " if owners else "") + text for text, owners in together.items()]
 
     def _export_text(self, path, files):
         """What has to be known at the machine: files, tools, stock, zero, clamps."""

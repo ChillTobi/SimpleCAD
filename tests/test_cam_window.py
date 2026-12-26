@@ -34,7 +34,8 @@ import SimpleCAD as cad  # noqa: E402
 from PyQt5.QtCore import QEvent, QPoint, QPointF, Qt  # noqa: E402
 from PyQt5.QtGui import QKeyEvent, QTextCursor, QWheelEvent  # noqa: E402
 from PyQt5.QtTest import QTest  # noqa: E402
-from PyQt5.QtWidgets import QApplication, QFileDialog, QLineEdit, QMenu, QMessageBox  # noqa: E402
+from PyQt5.QtWidgets import (QApplication, QFileDialog, QLineEdit, QMenu, QMessageBox, QPushButton,  # noqa: E402
+                             QToolButton)
 
 cam = cad.load_addon("simplecad_cam")
 import simplecad_cam_gcode as gcode  # noqa: E402
@@ -439,15 +440,18 @@ class CalculationCase(unittest.TestCase):
         """Click a line: the tool stands where the line ends (work zero = corner of the stock)."""
         timeline = cam.build_timeline(self.toolpaths, 6.0 + 10.0)
         places = {toolpath["op"]: k for k, toolpath in enumerate(self.toolpaths)}
-        zero, checked = np.array([-140.0, 30.0, 6.0]), 0
+        zero, checked, rapids = np.array([-140.0, 30.0, 6.0]), 0, 0
         for program in self.result["programs"]:
             table = cam.line_pieces(program, timeline, places)
-            for code, _start, end, _arc, _feed, _speed, line in gcode.interpret(program["text"]).moves:
-                if code == 0 or line not in table:                     # (G0: also the way between operations)
+            for k, (code, _start, end, _arc, _feed, _speed, line) in enumerate(gcode.interpret(program["text"]).moves):
+                if k == 0:                                             # (up at the start: over an unknown place)
+                    self.assertNotIn(line, table)
                     continue
                 np.testing.assert_allclose(timeline["points"][table[line] + 1] - zero, end, atol=0.0011)
                 checked += 1
+                rapids += code == 0
         self.assertGreater(checked, 100)
+        self.assertGreater(rapids, 12)                                 # also the way between operations
 
     def test_one_file_with_pauses(self):
         job = copy.deepcopy(self.job)
@@ -459,6 +463,11 @@ class CalculationCase(unittest.TestCase):
         table = cam.line_pieces(programs[0], timeline, {t["op"]: k for k, t in enumerate(self.toolpaths)})
         read = gcode.interpret(programs[0]["text"])
         self.assertEqual(read.errors, [])
+        parked = [move[6] for move in read.moves if tuple(move[2][:2]) == (1.0, 2.0)]
+        self.assertGreaterEqual(len(parked), 2)
+        for move in read.moves[1:]:                                    # the place of the tool change is not played
+            if move[6] not in parked:
+                np.testing.assert_allclose(timeline["points"][table[move[6]] + 1] - (-140, 30, 6), move[2], atol=0.0011)
         last = [move for move in read.moves if move[0] and move[6] in table][-1]
         np.testing.assert_allclose(timeline["points"][table[last[6]] + 1] - (-140, 30, 6), last[2], atol=0.0011)
 
@@ -580,6 +589,8 @@ class ExportCase(unittest.TestCase):
     def test_time(self):
         self.assertEqual(cam.format_time(65.4), "1:05 min")
         self.assertEqual(cam.format_time(3725), "1:02:05 h")
+        self.assertEqual(cam.format_time(192, 1342), "3:12 / 22:22 min")
+        self.assertEqual(cam.format_time(192, 7200), "0:03:12 / 2:00:00 h")
 
 
 class Boxes:
@@ -1003,6 +1014,8 @@ class WindowCase(unittest.TestCase):
         dialog.slider.setValue(dialog.slider.maximum())
         self.assertIsNone(dialog.view.tool_marker)
         # another work zero: same toolpaths, new program
+        self.assertEqual(dialog.cb_program.currentIndex(), 2)          # the G-code went along
+        dialog.cb_program.setCurrentIndex(0)
         old, results = dialog.txt_code.toPlainText(), dict(dialog._results)
         dialog._select("origin")
         dialog.job["setup"]["origin"]["z"] = "bottom"
@@ -1012,6 +1025,746 @@ class WindowCase(unittest.TestCase):
         self.assertTrue(all(dialog._results[uid] is toolpath for uid, toolpath in results.items()))
         lowest = lambda text: min(m[2][2] for m in gcode.interpret(text).moves if m[2][2] is not None)
         self.assertAlmostEqual(lowest(dialog.txt_code.toPlainText()) - lowest(old), 13.0, places=3)
+        # written again while the slider stands somewhere: its line is marked
+        piece = sorted(dialog._line_map(2).values())[-20]
+        dialog.slider.setValue(round(1000 * dialog._clock.time_of(piece)))
+        dialog.job["setup"]["origin"]["z"] = "top"; dialog._after_setup_change()
+        self.assertEqual(dialog.txt_code.toPlainText(), "")
+        dialog._rebuild_programs()
+        self.assertEqual(dialog.cb_program.currentIndex(), 2)
+        self.assertTrue(dialog.txt_code.extraSelections())
+
+    # -- playback
+    def played(self, at=None):
+        """The four operations calculated and the stock prepared; the slider stands at this part of the time."""
+        self.four_operations()
+        dialog = self.dialog
+        dialog._start(); self.wait()
+        dialog.act_cut.trigger(); self.wait()
+        self.assertTrue(dialog.act_cut.isChecked())
+        if at is not None:
+            dialog._go_to(at * dialog._clock.duration)
+        return dialog
+
+    def play_until(self, done, limit=20.0):
+        end = time.time() + limit
+        while not done() and time.time() < end:
+            self.app.processEvents()
+            time.sleep(0.001)
+        self.assertTrue(done())
+
+    def assert_nothing_plays(self):
+        dialog = self.dialog
+        self.assertFalse(dialog._playing or dialog._play_timer.isActive())
+        self.assertIsNone(dialog._play)
+        self.assertIsNone(dialog._surface)
+        self.assertIsNone(dialog.view.cut_stock)
+        self.assertFalse(dialog.act_cut.isChecked())
+
+    def shown_place(self):
+        """X Y Z of the label, in setup coordinates"""
+        return np.array([float(v) for v in re.findall(r"[XYZ] (-?[\d.]+)", self.dialog.lbl_move.text())]) + (-10, -10, 13)
+
+    def test_nothing_is_prepared_before_somebody_plays(self):
+        self.four_operations()
+        dialog = self.dialog
+        self.assertIn("Nothing to play", dialog.lbl_move.text())
+        dialog._play_pause()                                           # says why instead
+        self.assertIsNone(dialog._worker)
+        self.assertIn("not calculated", dialog.status.text())
+        dialog.act_cut.trigger()
+        self.assertIn("not calculated", dialog.status.text())
+        self.assert_nothing_plays()
+        dialog._start(); self.wait()
+        self.assert_nothing_plays()
+        self.assertEqual(dialog.lbl_clock.text(), "{0} / {1}".format(cam.format_time(dialog._time).split()[0],
+                                                                     cam.format_time(dialog._time)))
+        self.assertAlmostEqual(dialog._clock.duration, dialog._time, places=6)
+        self.assertEqual(dialog.slider.maximum(), round(1000 * dialog._time))
+        dialog.slider.setValue(dialog.slider.maximum() // 2)           # the slider alone needs no stock
+        np.testing.assert_allclose(self.shown_place(), dialog.view.tool_marker[0], atol=0.00051)
+        self.assertIsNone(dialog._play)
+
+    def test_play_prepares_and_keeps_real_time(self):
+        self.four_operations()
+        dialog = self.dialog
+        dialog._start(); self.wait()
+        before = cam.state_key(cam.job_state(dialog.job))
+        QTest.keyClick(dialog.view, Qt.Key_Space)
+        self.assertTrue(dialog._preparing())
+        self.assertFalse(dialog._left_content.isEnabled() or dialog.slider.isEnabled() or dialog.btn_play.isEnabled())
+        self.wait()
+        self.assertTrue(dialog._playing)                               # from the start: it stood at the end
+        self.assertLess(dialog._now, 0.2 * dialog._clock.duration)
+        self.assertIsNotNone(dialog.view.cut_stock)
+        self.assertEqual(dialog.cb_speed.currentText(), "20x")
+        dialog.cb_speed.setCurrentIndex(cam.SPEEDS.index(100))
+        first, began = dialog._now, dialog._played_at
+        self.play_until(lambda: dialog._played_at - began > 0.4)
+        self.assertAlmostEqual(dialog._now - first, 100 * (dialog._played_at - began), delta=1e-3)
+        # one slow picture: the next step makes up for it, once
+        dialog._play_timer.stop()
+        first, began = dialog._now, dialog._played_at
+        time.sleep(0.3)
+        dialog._play_step()
+        self.assertGreater(dialog._now - first, 30.0)
+        self.assertAlmostEqual(dialog._now - first, 100 * (dialog._played_at - began), delta=1e-3)
+        # the user holds the slider: it goes on from there
+        dialog.slider.setSliderDown(True)
+        dialog.slider.setValue(700_000)
+        time.sleep(0.05)
+        dialog._play_step()
+        self.assertEqual(dialog._now, 700.0)
+        dialog.slider.setSliderDown(False)
+        self.assertTrue(dialog._playing)
+        QTest.keyClick(dialog.view, Qt.Key_Space)
+        self.assertFalse(dialog._playing or dialog._play_timer.isActive())
+        # to the end: it stops there, and starts again from the beginning
+        dialog._go_to(dialog._clock.duration - 20.0)
+        dialog.btn_play.click()
+        self.play_until(lambda: not dialog._playing)
+        self.assertEqual(dialog._now, dialog._clock.duration)
+        self.assertIsNone(dialog.view.tool_marker)
+        dialog.btn_play.click()
+        self.play_until(lambda: dialog._now > 1.0)
+        self.assertLess(dialog._now, 700.0)
+        # the job knows nothing of all this
+        self.assertEqual(cam.state_key(cam.job_state(dialog.job)), before)
+        self.assertNotIn("play", json.dumps(cam.job_to_data(dialog.job)).lower())
+
+    def test_line_slider_tool_and_stock_agree(self):
+        dialog = self.played()
+        check = cam.sim.Playback(cam.job_state(dialog.job), dialog._play.toolpaths, dialog._geometry, dialog._timeline)
+        def agree():
+            tip, piece, part = check.position(dialog._now)
+            check.seek(dialog._now)
+            np.testing.assert_array_equal(dialog._play.heights, check.heights)
+            np.testing.assert_allclose(self.shown_place(), tip, atol=0.00051)
+            self.assertEqual(dialog.slider.value(), round(1000 * dialog._now))
+            np.testing.assert_allclose(dialog.view.tool_marker[0], tip)
+            self.assertEqual(dialog.view.path_shown, piece + (part >= 1.0))
+            # the marked line belongs to the move the tool is in
+            line = dialog.txt_code.textCursor().blockNumber() + 1
+            table = dialog._line_map(dialog.cb_program.currentIndex())
+            self.assertGreaterEqual(table[line], piece)
+            self.assertFalse([p for p in table.values() if piece <= p < table[line]])
+            surface = dialog._surface
+            quads = [sorted(row.tobytes() for row in one.data[:one.size] if row["c"].any()) for one in (surface, fresh())]
+            self.assertEqual(*quads)
+        def fresh():
+            surface = cam.sim.Surface(check)
+            surface.paint(cam.sim.MATERIAL, cam.MATERIAL_COLORS)
+            return surface
+        for value in (0.23, 0.61, 0.6101, 0.4, 0.97):
+            dialog.slider.setValue(int(value * dialog.slider.maximum()))
+            agree()
+        # a click on a line, also while it plays
+        dialog.cb_program.setCurrentIndex(0)
+        moves = gcode.interpret(dialog.txt_code.toPlainText()).moves
+        dialog._play_pause()
+        for _code, _start, end, _arc, _feed, _speed, line in [m for m in moves if m[0] and m[2][2] < -2][::60][:4]:
+            dialog.txt_code.setTextCursor(QTextCursor(dialog.txt_code.document().findBlockByNumber(line - 1)))
+            self.assertFalse(dialog._playing)
+            agree()
+            np.testing.assert_allclose(self.shown_place(), np.add(end, (-10, -10, 13)), atol=0.0015)
+            self.assertEqual(dialog.txt_code.textCursor().blockNumber(), line - 1)
+            dialog._play_pause()
+        self.play_until(lambda: dialog._now > 0.1 * dialog._clock.duration)
+        dialog._pause()
+        agree()
+
+    def test_buttons_and_arrow_keys(self):
+        dialog = self.played(0.0)
+        clock = dialog._clock
+        start, back, _play, forward, end = dialog._play_buttons
+        starts = [0.0] + [t for _place, t, _done in clock.operations[1:]]
+        for t in starts[1:]:
+            forward.click()
+            self.assertAlmostEqual(dialog._now, t)
+        forward.click()
+        self.assertEqual(dialog._now, clock.duration)
+        back.click()
+        self.assertAlmostEqual(dialog._now, starts[3])
+        dialog._go_to(starts[2] + 5.0)
+        back.click(); self.assertAlmostEqual(dialog._now, starts[2])
+        back.click(); self.assertAlmostEqual(dialog._now, starts[1])
+        end.click(); self.assertEqual(dialog._now, clock.duration)
+        start.click(); self.assertEqual(dialog._now, 0.0)
+        for step in range(1, 5):
+            QTest.keyClick(dialog.slider, Qt.Key_Right)
+            self.assertAlmostEqual(dialog._now, clock.time_of(step - 1))
+        dialog._go_to(0.5 * (clock.time_of(3) + clock.time_of(4)))
+        QTest.keyClick(dialog.slider, Qt.Key_Left)
+        self.assertAlmostEqual(dialog._now, clock.time_of(3))
+        QTest.keyClick(dialog.slider, Qt.Key_Left)
+        self.assertAlmostEqual(dialog._now, clock.time_of(2))
+
+    def test_tool_change_names_the_next_tool(self):
+        dialog = self.played()
+        (when, old, new), _back = dialog._clock.changes
+        drill, mill = (cam.tool_label(dialog._shown[k][1]["tool"]) for k in (new, old))
+        dialog.lbl_next.resize(900, 20)                                # (else it may be cut off)
+        dialog._go_to(when - 1.0)
+        self.assertEqual(dialog.lbl_next.text(), f"Next: {drill}, at {cam.format_time(when)}")
+        self.assertEqual(cam.tool_label(dialog.view.tool_marker[1]), mill)
+        dialog._go_to(when)
+        self.assertEqual(dialog.lbl_next.text(), f"Tool change: {drill}")
+        self.assertEqual(cam.tool_label(dialog.view.tool_marker[1]), drill)
+        self.assertIn("the spindle runs up", dialog.lbl_move.text())
+        dialog._go_to(when + dialog.job["machine"]["spinup"] + 1.0)
+        self.assertNotIn(drill, dialog.lbl_next.text())
+        self.assertNotIn("runs up", dialog.lbl_move.text())
+
+    def test_every_change_drops_the_playback(self):
+        dialog = self.played(0.4)
+        uid = dialog.job["operations"][1]["uid"]
+        def again():
+            if not dialog._all_current():
+                dialog._start(); self.wait()
+            dialog._go_to(0.0)
+            dialog._play_pause(); self.wait()
+            self.assertTrue(dialog._playing and dialog._play is not None)
+        again()
+        dialog._select(f"op:{uid}")                                    # looking is no change
+        self.assertTrue(dialog._playing)
+        self.type(dialog.forms["pocket"].fields["floor_allowance"][1], "0.5")
+        self.assert_nothing_plays()
+        self.assertIsNone(dialog._clock)
+        self.assertIn("Pocket 1 is outdated", dialog.lbl_move.text())
+        self.assertRegex(dialog.lbl_clock.text(), r"^(\d+) / \1 moves$")
+        dialog._play_pause()
+        self.assertIsNone(dialog._worker)
+        self.assertIn("Pocket 1 is outdated", dialog.status.text())
+        again()
+        dialog._undo()
+        self.assert_nothing_plays()
+        again()
+        dialog._select("origin")                                       # the toolpaths stay, the job is another one
+        dialog.job["setup"]["origin"]["z"] = "bottom"; dialog._after_setup_change()
+        self.assert_nothing_plays()
+        self.assertIsNotNone(dialog._clock)
+        again()
+        self.assertTrue(dialog._program_timer.isActive() or dialog.txt_code.toPlainText())       # is still written
+        for change in (dialog._update_sources, dialog.act_generate.trigger, lambda: dialog.load_job(cam.job_new())):
+            change()
+            self.assert_nothing_plays()
+            self.wait()
+            if dialog.job["operations"]:
+                again()
+        self.assertIn("Nothing to play yet", dialog.lbl_move.text())
+
+    def test_machine_changes_the_time_only(self):
+        dialog = self.played(0.4)
+        piece, toolpaths = dialog._pieces_done(), dict(dialog._results)
+        old = dialog._clock.duration
+        dialog._select("machine")
+        dialog.job["machine"]["acceleration"] = 5.0; dialog._after_setup_change()
+        self.assert_nothing_plays()
+        self.assertTrue(all(dialog._results[uid] is t for uid, t in toolpaths.items()))
+        self.assertEqual(dialog._pieces_done(), piece)                 # the slider stays at its move
+        self.assertGreater(dialog._clock.duration, old)
+
+    def test_check_keeps_it_and_errors_do_not_matter(self):
+        dialog = self.played()
+        play, uid = dialog._play, dialog.job["operations"][1]["uid"]
+        dialog._play_pause()
+        dialog._start("check")
+        self.assertFalse(dialog._playing)
+        self.wait()
+        self.assertIs(dialog._play, play)
+        self.assertIsNotNone(dialog.view.cut_stock)
+        self.assertTrue(dialog.btn_crash.isHidden())
+        # a rapid move through the material: the check blocks the export, the playback shows it in red
+        toolpath = dialog._results[uid]
+        middle = [k for k, move in enumerate(toolpath["moves"]) if move[0] != "rapid"][300]
+        x, y, z = toolpath["moves"][middle][1:4]
+        toolpath["moves"][middle + 1:middle + 1] = [("rapid", x + 40, y, z), ("rapid", x, y, z)]
+        dialog._timeline_key = None
+        dialog._refresh_paths()
+        self.assert_nothing_plays()
+        self.assertEqual(self.export(), [])
+        self.assertTrue(any(i["severity"] == "error" for i in dialog._shown_issues))
+        dialog._play_pause(); self.wait()
+        dialog._pause()
+        self.assertFalse(dialog.btn_crash.isHidden())
+        dialog.btn_crash.click()
+        piece = dialog._play.crashes[0][0]
+        self.assertEqual(dialog._now, dialog._clock.time_of(piece))
+        for kind in (cam.sim.COMPARED, cam.sim.OPERATION, cam.sim.MATERIAL):
+            dialog._color_actions[kind].trigger(); self.wait()
+            self.assertEqual(dialog._surface.kind, kind)
+            self.assertIn(cam.RAPID_CUT_COLOR, [color for color, _text in dialog.legend.rows])
+            self.assertTrue((dialog._surface._class == cam.sim.RAPID).any())
+        # its message leads there as well
+        row = next(k for k, i in enumerate(dialog._shown_issues) if i["code"] == "rapid" or "rapid move goes" in i["text"])
+        dialog._go_to(0.0)
+        dialog._on_message_clicked(dialog.list_messages.item(row))
+        self.assertIn(dialog._timeline["moves"][dialog._pieces_done() - 1], (middle + 1, middle + 2))
+
+    def test_a_message_with_a_place_only(self):
+        dialog = self.played(0.0)
+        drill = dialog.job["operations"][2]
+        x, y = drill["geometry"][2]["c"]
+        dialog._shown_issues = [cam.issue("warning", "x", "there", drill["uid"], None, (x + 1.0, y, 4.0)),
+                                cam.issue("warning", "y", "nowhere", None, None, None)]
+        dialog._fill_messages("")
+        dialog._on_message_clicked(dialog.list_messages.item(0))
+        tip = dialog.view.tool_marker[0]
+        np.testing.assert_allclose(tip[:2], (x, y), atol=1e-6)
+        self.assertLessEqual(tip[2], 4.0 + 1e-6)
+        now = dialog._now
+        dialog._on_message_clicked(dialog.list_messages.item(1))
+        self.assertEqual(dialog._now, now)
+
+    def tick_box(self, row):
+        """a click of the mouse on the tick box of an operation"""
+        tree = self.dialog.tree
+        item = tree.findItems(self.dialog.job["operations"][row]["name"], Qt.MatchStartsWith | Qt.MatchRecursive)[0]
+        tree.scrollToItem(item)
+        rect, before = tree.visualItemRect(item), item.checkState(0)
+        QTest.mouseClick(tree.viewport(), Qt.LeftButton, pos=QPoint(rect.left() + 10, rect.center().y()))
+        self.app.processEvents()
+        self.assertEqual(self.dialog.job["operations"][row]["enabled"], before != Qt.Checked)
+
+    def test_space_plays_in_the_operation_tree_and_changes_nothing(self):
+        dialog = self.played(0.1)
+        dialog._save()
+        enabled = lambda: [op["enabled"] for op in dialog.job["operations"]]
+        before, programs = cam.state_key(cam.job_state(dialog.job)), [p["text"] for p in dialog._programs]
+        for key in (*(f"op:{op['uid']}" for op in dialog.job["operations"]), "part:0", "stock"):
+            dialog._select(key)
+            dialog.tree.setFocus()
+            self.assertEqual(dialog.tree.currentItem().data(0, Qt.UserRole), key)
+            for on in (True, False):                                   # watch it, look at an operation, pause
+                QTest.keyClick(dialog.tree, Qt.Key_Space)
+                self.app.processEvents()
+                self.assertEqual(dialog._playing, on, key)
+            self.assertEqual(cam.state_key(cam.job_state(dialog.job)), before)
+        self.assertEqual(enabled(), [True] * 4)
+        self.assertFalse(dialog.has_unsaved_changes())
+        self.assertIsNotNone(dialog._play)
+        self.assertEqual([p["text"] for p in dialog._programs], programs)
+        # the mouse ticks one off that is not the selected one: Space after it plays, or tells why not, no more
+        dialog._select(f"op:{dialog.job['operations'][1]['uid']}")
+        self.tick_box(2)
+        self.assertEqual(enabled(), [True, True, False, True])
+        QTest.keyClick(dialog.tree, Qt.Key_Space); self.wait()
+        self.assertTrue(dialog._playing)
+        self.assertEqual(enabled(), [True, True, False, True])
+        self.tick_box(2)
+        self.assertFalse(dialog._playing)
+        self.assertEqual(enabled(), [True] * 4)
+        dialog._select(f"op:{dialog.job['operations'][2]['uid']}")
+        QTest.keyClick(dialog.forms["drill"].geometry, Qt.Key_Space); self.wait()
+        self.assertTrue(dialog._playing)
+
+    def test_space_belongs_to_fields_and_buttons_first(self):
+        dialog = self.played(0.1)
+        dialog._select(f"op:{dialog.job['operations'][1]['uid']}")
+        field = dialog.forms["pocket"].fields["name"][1]
+        self.type_only(field, "My pocket")
+        self.assertEqual(field.text(), "My pocket")
+        QTest.keyClick(dialog.forms["pocket"].fields["stepdown"][1], Qt.Key_Space)
+        self.assertFalse(dialog._playing)
+        dialog._show_page()
+        for button in (dialog.btn_play, dialog.btn_duplicate):
+            count = len(dialog.job["operations"])
+            QTest.keyClick(button, Qt.Key_Space)
+            self.assertEqual((dialog._playing, len(dialog.job["operations"]) > count), (button is dialog.btn_play,
+                                                                                         button is dialog.btn_duplicate))
+            dialog._pause()
+        dialog._undo()
+        dialog._play_pause(); self.wait(); dialog._pause()
+        QTest.keyClick(dialog.cb_speed, Qt.Key_Space)
+        dialog.cb_speed.hidePopup()
+        self.assertFalse(dialog._playing)
+        for widget, on in ((dialog.txt_code, True), (dialog.list_messages, False), (dialog.slider, True), (dialog.view, False)):
+            QTest.keyClick(widget, Qt.Key_Space)
+            self.assertEqual(dialog._playing, on, widget)
+        self.assertEqual(QTest.keyClick(dialog.view, Qt.Key_Space, Qt.ShiftModifier), None)
+        self.assertFalse(dialog._playing)
+
+    # the next tests press keys where the focus really is, as the keyboard does
+    def space(self, modifiers=Qt.NoModifier):
+        QTest.keyClick(self.dialog.focusWidget() or self.dialog, Qt.Key_Space, modifiers)
+
+    def tool_button(self, action):
+        return next(b for b in self.dialog.findChildren(QToolButton) if b.defaultAction() is action and b.isVisible())
+
+    def click(self, button):
+        self.assertTrue(button.isVisible() and button.isEnabled())
+        QTest.mouseClick(button, Qt.LeftButton)
+        self.app.processEvents()
+
+    def test_space_plays_in_a_window_nobody_clicked_into(self):
+        dialog = self.dialog
+        self.app.setActiveWindow(dialog)
+        self.assertIs(dialog.focusWidget(), dialog.view)
+        self.import_plate()
+        for action in dialog._add_actions[:2]:
+            self.click(self.tool_button(action))
+        self.click(self.tool_button(dialog.act_generate)); self.wait()
+        self.assertIs(dialog.focusWidget(), dialog.view)
+        self.space()
+        self.assertTrue(dialog._preparing())
+        self.wait()
+        self.assertTrue(dialog._playing)
+        camera = dialog.view.rot_x, dialog.view.rot_z
+        self.space()
+        self.assertFalse(dialog._playing)
+        self.click(dialog.btn_play)                                    # by mouse, then paused with the key
+        self.assertTrue(dialog._playing)
+        self.space()
+        self.assertFalse(dialog._playing)
+        self.assertEqual((dialog.view.rot_x, dialog.view.rot_z), camera)
+        # a saved job is opened: Space says why nothing plays, and leaves it alone
+        dialog._save()
+        dialog.close()
+        entry = next(e for e in self.objects if e["type"] == "cam")
+        self.window._open_cam_entry(entry)
+        dialog = self.dialog = self.window._cam_dialog
+        self.app.setActiveWindow(dialog)
+        before = cam.state_key(cam.job_state(dialog.job))
+        self.space()
+        self.assertEqual(cam.state_key(cam.job_state(dialog.job)), before)
+        self.assertEqual(len(dialog.job["operations"]), 2)
+        self.assertIn("not calculated", dialog.status.text())
+        QTest.keyClick(dialog, Qt.Key_F5); self.wait()
+        self.space(); self.wait()
+        self.assertTrue(dialog._playing)
+        # another job in the same window
+        dialog.tree.setFocus()
+        dialog.load_job(cam.job_new())
+        self.assertIs(dialog.focusWidget(), dialog.view)
+
+    def test_no_button_waits_for_space(self):
+        """No button of the toolbar takes the focus, and none gets it from a neighbour that is disabled or hidden."""
+        self.four_operations()
+        dialog = self.dialog
+        actions = {*dialog._add_actions, *dialog._view_actions, dialog.act_new, dialog.act_generate, dialog.act_cut}
+        buttons = [b for b in dialog.findChildren(QToolButton) if b.defaultAction() in actions]
+        self.assertGreaterEqual(len(buttons), len(actions))
+        for button in (*buttons, dialog.btn_close):
+            self.assertEqual(button.focusPolicy(), Qt.NoFocus, button.toolTip())
+        uids = lambda: [op["uid"] for op in dialog.job["operations"]]
+        # Up becomes disabled at the top: Space must not press Down
+        dialog._select(f"op:{uids()[1]}")
+        dialog.btn_up.setFocus()
+        order = [uids()[1], uids()[0], *uids()[2:]]
+        self.space()
+        self.assertEqual(uids(), order)
+        self.assertFalse(dialog.btn_up.isEnabled())
+        self.assertIs(dialog.focusWidget(), dialog.view)
+        self.space()
+        self.assertEqual(uids(), order)
+        # what is typed counts when one of them is clicked, and Space does not press it again
+        dialog._select(f"op:{order[2]}")
+        dialog.view.setFocus()
+        self.click(dialog.btn_remove)
+        self.assertEqual(len(uids()), 3)
+        self.space()
+        self.assertEqual(len(uids()), 3)
+        dialog._select(f"op:{order[0]}")
+        self.type_only(dialog.forms["pocket"].fields["name"][1], "Typed")
+        self.click(dialog.btn_duplicate)
+        self.assertEqual([op["name"] for op in dialog.job["operations"]].count("Typed"), 1)
+        self.assertEqual(len(uids()), 4)
+        self.assertTrue(dialog.job["operations"][1]["name"].startswith("Typed"))
+        # from a field to another page: no field or button there waits for Space
+        dialog._select(f"op:{order[0]}")
+        dialog.forms["pocket"].fields["stepdown"][1].setFocus()
+        self.click(self.tool_button(dialog.act_machine))
+        self.assertIs(dialog.focusWidget(), dialog.view)
+
+    def test_space_after_cancel(self):
+        self.four_operations()
+        dialog = self.dialog
+        self.app.setActiveWindow(dialog)
+        def held(name):                                                # works until it is cancelled
+            def work(*_args, cancelled=None, **_more):
+                while not cancelled():
+                    time.sleep(0.002)
+                raise gcode.Cancelled()
+            return mock.patch.object(*name, work)
+        with held((paths, "generate")):
+            for keyboard in (False, True):
+                QTest.keyClick(dialog, Qt.Key_F5)
+                self.assertIsNotNone(dialog._worker)
+                if keyboard:
+                    dialog.btn_cancel.setFocus()
+                    self.space()
+                else:
+                    self.click(dialog.btn_cancel)
+                self.wait()
+                self.assertEqual(dialog.status.text(), "Cancelled")
+                self.assertFalse(dialog.btn_cancel.isVisible())
+                self.assertIs(dialog.focusWidget(), dialog.view)
+        self.space()
+        self.assertTrue(dialog.isVisible())
+        QTest.keyClick(dialog, Qt.Key_F5); self.wait()
+        with held((cam.sim, "Playback")):
+            self.space()
+            self.assertTrue(dialog._preparing())
+            self.click(dialog.btn_cancel); self.wait()
+        self.assertFalse(dialog._playing)
+        self.assertIs(dialog.focusWidget(), dialog.view)
+        self.assertFalse(any(isinstance(dialog.focusWidget(), kind) for kind in (QPushButton, QToolButton)))
+        self.space(); self.wait()                                      # after all
+        self.assertIs(self.window._cam_dialog, dialog)
+        self.assertTrue(dialog.isVisible() and dialog._playing)
+
+    def test_shift_and_ctrl_space_leave_the_operations_alone(self):
+        dialog = self.played(0.1)
+        dialog._select(f"op:{dialog.job['operations'][1]['uid']}")
+        dialog.tree.setFocus()
+        for modifiers in (Qt.ShiftModifier, Qt.ControlModifier):
+            self.space(modifiers)
+            self.app.processEvents()
+            self.assertTrue(all(op["enabled"] for op in dialog.job["operations"]))
+            self.assertIsNotNone(dialog._play)
+
+    def test_another_file_chosen_while_it_plays_stays(self):
+        dialog = self.played(0.1)
+        self.assertGreater(dialog.cb_program.count(), 1)
+        dialog._play_pause()
+        self.assertTrue(dialog._playing)
+        last = dialog.cb_program.count() - 1
+        dialog.cb_program.setFocus()
+        dialog.cb_program.setCurrentIndex(last)
+        dialog.cb_program.activated.emit(last)                         # as the list does after a click
+        self.assertFalse(dialog._playing)
+        for _ in range(20):
+            self.app.processEvents()
+            time.sleep(0.01)
+        self.assertEqual(dialog.cb_program.currentIndex(), last)
+        self.assertEqual(dialog.txt_code.toPlainText(), dialog._programs[last]["text"])
+        self.space()                                                   # and goes on
+        self.assertTrue(dialog._playing)
+
+    def test_comparison_and_what_is_hidden(self):
+        dialog = self.played(1.0)
+        view, sim = dialog.view, cam.sim
+        self.assertTrue(view.part_hidden() and view.hide_paths)
+        dialog._color_actions[sim.COMPARED].trigger()
+        self.assertTrue(dialog._preparing())                           # in the worker, once
+        self.wait()
+        self.assertTrue(dialog._play.compared)
+        texts = [text for _color, text in dialog.legend.rows]
+        self.assertIn("Holding tab", texts)
+        self.assertFalse(any("overhang" in text or "allow" in text for text in texts))
+        kinds = np.unique(dialog._surface._class)
+        self.assertFalse((kinds >= sim.FIRST_MORE).any(), kinds)       # a correct job: nothing over, nothing missing
+        self.assertTrue(np.isin([sim.FIRST, sim.FIRST + 1, sim.FIRST + 2], kinds).all())
+        dialog._go_to(0.0)
+        self.assertTrue((dialog._surface._class >= sim.FIRST_MORE).any())
+        self.assertFalse((dialog._surface._class >= sim.FIRST_LESS).any())
+        dialog._color_actions[sim.OPERATION].trigger()
+        self.assertIsNone(dialog._worker)
+        self.assertIn("Pocket 1", [text for _color, text in dialog.legend.rows])
+        dialog._color_actions[sim.MATERIAL].trigger()
+        self.assertTrue(dialog.legend.isHidden())
+        dialog.act_hide_part.trigger(); dialog.act_hide_paths.trigger()
+        self.assertFalse(view.part_hidden() or view.hide_paths)
+        # picking needs the part: the stock steps aside meanwhile
+        dialog.act_hide_part.trigger()
+        dialog._play_pause()
+        dialog._set_pick("faces")
+        self.assertFalse(dialog._playing or view.part_hidden())
+        self.assertIsNone(view.cut_stock)
+        dialog._set_pick(None)
+        self.assertIsNotNone(view.cut_stock)
+        # not wanted: it plays without the stock
+        dialog.act_cut.trigger()
+        self.assertIsNone(view.cut_stock)
+        dialog._play_pause()
+        self.assertTrue(dialog._playing)
+        self.assertFalse(dialog.act_cut.isChecked())
+        self.play_until(lambda: dialog._now > 1.0)
+        dialog.act_cut.trigger()                                       # and shows the right moment again
+        self.assertIsNotNone(view.cut_stock)
+        self.assertEqual(dialog._play.time, dialog._now)
+
+    def test_choosing_colours_shows_the_stock(self):
+        self.four_operations()
+        dialog, sim = self.dialog, cam.sim
+        dialog._color_actions[sim.OPERATION].trigger()
+        self.assertIn("not calculated", dialog.status.text())
+        dialog._start(); self.wait()
+        dialog._color_actions[sim.COMPARED].trigger()                  # nothing is prepared yet
+        self.assertTrue(dialog._preparing()); self.wait()
+        self.assertEqual((dialog._surface.kind, dialog._playing), (sim.COMPARED, False))
+        self.assertTrue(dialog.act_cut.isChecked() and dialog.legend.rows)
+        dialog.act_cut.trigger()                                       # switched off
+        self.assertIsNone(dialog.view.cut_stock)
+        dialog._color_actions[sim.OPERATION].trigger()
+        self.assertTrue(dialog.act_cut.isChecked())
+        self.assertIs(dialog.view.cut_stock, dialog._surface)
+        self.assertEqual(dialog._surface.kind, sim.OPERATION)
+
+    def test_the_line_below_the_slider_tells_what_is_missing_now(self):
+        dialog = self.dialog
+        said = lambda: dialog.lbl_move.text()
+        self.assertEqual(said(), "Nothing to play yet: import a part, add operations, then Generate (F5)")
+        self.import_plate()
+        self.assertEqual(said(), "Nothing to play yet: add operations, then Generate (F5)")
+        dialog._add_operation("face")
+        self.assertIn("Face 1 is not calculated", said())
+        dialog._add_operation("profile"); dialog._set_pick(None)
+        self.assertIn("Face 1, Profile 1 are not calculated", said())
+        self.tick_box(0)
+        self.assertIn("play: Profile 1 is not calculated", said())
+        self.tick_box(1)
+        self.assertEqual(said(), "Nothing to play: no operation is ticked in the job")
+        self.tick_box(0); self.tick_box(1)
+        dialog.tree.topLevelItem(0).child(0).setCheckState(0, Qt.Unchecked)
+        self.app.processEvents()
+        self.assertEqual(said(), "Nothing to play: no part is ticked in the job")
+        dialog._undo()
+        dialog._start(); self.wait()
+        dialog._go_to(20.0)
+        self.assertIn("Face 1: X", said())
+        dialog._select(f"op:{dialog.job['operations'][0]['uid']}")
+        self.type(dialog.forms["face"].fields["name"][1], "Top")
+        self.assertIn("Top: X", said())
+        dialog.forms["face"].fields["name"][1].clearFocus()
+        # what picking says goes when picking ends
+        dialog.act_pick.trigger()
+        self.assertIn("Click faces", dialog.status.text())
+        QTest.keyClick(dialog.view, Qt.Key_Space); self.wait()
+        self.assertTrue(dialog._playing)
+        self.assertNotIn("Click faces", dialog.status.text())
+
+    def test_pause_tells_the_moment_it_stands_at(self):
+        """while it plays, a tool change is told for longer than it takes"""
+        dialog = self.played()
+        when = dialog._clock.changes[0][0]
+        dialog.cb_speed.setCurrentIndex(cam.SPEEDS.index(20))
+        dialog._go_to(when - 1.0)
+        dialog._play_pause()
+        self.play_until(lambda: dialog._now > when + 10.0)
+        self.assertLess(dialog._now, when + 40.0)
+        self.assertIn("Tool change", dialog.lbl_next.toolTip())        # (the text may be cut off)
+        dialog._pause()
+        self.assertIn("Next: ", dialog.lbl_next.toolTip())
+
+    def test_a_click_beside_the_handle_goes_there(self):
+        dialog = self.played(0.0)
+        slider = dialog.slider
+        slider.resize(600, slider.height())
+        for part in (0.8, 0.25, 0.5):
+            QTest.mouseClick(slider, Qt.LeftButton, pos=QPoint(int(part * slider.width()), slider.height() // 2))
+            self.assertAlmostEqual(dialog._now / dialog._clock.duration, part, delta=0.02)
+            self.assertAlmostEqual(dialog._play.time, dialog._now)
+            self.assertFalse(slider.isSliderDown())
+        QTest.mousePress(slider, Qt.LeftButton, pos=QPoint(100, slider.height() // 2))
+        self.assertTrue(slider.isSliderDown())                         # it can be dragged on from there
+        QTest.mouseRelease(slider, Qt.LeftButton, pos=QPoint(100, slider.height() // 2))
+
+    def test_lines_without_a_time_of_their_own(self):
+        """the first lines of a program, the last ones, and those around a tool change"""
+        self.four_operations()
+        dialog = self.dialog
+        for split in ("tool", "pause"):
+            dialog.job["output"].update(split=split, tool_change=[1.0, 2.0])
+            dialog._changed()
+            dialog._start(); self.wait()
+            self.assertEqual(len(dialog._programs), 3 if split == "tool" else 1)
+            uids, clock = [op["uid"] for op in dialog.job["operations"]], dialog._clock
+            def click(index, line):
+                dialog.cb_program.setCurrentIndex(index)
+                dialog.txt_code.moveCursor(QTextCursor.End if line == 1 else QTextCursor.Start)
+                dialog.txt_code.setTextCursor(QTextCursor(dialog.txt_code.document().findBlockByNumber(line - 1)))
+                return dialog.view.tool_marker
+            starts = {place: start for place, start, _end in clock.operations}
+            if split == "tool":
+                for index, place in ((0, 0), (1, 2), (2, 3)):
+                    for line in (1, 5, 10):                            # above the first place, with its own tool
+                        tip, tool = click(index, line)
+                        self.assertAlmostEqual(dialog._now, starts[place])
+                        self.assertEqual(tool, dialog._results[uids[place]]["tool"])
+                for index, place in ((0, 1), (1, 2)):
+                    count = dialog.txt_code.document().blockCount() if click(index, 1) else 0
+                    for line in range(count - 4, count):               # G0 Z10, M5, M30: up from its last place
+                        tip, tool = click(index, line)
+                        last = np.array(dialog._results[uids[place]]["moves"][-1][1:3])
+                        np.testing.assert_allclose(tip[:2], last, atol=1e-3)
+                        self.assertEqual(tool, dialog._results[uids[place]]["tool"])
+                click(2, 1)
+                click(2, dialog.txt_code.document().blockCount() - 1)
+                self.assertEqual(dialog._now, clock.duration)
+                continue
+            texts = dialog.txt_code.toPlainText().split("\n")
+            stops = [k for k, text in enumerate(texts, 1) if text == "M0"]
+            self.assertEqual(len(stops), 2)
+            for stop, old, new in zip(stops, (1, 2), (2, 3)):
+                last = np.array(dialog._results[uids[old]]["moves"][-1][1:3])
+                up = max(k for k, text in enumerate(texts[:stop], 1) if text == "G0 Z10")
+                for line in (up, up + 2, stop):
+                    tip, tool = click(0, line)
+                    np.testing.assert_allclose(tip[:2], last, atol=1e-3)
+                    self.assertEqual(tool, dialog._results[uids[old]]["tool"])
+                for line in (stop + 1, stop + 3):                      # the new tool is in
+                    tip, tool = click(0, line)
+                    np.testing.assert_allclose(tip[:2], dialog._results[uids[new]]["start"][:2], atol=1e-6)
+                    self.assertEqual(tool, dialog._results[uids[new]]["tool"])
+
+    def test_a_failed_operation_is_left_out_and_named(self):
+        self.four_operations()
+        dialog = self.dialog
+        dialog.job["operations"][1]["geometry"] = [hole(6, 6)]         # 6 mm mill, 5 mm hole
+        dialog._changed()
+        dialog._start(); self.wait()
+        dialog._play_pause(); self.wait()
+        self.assertTrue(dialog._playing)
+        name = dialog.job["operations"][1]["name"]
+        self.assertIn(f"Without {name}: no toolpath", dialog.status.text())
+        dialog._go_to(dialog._clock.duration)
+        self.assertIn(f"Without {name}", dialog.lbl_next.toolTip())
+        self.assertEqual(len(dialog._clock.operations), 3)
+        for op in dialog.job["operations"]:                            # nothing at all
+            op["enabled"] = op["name"] == name
+        dialog._changed()
+        self.assert_nothing_plays()
+        dialog._start(); self.wait()
+        dialog._play_pause()
+        self.assertIn("no operation has a toolpath", dialog.status.text())
+
+    def test_cancelled_preparation(self):
+        self.four_operations()
+        dialog = self.dialog
+        dialog._start(); self.wait()
+        def slow(*_args, cancelled=None, **_more):
+            while not cancelled():
+                time.sleep(0.005)
+            raise gcode.Cancelled()
+        with mock.patch.object(cam.sim, "Playback", slow):
+            dialog._play_pause()
+            self.app.processEvents()
+            dialog.btn_cancel.click()
+            self.wait()
+        self.assertEqual(dialog.status.text(), "Cancelled")
+        self.assert_nothing_plays()
+        self.assertTrue(dialog.btn_play.isEnabled() and dialog.slider.isEnabled())
+        dialog._play_pause(); self.wait()
+        self.assertTrue(dialog._playing)
+        with mock.patch.object(cam.sim.Playback, "prepare_comparison", lambda *_args: slow(cancelled=_args[2])):
+            dialog._color_actions[cam.sim.COMPARED].trigger()
+            self.app.processEvents()
+            dialog.btn_cancel.click()
+            self.wait()
+        self.assertEqual(dialog._stock_kind(), cam.sim.MATERIAL)       # the colours it can show
+        self.assertIsNotNone(dialog.view.cut_stock)
+        with mock.patch.object(cam.sim, "Playback", side_effect=ValueError("no way")):
+            dialog._drop_play()
+            dialog._play_pause(); self.wait()
+        self.assertEqual(self.boxes.said[-1][1], "Playback not possible")
+        self.assert_nothing_plays()
+        # the window is closed while it is prepared, and while it plays
+        dialog._play_pause()
+        self.boxes.answers["Unsaved CAM job"] = QMessageBox.Discard
+        dialog.close()
+        self.assertIsNone(self.window._cam_dialog)
+        self.assertFalse(dialog._playing or dialog._play_timer.isActive())
 
     def test_change_makes_outdated(self):
         self.four_operations()

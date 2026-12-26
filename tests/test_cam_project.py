@@ -814,7 +814,8 @@ class Build(unittest.TestCase):
     def test_the_addon_is_bundled_with_its_modules(self):
         command = self.command("SimpleCAD.py", "simplecad_cam.py")
         hidden = [command[index + 1] for index, word in enumerate(command) if word == "--hidden-import"]
-        self.assertEqual(hidden, ["simplecad_cam", "simplecad_cam_paths", "simplecad_cam_gcode"])
+        self.assertEqual(hidden, ["simplecad_cam", "simplecad_cam_paths", "simplecad_cam_gcode",
+                                  "simplecad_cam_sim"])
         self.assertNotIn("simplecad_cam", self.command("SimpleCAD.py"))
 
 

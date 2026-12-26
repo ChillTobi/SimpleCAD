@@ -1143,18 +1143,78 @@ class _Grid:
         return (row + y0)*self.nx + column + x0
 
 
-def _thin(a, b, own, step):
-    """joins runs of pieces much shorter than a cell (thousands of tiny moves of a drawn curve)"""
+def _joined(a, b, step):
+    """(first, last) piece of every stroke when runs of pieces much shorter than a cell are made one (thousands
+    of tiny moves of a drawn curve), or None: every piece is a stroke of its own"""
     if len(a) < 2000:
-        return a, b, own
+        return None
     d = b - a
     s = np.cumsum(np.sqrt((d*d).sum(1)))
     apart = np.zeros(len(a), dtype=bool)
     apart[1:] = np.abs(a[1:] - b[:-1]).max(1) > 1e-9
     group = np.floor(s/step) + np.cumsum(apart)*(s[-1]/step + 2)
     last = np.flatnonzero(np.r_[group[1:] != group[:-1], True])
-    first = np.r_[0, last[:-1] + 1]
-    return a[first], b[last], own[first]
+    return np.r_[0, last[:-1] + 1], last
+
+
+def _thin(a, b, own, step):
+    """the strokes of _joined"""
+    found = _joined(a, b, step)
+    return (a, b, own) if found is None else (a[found[0]], b[found[1]], own[found[0]])
+
+
+def _runs(kind, a, b, drill, top):
+    """What the pieces a - b do to stock that ends at the height top, as runs that are cut together:
+    (class of a piece, pieces that matter, first of these of every run and the end). Classes: 0 does not
+    matter, 1 rapid to check, 2 level cut, 3 ramp, 4 straight down"""
+    flat, dz = np.hypot(*(b[:, :2] - a[:, :2]).T), b[:, 2] - a[:, 2]
+    lowest, rapid, still = np.minimum(a[:, 2], b[:, 2]), kind == RAPID, flat < 1e-6
+    what = np.where(np.abs(dz) < 1e-6, 2, 3)
+    what[(still | (np.abs(dz) > flat)) & (dz < 0)] = 4
+    if drill:
+        what[~still & (what != 3)] = 3
+    what[rapid] = 1
+    what[rapid & (still & (dz >= 0) | (lowest >= top + RAPID_GAP))] = 0
+    what[~rapid & ((lowest >= top) | (still & (dz >= 0)))] = 0
+    keep = np.flatnonzero(what)
+    if not len(keep):
+        return what, keep, []
+    some, low = what[keep], lowest[keep]
+    single = (some == 1) | (some == 4)
+    new = np.r_[True, (some[1:] != some[:-1]) | single[1:] | single[:-1] |
+                ((some[1:] == 2) & (np.abs(low[1:] - low[:-1]) > 1e-6))]
+    return what, keep, [*np.flatnonzero(new).tolist(), len(keep)]
+
+
+def _turns(a, b, step):
+    """where the turns of a helix (pieces a - b that go down) begin, and the end: what the turns before have
+    taken away is not there any more"""
+    group, high = np.zeros(len(a), dtype=np.int64), float(a[0, 2])
+    for k, low in enumerate(b[:, 2].tolist()):
+        if high - low > max(0.15*step, 0.05) and k:
+            group[k], high = 1, float(a[k, 2])
+    return [0, *np.flatnonzero(group).tolist(), len(a)]
+
+
+def _stairs(a, b, lift=0.0):
+    """Ramps as short level steps, each at its higher end: never more is taken away than the tool does.
+    (start, end, height of the steps, piece they belong to, number in it, number of steps of the piece, their
+    height in steps of 0.02 mm when that is what counts: a surface of tiny moves is cut height by height)"""
+    count = np.maximum(np.ceil(np.abs(b[:, 2] - a[:, 2])/0.05), 1).astype(np.int64)
+    piece = np.repeat(np.arange(len(a)), count)
+    part = np.arange(len(piece)) - np.repeat(np.cumsum(count) - count, count)
+    d, n = (b - a)[piece], count[piece][:, None]
+    a = a[piece]
+    a, b = a + d*part[:, None]/n, a + d*(part[:, None] + 1)/n
+    z = np.maximum(a[:, 2], b[:, 2]) + lift
+    steps = np.ceil(z/0.02 - 1e-6)
+    return a, b, z, piece, part, n[:, 0], steps if len(a) > 40*len(np.unique(steps)) else None
+
+
+def _reach(radius, cell):
+    """(wide, narrow) radius of a tool on the grid: one thinner than a cell still has to meet at least one of
+    them; the narrow one leaves out the rim, which touches the walls beside the cut"""
+    return max(radius, 0.75*cell), max(radius - min(0.1 + 0.25*cell, 0.25*radius), 0.72*cell)
 
 
 def _cone(tool):
@@ -1600,40 +1660,23 @@ class _Cut:
         self.step, self.most = step, 1.25*step + 0.1 if step > 0 else math.inf
         tool = path["tool"]
         self.radius, cell = radius, self.grid.cell
-        # radii on the grid: a tool thinner than a cell still has to meet at least one of them
-        self.wide = max(radius, 0.75*cell)
-        self.narrow = max(radius - min(0.1 + 0.25*cell, 0.25*radius), 0.72*cell)
+        self.wide, self.narrow = _reach(radius, cell)
         self.cone, self.drill = _cone(tool), tool.get("kind") == "drill"
         self.flutes, self.length = _float(tool.get("flute_length")), _float(tool.get("length"))
         self.centre = self.drill or bool(tool.get("centre_cutting"))
         kind, own, a, b = m.pieces(0.005)
-        flat, dz = np.hypot(*(b[:, :2] - a[:, :2]).T), b[:, 2] - a[:, 2]
-        lowest = np.minimum(a[:, 2], b[:, 2])
-        rapid = kind == RAPID
-        still = flat < 1e-6
-        # class of a piece: 0 does not matter, 1 rapid to check, 2 level cut, 3 ramp, 4 straight down
-        what = np.where(np.abs(dz) < 1e-6, 2, 3)
-        what[(still | (np.abs(dz) > flat)) & (dz < 0)] = 4
         if self.drill:
-            what[~still & (what != 3)] = 3
-            side = np.flatnonzero(~rapid & ~still & (lowest < self.top - 0.01))
+            side = np.flatnonzero((kind != RAPID) & (np.hypot(*(b[:, :2] - a[:, :2]).T) >= 1e-6) &
+                                  (np.minimum(a[:, 2], b[:, 2]) < self.top - 0.01))
             if len(side):
                 k = side[0]
                 self._note("sideways", 1.0, "a drill moves sideways in the material", own[k], b[k])
-        what[rapid] = 1
-        what[rapid & (still & (dz >= 0) | (lowest >= self.top + RAPID_GAP))] = 0
-        what[~rapid & ((lowest >= self.top) | (still & (dz >= 0)))] = 0
-        keep = np.flatnonzero(what)
-        if len(keep):
-            what, own, a, b, lowest = what[keep], own[keep], a[keep], b[keep], lowest[keep]
-            single = (what == 1) | (what == 4)
-            new = np.r_[True, (what[1:] != what[:-1]) | single[1:] | single[:-1] |
-                        ((what[1:] == 2) & (np.abs(lowest[1:] - lowest[:-1]) > 1e-6))]
-            edges = np.r_[np.flatnonzero(new), len(what)]
-            for n, (i, j) in enumerate(zip(edges[:-1], edges[1:])):
-                if not n % 50:
-                    _stop(self.cancelled)
-                (self._rapid, self._level, self._ramp, self._down)[what[i] - 1](a[i:j], b[i:j], own[i:j])
+        what, keep, edges = _runs(kind, a, b, self.drill, self.top)
+        what, own, a, b = what[keep], own[keep], a[keep], b[keep]
+        for n, (i, j) in enumerate(zip(edges[:-1], edges[1:])):
+            if not n % 50:
+                _stop(self.cancelled)
+            (self._rapid, self._level, self._ramp, self._down)[what[i] - 1](a[i:j], b[i:j], own[i:j])
         name = path.get("name") or "Operation"
         for code, items in self.found.items():
             items.sort(key=lambda item: -item[0])
@@ -1704,15 +1747,9 @@ class _Cut:
         self.heights[numbers] = np.minimum(self.heights[numbers], z)
 
     def _ramp(self, a, b, own):
-        # short level steps, each at its higher end: never more is taken away than the tool does
         a, b, own = _thin(a, b, own, 0.5*self.grid.cell)
         if not self.drill and self.top - float(np.minimum(a[:, 2], b[:, 2]).min()) > self.most:
-            # turn after turn of a helix: what the turns before have taken away is not there any more
-            group, high = np.zeros(len(a), dtype=np.int64), float(a[0, 2])
-            for k, low in enumerate(b[:, 2].tolist()):
-                if high - low > max(0.15*self.step, 0.05) and k:
-                    group[k], high = 1, float(a[k, 2])
-            edges = [0, *np.flatnonzero(group).tolist(), len(a)]
+            edges = _turns(a, b, self.step)
             for i, j in zip(edges[:-1], edges[1:]):
                 self._deep(a[i:j, :2], b[i:j, :2], own[i:j], b[i:j, 2])
                 self._ramp_down(a[i:j], b[i:j], own[i:j])
@@ -1720,17 +1757,10 @@ class _Cut:
         self._ramp_down(a, b, own)
 
     def _ramp_down(self, a, b, own):
-        count = np.maximum(np.ceil(np.abs(b[:, 2] - a[:, 2])/0.05), 1).astype(np.int64)
-        piece = np.repeat(np.arange(len(a)), count)
-        part = np.arange(len(piece)) - np.repeat(np.cumsum(count) - count, count)
-        d, n = (b - a)[piece], count[piece][:, None]
-        a, own = a[piece], own[piece]
-        a, b = a + d*part[:, None]/n, a + d*(part[:, None] + 1)/n
-        z = np.maximum(a[:, 2], b[:, 2]) + (self.radius*self.cone if self.drill else 0.0)
-        steps = np.ceil(z/0.02 - 1e-6)
-        levels = np.unique(steps)
-        if len(a) > 40*len(levels):                 # a surface of tiny moves: height by height
-            groups = [(level*0.02, steps == level) for level in levels.tolist()]
+        a, b, z, piece, _, _, steps = _stairs(a, b, self.radius*self.cone if self.drill else 0.0)
+        own = own[piece]
+        if steps is not None:
+            groups = [(level*0.02, steps == level) for level in np.unique(steps).tolist()]
             for level, use in groups:
                 numbers = self.grid.cover(a[use, :2], b[use, :2], self.wide)
                 self.heights[numbers] = np.minimum(self.heights[numbers], level)
@@ -2411,6 +2441,20 @@ def run_time(job, toolpaths, geometry):
 
 def _seconds(m, machine, ways):
     """time of the rapid ways to the start and the moves of a toolpath"""
+    use, length, first, last, peak, acceleration = _speeds(m, machine, ways)
+    waits = sum(m.dwells.values())
+    if not acceleration:
+        return float((length/peak)[use].sum()) + waits
+    length, first, last, peak = length[use], first[use], last[use], peak[use]
+    ramps = (2*peak - np.sqrt(first) - np.sqrt(last))/acceleration
+    even = np.maximum(length - (2*peak*peak - first - last)/(2*acceleration), 0.0)/peak
+    return float((ramps + even).sum()) + waits
+
+
+def _speeds(m, machine, ways):
+    """How the machine drives the rapid ways to the start and then the moves of a toolpath: (which have a
+    length, length in mm, square of the speed at the start and at the end, highest speed in mm/s, acceleration in
+    mm/s2 or 0 when it is not known: then the speed never changes)"""
     n = len(ways)
     a = np.concatenate((np.array([w[0] for w in ways], float).reshape(n, 3), m.a))
     b = np.concatenate((np.array([w[1] for w in ways], float).reshape(n, 3), m.b))
@@ -2440,9 +2484,8 @@ def _seconds(m, machine, ways):
         feed = np.minimum(feed, limit)
     speed = np.where(kind == RAPID, speed, np.minimum(speed, np.maximum(feed, 1.0)))/60.0       # mm/s
     acceleration = _float(machine.get("acceleration"))
-    waits = sum(m.dwells.values())
     if acceleration <= 0:
-        return float((length/speed)[use].sum()) + waits
+        return use, length, speed*speed, speed*speed, speed, 0.0
     speed[arcs] = np.minimum(speed[arcs], np.sqrt(5*acceleration*np.maximum(r, 1e-6)))
     stop = np.zeros(len(length) + 1, dtype=bool)
     for k in m.dwells:
@@ -2451,10 +2494,11 @@ def _seconds(m, machine, ways):
     number = np.cumsum(use) - use
     stops = np.zeros(int(use.sum()) + 1, dtype=bool)
     stops[np.r_[number, use.sum()][stop]] = True
-    length, speed, into, out_of = length[use], speed[use], into[use], out_of[use]
-    count = len(length)
+    first, last, peak = np.zeros(len(length)), np.zeros(len(length)), speed.copy()
+    size, speed, into, out_of = length[use], speed[use], into[use], out_of[use]
+    count = len(size)
     if not count:
-        return float(waits)
+        return use, length, first, last, peak, acceleration
     corner = np.zeros(count + 1)                    # square of the speed at the joints
     if count > 1:
         cosine = -(out_of[:-1]*into[1:]).sum(1)
@@ -2462,7 +2506,7 @@ def _seconds(m, machine, ways):
         square = acceleration*JUNCTION*half/np.maximum(1 - half, 1e-9)
         corner[1:-1] = np.minimum(np.minimum(speed[:-1], speed[1:])**2, square)
     corner[stops] = 0.0
-    square, gain = corner.tolist(), (2*acceleration*length).tolist()
+    square, gain = corner.tolist(), (2*acceleration*size).tolist()
     for k in range(count - 1, -1, -1):
         if square[k] > square[k+1] + gain[k]:
             square[k] = square[k+1] + gain[k]
@@ -2470,8 +2514,6 @@ def _seconds(m, machine, ways):
         if square[k+1] > square[k] + gain[k]:
             square[k+1] = square[k] + gain[k]
     square = np.array(square)
-    v0, v1 = np.sqrt(square[:-1]), np.sqrt(square[1:])
-    peak = np.minimum(speed, np.sqrt((2*acceleration*length + square[:-1] + square[1:])/2))
-    ramps = (2*peak - v0 - v1)/acceleration
-    even = np.maximum(length - (2*peak*peak - square[:-1] - square[1:])/(2*acceleration), 0.0)/peak
-    return float((ramps + even).sum()) + waits
+    first[use], last[use] = square[:-1], square[1:]
+    peak[use] = np.minimum(speed, np.sqrt((2*acceleration*size + square[:-1] + square[1:])/2))
+    return use, length, first, last, peak, acceleration

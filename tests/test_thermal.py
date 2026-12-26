@@ -1230,8 +1230,9 @@ class Conduction(unittest.TestCase):
                     ((86, 3, 40), (0, -18.5, 0), 0.0, "ABS"), ((86, 3, 40), (0, 18.5, 0), 0.0, "ABS")] + top
 
         # With a slot of 30 mm the air of the container is drier and the cold water gives off
-        # 0.08 W: the warm one reads 59.7 against 59.8 °C. (The extent of both liquids counted
-        # for what the rim holds back, also of one that gives next to nothing: 59.1 °C.)
+        # 0.09 W: the warm one reads 59.6 against 59.8 °C (Airflow solver, 20 000 cells: 58.9
+        # against 59.4 °C). (The extent of both liquids counted in full for what the rim holds
+        # back, also of one that gives next to nothing: 59.1 °C.)
         tops = {"slot": ([((38, 40, 3), (-24, 0, 21.5), 0.0, "ABS"), ((38, 40, 3), (24, 0, 21.5), 0.0, "ABS")], 63.7, 0.01),
                 "cover": ([((100, 60, 3), (0, 0, 24.5), 0.0, "ABS")], 65.2, 0.01),
                 "wide": ([((28, 40, 3), (-29, 0, 21.5), 0.0, "ABS"), ((28, 40, 3), (29, 0, 21.5), 0.0, "ABS")], 59.7, 0.15)}
@@ -1244,6 +1245,52 @@ class Conduction(unittest.TestCase):
             self.assertAlmostEqual(warm[0], expected, delta=1.5, msg=name)
             self.assertLess(found[0]["liquids"][1]["evaporation"], gives, name)
             self.assertLess(abs(found[0]["balance_error"]), 0.001, name)
+        # a lid with a hole of 30 mm above one of the two liquids only: the lid covers most of
+        # the liquid of the container, so both share its air: 58.6 against 59.2 °C with the
+        # hole above the warm water, 58.3 against 58.2 °C with it above the cold one. (The lid
+        # was looked for above each liquid by itself: the one below the hole counted as a free
+        # surface, and the warm one read 1.7 and 1.9 K warmer with the cold one set to
+        # evaporate.)
+        for x in (-21.0, 21.0):
+            top = [((7 + x + 21, 40, 3), ((x - 58) / 2, 0, 21.5), 0.0, "ABS"), ((28 - x, 40, 3), ((x + 58) / 2, 0, 21.5), 0.0, "ABS"),
+                   ((30, 5, 3), (x, -17.5, 21.5), 0.0, "ABS"), ((30, 5, 3), (x, 17.5, 21.5), 0.0, "ABS")]
+            warm = [solve(container(top), "thermal", cell_mm=2.0, conditions=[
+                ("bath", ((0, TOP),), {"fill_auto": False, "fill_z": 0.0, "evaporation": True}),
+                ("bath", ((1, TOP),), {"fill_auto": False, "fill_z": -10.0, "evaporation": on})])["liquids"][0]["t_liquid"]
+                for on in (True, False)]
+            self.assertAlmostEqual(warm[0], warm[1], delta=1.0, msg=x)
+
+    def test_warm_baths_in_an_open_container(self):
+        # the container with a partition 5 mm below its rim, without a lid, the water 10 mm
+        # below the rim on both sides. With 5 W on each side the two liquids give off the same,
+        # and the rim holds back what it holds back for one surface of their size together:
+        # 57.4 and 58.0 °C, and 57.9 °C as one bath condition on both plates (Airflow solver,
+        # 20 000 cells: 57.8 °C). (By the extent of each liquid alone: 61.1 and 61.8 °C.)
+        def container(second):
+            return [((38.5, 34, 3), (-20.75, 0, -18.5), 5.0, "Aluminium"), ((38.5, 34, 3), (20.75, 0, -18.5), second, "Aluminium"),
+                    ((3, 34, 35), (0, 0, -2.5), 0.0, "ABS"),
+                    ((3, 34, 40), (-41.5, 0, 0), 0.0, "ABS"), ((3, 34, 40), (41.5, 0, 0), 0.0, "ABS"),
+                    ((86, 3, 40), (0, -18.5, 0), 0.0, "ABS"), ((86, 3, 40), (0, 18.5, 0), 0.0, "ABS")]
+
+        def bath(faces, on=True):
+            return ("bath", tuple((block, TOP) for block in faces), {"fill_auto": False, "fill_z": 10.0, "evaporation": on})
+
+        two = solve(container(5.0), "thermal", cell_mm=2.0, conditions=[bath((0,)), bath((1,))])
+        one = solve(container(5.0), "thermal", cell_mm=2.0, conditions=[bath((0, 1))])
+        self.assertAlmostEqual(one["liquids"][0]["t_liquid"], 57.8, delta=1.5)
+        for liquid in two["liquids"]:
+            self.assertAlmostEqual(liquid["t_liquid"], one["liquids"][0]["t_liquid"], delta=1.0)
+        # beside an unheated liquid, which gives off a quarter as much, most of what the rim
+        # holds back for the warm one stays: 53.7 °C, and 55.4 °C with the unheated one not
+        # set to evaporate (Airflow: 53.5 and 54.1 °C). (With the extent of both in full:
+        # 51.9 °C.)
+        beside, alone = (solve(container(0.0), "thermal", cell_mm=2.0, conditions=[bath((0,)), bath((1,), on)])
+                         for on in (True, False))
+        self.assertAlmostEqual(beside["liquids"][0]["t_liquid"], 53.5, delta=1.2)
+        self.assertAlmostEqual(alone["liquids"][0]["t_liquid"], 54.1, delta=2.0)
+        self.assertLess(alone["liquids"][0]["t_liquid"] - beside["liquids"][0]["t_liquid"], 2.5)
+        for result in (two, one, beside, alone):
+            self.assertLess(abs(result["balance_error"]), 0.001)
 
     def test_plate_above_a_bath_in_a_housing(self):
         # a cup with 5 W in a closed plastic housing, the water 2 mm below its rim, and a
@@ -1258,9 +1305,9 @@ class Conduction(unittest.TestCase):
                    ((2, 64, 70), (-41, 0, 5), 0.0, "ABS"), ((2, 64, 70), (41, 0, 5), 0.0, "ABS"),
                    ((80, 2, 70), (0, -31, 5), 0.0, "ABS"), ((80, 2, 70), (0, 31, 5), 0.0, "ABS")]
 
-        def run(parts):
-            return solve(cup(40, 40, 40, 3, 5.0) + housing + parts, "thermal", cell_mm=2.0, conditions=[
-                ("bath", (TOP,), {"fill_auto": False, "fill_z": 18.0, "evaporation": True})])
+        def run(parts, level=18.0, around=housing):
+            return solve(cup(40, 40, 40, 3, 5.0) + around + parts, "thermal", cell_mm=2.0, conditions=[
+                ("bath", (TOP,), {"fill_auto": False, "fill_z": level, "evaporation": True})])
 
         def plate(underside):
             return [((40, 40, 2), (0, 0, underside + 1.0), 0.0, "ABS")]
@@ -1280,14 +1327,40 @@ class Conduction(unittest.TestCase):
         slats = run([((60, 4, 2), (0, y, 29.0), 0.0, "ABS") for y in (-16, -8, 0, 8, 16)])
         for result in (far, slats):
             self.assertAlmostEqual(result["liquids"][0]["t_liquid"], bare["liquids"][0]["t_liquid"], delta=1.0)
+        # (a housing 40 mm higher, the plate 30 mm above the rim: Airflow 68.2 against 68.0 °C)
+        tall = [((84, 64, 2), (0, 0, -31), 0.0, "ABS"), ((84, 64, 2), (0, 0, 81), 0.0, "ABS"),
+                ((2, 64, 110), (-41, 0, 25), 0.0, "ABS"), ((2, 64, 110), (41, 0, 25), 0.0, "ABS"),
+                ((80, 2, 110), (0, -31, 25), 0.0, "ABS"), ((80, 2, 110), (0, 31, 25), 0.0, "ABS")]
+        self.assertAlmostEqual(run(plate(50.0), around=tall)["liquids"][0]["t_liquid"],
+                               run([], around=tall)["liquids"][0]["t_liquid"], delta=1.0)
         # a lid with a hole of 12 mm lying on the rim: the layer below it opens only to the
         # air above the part of the surface below the hole, which holds the vapour of that
-        # surface. Airflow solver 84.2 °C; here 85.7 °C. (With that air taken to be as dry as
-        # the air of the housing: 81.4 °C, and 79.7 °C with cells of 1 mm.)
-        holed = run([((40, 14, 2), (0, -13, 21), 0.0, "ABS"), ((40, 14, 2), (0, 13, 21), 0.0, "ABS"),
-                     ((14, 12, 2), (-13, 0, 21), 0.0, "ABS"), ((14, 12, 2), (13, 0, 21), 0.0, "ABS")])
-        self.assertAlmostEqual(holed["liquids"][0]["t_liquid"], 84.2, delta=3.0)
-        for result in (bare, close, near, far, slats, holed):
+        # surface. Airflow solver (60 000 cells) 84.2 °C, with the water up to a face of its
+        # cells, 3.4 mm below the lid; here 85.7 °C with the water 2 mm below the lid, and
+        # 82.9 °C at 4 mm. (With that air taken to be as dry as the air of the housing:
+        # 81.4 °C, and 79.7 °C with cells of 1 mm.)
+        def lid(holes):
+            """A plate on the rim with square holes (centre x, centre y, side), as blocks."""
+            edges = [sorted({-20.0, 20.0} | {c[axis] + sign * c[2] / 2 for c in holes for sign in (-1, 1)}) for axis in (0, 1)]
+            return [((x1 - x0, y1 - y0, 2), ((x0 + x1) / 2, (y0 + y1) / 2, 21), 0.0, "ABS")
+                    for x0, x1 in zip(edges[0], edges[0][1:]) for y0, y1 in zip(edges[1], edges[1][1:])
+                    if not any(abs((x0 + x1) / 2 - cx) < side / 2 and abs((y0 + y1) / 2 - cy) < side / 2
+                               for cx, cy, side in holes)]
+
+        holed = run(lid([(0, 0, 12)]))
+        self.assertAlmostEqual(holed["liquids"][0]["t_liquid"], 84.2, delta=2.0)
+        # … and with the water 10 mm below the lid. Through its holes a lid passes no more
+        # than three times what a free surface of their size gives off, whatever their number:
+        # 78.6 °C with one hole of 12 mm and with nine holes of 4 mm (Airflow, 60 000 cells:
+        # 79.9 and 81.3 °C, and 69.2 °C without the lid). (The sides of the layer below the
+        # holes grow with their number: 75.3 °C with one hole, and 69.2 °C with nine, as
+        # without the lid.)
+        deep = run(lid([(0, 0, 12)]), 10.0)
+        sieve = run(lid([(x, y, 4) for x in (-10, 0, 10) for y in (-10, 0, 10)]), 10.0)
+        self.assertAlmostEqual(deep["liquids"][0]["t_liquid"], 79.9, delta=3.0)
+        self.assertAlmostEqual(sieve["liquids"][0]["t_liquid"], 81.3, delta=4.0)
+        self.assertAlmostEqual(sieve["liquids"][0]["t_liquid"], deep["liquids"][0]["t_liquid"], delta=1.5)
+        for result in (bare, close, near, far, slats, holed, deep, sieve):
             self.assertLess(abs(result["balance_error"]), 0.001)
             self.assertAlmostEqual(result["liquids"][0]["condensed"], result["liquids"][0]["evaporation"], delta=1e-6)
 

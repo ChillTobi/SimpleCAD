@@ -5925,7 +5925,7 @@ def _dew_cover(air, enclosed, cells, roof, closed, h):
     above these cells, as if that air were mixed, "rim": m², the open sides of the layer,
     "gap": m, their height, "through": the share of the open sides that lead to the air above
     the part of the same surface that is not below the part (through a hole of a lid),
-    "opening": m², the opening of the part that this air passes through (inf: none), and
+    "opening": m², the opening that the part leaves for this air (inf: none), and
     "depth": m, the volume of the layer that is not above the surface over its rim (the
     length of the narrow way out: above a rim)}. The layer:
     the air between the level of the surface and the part, as far as it lies between two
@@ -6038,15 +6038,22 @@ def _dew_cover(air, enclosed, cells, roof, closed, h):
     rim = float((open_faces - held_open).sum()) * h * h
     if shape <= 0.0 or passage <= 0.0 or rim <= 0.0:
         return None
-    # the opening that the part leaves above the uncovered part of the surface: the air of the
-    # space at the level of the part that the air above those cells passes through. (The hole
-    # of a lid; the gap between a board and the walls around it; beside a plate that is
-    # smaller than the surface, all the air of the space at its level.)
+    # the opening that the part leaves above the uncovered part of the surface: the cells of
+    # that part of the surface whose air reaches up past the part (the holes of a lid, the gap
+    # between a board and the walls around it), and the sides through which that air, below
+    # the part, is open to air of the space that lies neither below the part nor above the
+    # surface (around a plate above the rim of a cup: the air above the rim). (By the air of
+    # the space at the level of the part instead, a notch at the edge of a lid that lies on
+    # the rim joined the holes of the lid to all the air around it.)
     k_part = int(np.bincount(roof[under]).argmax())
-    plane, _count = ndi.label(inside_space[:, :, k_part])
-    passing = ~under & (K < k_part) & ((roof < 0) | (roof > k_part))
-    regions = np.unique(plane[I[passing], J[passing]])
-    opening = float(np.isin(plane, regions[regions > 0]).sum()) * h * h
+    passing = np.nonzero(~under & (K < k_part) & ((roof < 0) | (roof > k_part)))[0]
+    open_sides = 0
+    for k in range(int(K[passing].min()) + 1 if len(passing) else k_part, k_part):
+        column = passing[K[passing] < k]
+        for di, dj in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            ni, nj = I[column] + 1 + di, J[column] + 1 + dj
+            open_sides += int((beside[ni, nj, k + 1] & ~((surface[ni, nj] >= 0) & (surface[ni, nj] < k))).sum())
+    opening = float(len(passing) + open_sides) * h * h
     return {"under": under, "area": float(under.sum()) * h * h,
             "height": float((roof[under] - K[under] - 1).mean()) * h,
             "reach": float((highest - K[under]).mean()) * h,
@@ -7936,10 +7943,10 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                 # of the size of that opening gives off: the sides of the layer below the holes
                 # grow with the number of holes and with the depth of the layer, the holes do
                 # not. (Without this, water 10 mm below a lid with nine holes of 4 mm read
-                # 69.2 °C, as without the lid: 81.3 °C in the Airflow solver. By the size of
-                # the uncovered surface instead of the opening, a plate a little smaller than
-                # the surface held the vapour back however far above the rim it lay: 71.7 °C
-                # for 67.6 °C under a plate of 30 mm 14 mm above the cup.)
+                # 69.2 °C, as without the lid: 81.3 °C in the Airflow solver. Without the sides
+                # of the air above the uncovered surface in the opening, a plate a little
+                # smaller than the surface held the vapour back however far above the rim it
+                # lay: 71.7 °C for 67.6 °C under a plate of 30 mm 14 mm above the cup.)
                 passes = HOLE_PASS * film[at] * cover["opening"] if math.isfinite(cover["opening"]) else math.inf
                 g_each[at] = (1.0 - cover["through"]) * below_part + min(
                     beside + cover["through"] * below_part, passes)

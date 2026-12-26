@@ -1361,8 +1361,7 @@ class Conduction(unittest.TestCase):
         holed = run(lid([(0, 0, 12)]))
         self.assertAlmostEqual(holed["liquids"][0]["t_liquid"], 84.2, delta=2.0)
         # … and with the water 10 mm below the lid. Through its holes a lid passes no more
-        # than three times what a free surface of their size gives off, whatever their number
-        # (the size of the opening in the plane of the lid):
+        # than three times what a free surface of their size gives off, whatever their number:
         # 78.6 °C with one hole of 12 mm and with nine holes of 4 mm (Airflow, 60 000 cells:
         # 79.9 and 81.3 °C, and 69.2 °C without the lid). (The sides of the layer below the
         # holes grow with their number: 75.3 °C with one hole, and 69.2 °C with nine, as
@@ -1372,7 +1371,14 @@ class Conduction(unittest.TestCase):
         self.assertAlmostEqual(deep["liquids"][0]["t_liquid"], 79.9, delta=3.0)
         self.assertAlmostEqual(sieve["liquids"][0]["t_liquid"], 81.3, delta=4.0)
         self.assertAlmostEqual(sieve["liquids"][0]["t_liquid"], deep["liquids"][0]["t_liquid"], delta=1.5)
-        for result in (bare, close, near, far, slats, narrower, holed, deep, sieve):
+        # (nor does a notch of 6 x 4 mm at the edge of the lid with nine holes change much:
+        # 78.1 °C, 0.5 K cooler; in the Airflow solver 0.6 to 1.7 K cooler. Measured by the air
+        # at the level of the lid, the notch joined the holes to all the air around the lid,
+        # and the lid read 69.1 °C, as no lid.)
+        notched = run(lid([(x, y, 4) for x in (-10, 0, 10) for y in (-10, 0, 10)] + [(16, 0, 4), (18, 0, 4)]), 10.0)
+        self.assertLess(notched["liquids"][0]["t_liquid"], sieve["liquids"][0]["t_liquid"] + 0.1)
+        self.assertAlmostEqual(notched["liquids"][0]["t_liquid"], sieve["liquids"][0]["t_liquid"], delta=2.0)
+        for result in (bare, close, near, far, slats, narrower, holed, deep, sieve, notched):
             self.assertLess(abs(result["balance_error"]), 0.001)
             self.assertAlmostEqual(result["liquids"][0]["condensed"], result["liquids"][0]["evaporation"], delta=1e-6)
 

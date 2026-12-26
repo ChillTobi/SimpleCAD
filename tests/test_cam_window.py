@@ -1441,6 +1441,8 @@ class WindowCase(unittest.TestCase):
         """No button of the toolbar takes the focus, and none gets it from a neighbour that is disabled or hidden."""
         self.four_operations()
         dialog = self.dialog
+        dialog.resize(1710, 900)                       # (every button of the toolbar is seen)
+        self.app.processEvents()
         actions = {*dialog._add_actions, *dialog._view_actions, dialog.act_new, dialog.act_generate, dialog.act_cut}
         buttons = [b for b in dialog.findChildren(QToolButton) if b.defaultAction() in actions]
         self.assertGreaterEqual(len(buttons), len(actions))
@@ -1481,7 +1483,8 @@ class WindowCase(unittest.TestCase):
         dialog = self.dialog
         self.app.setActiveWindow(dialog)
         def held(name):                                                # works until it is cancelled
-            def work(*_args, cancelled=None, **_more):
+            def work(*args, cancelled=None, **_more):
+                cancelled = cancelled or args[-1]                      # (generate gets it without its name)
                 while not cancelled():
                     time.sleep(0.002)
                 raise gcode.Cancelled()

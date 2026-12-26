@@ -180,6 +180,7 @@ class Entries(CamProjectCase):
         self.assertEqual(self.window._cam_dialog.job["setup"]["clearance"], 12.5)
         self.assertIs(self.window._bound_cam_entry(), entry)
         self.assertTrue(self.window._cam_dialog.close())
+        QApplication.processEvents()                               # (the closed window is really gone then)
         self.window._open_cam()                                    # the button shows the project's job
         self.assertEqual(self.window._cam_dialog.job["setup"]["clearance"], 12.5)
         self.assertEqual(len(self.entries()), 1)
@@ -814,8 +815,11 @@ class Build(unittest.TestCase):
     def test_the_addon_is_bundled_with_its_modules(self):
         command = self.command("SimpleCAD.py", "simplecad_cam.py")
         hidden = [command[index + 1] for index, word in enumerate(command) if word == "--hidden-import"]
-        self.assertEqual(hidden, ["simplecad_cam", "simplecad_cam_paths", "simplecad_cam_gcode",
-                                  "simplecad_cam_sim"])
+        self.assertEqual(hidden, ["simplecad_cam", "simplecad_cam_paths", "simplecad_cam_cone",
+                                  "simplecad_cam_gcode", "simplecad_cam_sim"])
+        # (whatever one of them imports has to be named: PyInstaller does not see add-ons)
+        modules = {path.stem for path in ROOT.glob("simplecad_cam*.py")}
+        self.assertEqual(set(hidden), modules)
         self.assertNotIn("simplecad_cam", self.command("SimpleCAD.py"))
 
 

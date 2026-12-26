@@ -84,7 +84,7 @@ ol.steps li{margin-bottom:6px}
 <div class="layout">
 
 <nav>
-  <div class="brand"><img src="../icons/cad_app_dark.png" alt=""><div><b>SimpleCAD</b><span>User documentation · v2.6b · Simulation 2.16 · CAM 1.0</span></div></div>
+  <div class="brand"><img src="../icons/cad_app_dark.png" alt=""><div><b>SimpleCAD</b><span>User documentation · v2.6b · Simulation 2.16 · CAM 1.1</span></div></div>
   <ol>
     <li><a href="#intro">Introduction</a></li>
     <li><a href="#install">Installation &amp; start</a></li>
@@ -146,7 +146,7 @@ sketch. Because of this the object tree always shows how the parts depend on eac
   <div class="card"><img src="../icons/technical_drawing.png" alt=""><b>Technical Drawing</b><span>DIN/ISO drawings → PDF, SVG, DXF</span></div>
   <div class="card"><img src="../icons/assembly.png" alt=""><b>Assembly</b><span>Place and align parts, STEP/STL/OBJ</span></div>
   <div class="card"><img src="../icons/thermal_sim.png" alt=""><b>Thermal (add-on)</b><span>Heat conduction, airflow, liquid cooling, PCBs with junction temperatures</span></div>
-  <div class="card"><img src="../icons/cam.png" alt=""><b>CAM (add-on)</b><span>Toolpaths for milling and drilling, G-code for GRBL machines</span></div>
+  <div class="card"><img src="../icons/cam.png" alt=""><b>CAM (add-on)</b><span>Toolpaths for milling, drilling, chamfers and engraving, G-code for GRBL machines</span></div>
 </div>
 </section>
 
@@ -165,7 +165,7 @@ sketch. Because of this the object tree always shows how the parts depend on eac
 python build.py --exe         # build a single-file executable with PyInstaller
 python build.py --shortcut    # create a desktop shortcut / launcher with icon
 python build.py --platform linux --venv</code></pre>
-<p>If <code>simplecad_simulation.py</code> is in the same folder, <code>build.py</code> adds its extra dependencies and bundles it into the executable. The CAM add-on (<code>simplecad_cam.py</code>, <code>simplecad_cam_paths.py</code>, <code>simplecad_cam_gcode.py</code>, <code>simplecad_cam_sim.py</code>) is bundled the same way; it needs no extra packages.</p>
+<p>If <code>simplecad_simulation.py</code> is in the same folder, <code>build.py</code> adds its extra dependencies and bundles it into the executable. The CAM add-on (<code>simplecad_cam.py</code>, <code>simplecad_cam_paths.py</code>, <code>simplecad_cam_cone.py</code>, <code>simplecad_cam_gcode.py</code>, <code>simplecad_cam_sim.py</code>) is bundled the same way; it needs no extra packages.</p>
 <h3>Starting</h3>
 <ul>
   <li>Windows: <code>run.bat</code> (activates <code>.venv</code> and runs <code>SimpleCAD.py</code>)</li>
@@ -233,7 +233,7 @@ python build.py --platform linux --venv</code></pre>
   <li><b>New Sketch</b> <img src="../icons/sketch.png" alt="" width="20">: click a base plane (XY / XZ / YZ), a flat face of a solid, or a Surface.</li>
   <li><b>Draw</b> the profile with lines, rectangles, circles, arcs …</li>
   <li><b>Constrain</b> it with dimensions and geometric constraints until DOF = 0 (the profile turns green).</li>
-  <li><b>Accept</b> the sketch (it needs a closed profile). You return to the 3-D view.</li>
+  <li><b>Accept</b> the sketch (a solid needs a closed profile). You return to the 3-D view.</li>
   <li>Select the sketch and click <b>Extrude</b>. Set the direction and extent, optionally tick <i>Remove material</i>, then OK.</li>
   <li>Sketch on the faces of the new solid and repeat. Then add chamfers, fillets, threads and so on.</li>
   <li><b>Save</b> the project (<code>.obj</code>). Export to STEP / STL, or create a technical drawing.</li>
@@ -336,7 +336,8 @@ python build.py --platform linux --venv</code></pre>
 
 <h3 id="sk-finish">Accepting / cancelling</h3>
 <ul>
-  <li><b>Accept</b> (Sketch Status panel) needs a closed profile. Text outlines count as closed profiles.</li>
+  <li><b>Accept</b> (Sketch Status panel) finishes the sketch. A solid can only be made from a closed profile; text outlines count as closed.</li>
+  <li>A sketch with <b>open lines</b> can be accepted as well, for <a href="#cam-engrave">Engrave</a> in the CAM window. The panel says <i>Profile not closed</i>, the open parts are drawn in red, and Extrude and Ring Extrusion refuse such a sketch. A sketch from which an extrusion was made already has to stay closed.</li>
   <li><kbd>Esc</kbd> with nothing pending cancels the sketch (it asks first if the sketch has geometry).</li>
   <li>Right-click never closes the sketch. It deselects or aborts the current step.</li>
   <li><kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Y</kbd> undo / redo every sketch step.</li>
@@ -1428,19 +1429,21 @@ python build.py --platform linux --venv</code></pre>
 <!-- ───────────────────────── CAM ───────────────────────── -->
 <section id="cam">
 <h2><img src="../icons/cam.png" alt="" width="28"> CAM add-on</h2>
-<div class="note">This feature is optional. It is only available when <code>simplecad_cam.py</code>, <code>simplecad_cam_paths.py</code>, <code>simplecad_cam_gcode.py</code> and <code>simplecad_cam_sim.py</code> are next to <code>SimpleCAD.py</code> (or bundled into the executable). It needs no further packages. Without the files, the CAM toolbar button and menu entries are not shown; CAM jobs in a project are then kept unchanged. The installed version is shown under Help → About.</div>
+<div class="note">This feature is optional. It is only available when <code>simplecad_cam.py</code>, <code>simplecad_cam_paths.py</code>, <code>simplecad_cam_cone.py</code>, <code>simplecad_cam_gcode.py</code> and <code>simplecad_cam_sim.py</code> are next to <code>SimpleCAD.py</code> (or bundled into the executable). It needs no further packages. Without the files, the CAM toolbar button and menu entries are not shown; CAM jobs in a project are then kept unchanged. The installed version is shown under Help → About.</div>
 <p>The CAM add-on makes the program for a CNC milling machine out of a part: you say which stock the part is cut from, where the zero point is, which tools you have and what to mill. The add-on calculates the toolpaths, checks them and writes G-code for machines with a <b>GRBL 1.1</b> controller, the usual one of hobby routers. Typical jobs:</p>
 <ul>
   <li>A front panel or a flat bracket cut out of a plate, held by <b>tabs</b> until the end</li>
   <li><b>Pockets</b> for a lid, a bearing or electronics, also with islands that stay standing</li>
   <li><b>Holes</b> drilled in a series, deep ones with pecking</li>
   <li>A rough plate or a blank planed <b>flat</b> before the rest is milled</li>
+  <li>Sharp edges <b>deburred</b>, or chamfers cut, with a V-bit or a chamfer mill</li>
+  <li>A name, a scale or a line drawing <b>engraved</b>, letters with sharp corners as a V-carve</li>
 </ul>
-<p>This is 2.5-D milling: the tool cuts at fixed heights, from one side of the part. Open it with the <b>CAM</b> toolbar button (right of Simulation) or <b>File / Edit → CAM</b>. All values are metric: mm, mm/min and rpm (cutting speeds in m/min).</p>
+<p>This is 2.5-D milling: the tool cuts at fixed heights, from one side of the part. Only a V-carve changes its depth along the way. Open it with the <b>CAM</b> toolbar button (right of Simulation) or <b>File / Edit → CAM</b>. All values are metric: mm, mm/min and rpm (cutting speeds in m/min).</p>
 <div class="note"><b>A milling machine can injure you, and a wrong move breaks tools and workpieces.</b> The add-on checks the program against the part, the stock and the machine <i>as you entered them</i>. It does not know your clamps, the real size of your stock or where you set the zero point. Read <a href="#cam-safety">Before you press Start</a> and make a dry run above the stock with every new program.</div>
 
 <h3 id="cam-window">Window layout</h3>
-<p>The CAM window is a separate window like the Assembly window. The toolpaths are shown only here, not in the main window.</p>
+<p>The CAM window is a separate window like the Assembly window. The toolpaths are shown only here, not in the main window. Buttons and texts follow the scaling of the screen, as in the other windows; in a window too narrow for the whole toolbar its buttons get smaller, so all of them stay visible.</p>
 <div class="table-wrap"><table>
 <tr><th>Area</th><th>Content</th></tr>
 <tr><td><b>Job</b> (left)</td><td>The explorer of the job: part, stock, work origin, machine, and the operations in the order in which they run (<i>Up</i> and <i>Down</i> change it). The check box of an operation takes it out of the program. Each operation shows its state: not calculated, outdated, error, or its time. Below are the properties of the selected item.</td></tr>
@@ -1458,7 +1461,7 @@ python build.py --platform linux --venv</code></pre>
 <tr><td><img class="ic" src="../icons/undo.png" alt=""><img class="ic" src="../icons/redo.png" alt=""></td><td>Undo / Redo</td><td>Every change of the job. A value that is still being typed counts as soon as you use a button, a menu or a shortcut; <kbd>Esc</kbd> in a field takes it back. <kbd>Esc</kbd> does not close the window, <kbd>Ctrl</kbd>+<kbd>W</kbd> does.</td></tr>
 <tr><td><img class="ic" src="../icons/point.png" alt=""></td><td>Stock, Work origin</td><td>Select the stock or the work origin to set them</td></tr>
 <tr><td><img class="ic" src="../icons/select.png" alt=""></td><td>Pick faces / holes</td><td>Click faces and holes in the view for the selected operation or the next one (<kbd>Esc</kbd> ends)</td></tr>
-<tr><td><img class="ic" src="../icons/milling.png" alt=""><img class="ic" src="../icons/drilling.png" alt=""></td><td>Face, Profile, Pocket, Drill</td><td>Add an operation; it takes what is picked at the moment</td></tr>
+<tr><td><img class="ic" src="../icons/milling.png" alt=""><img class="ic" src="../icons/drilling.png" alt=""></td><td>Face, Profile, Pocket, Drill, Chamfer, Engrave</td><td>Add an operation; it takes what is picked at the moment</td></tr>
 <tr><td></td><td>Generate (<kbd>F5</kbd>)</td><td>Calculates the toolpaths that are missing or outdated</td></tr>
 <tr><td></td><td>Check (<kbd>F6</kbd>)</td><td>Checks the whole program (see <a href="#cam-checks">Checks</a>)</td></tr>
 <tr><td></td><td>Show the stock ▾</td><td>Shows the stock as it is at the time of the slider; the arrow chooses its colours (see <a href="#cam-play">Watch the job being cut</a>)</td></tr>
@@ -1481,7 +1484,7 @@ python build.py --platform linux --venv</code></pre>
   <li><b>Export G-code</b>. With the default setting you get one file for each tool, numbered in the order in which they run: <code>plate_1_T7.nc</code>, <code>plate_2_T18.nc</code>, <code>plate_3_T7.nc</code> (T is the number of the tool; a tool that is needed again later gets a further file).</li>
   <li>Make a <b>dry run</b> (see <a href="#cam-safety">Before you press Start</a>), then mill the part.</li>
 </ol>
-<div class="tip">Order of the operations: first Face, then pockets and holes, last the outer Profile. The operations run from top to bottom; group those with the same tool to save tool changes.</div>
+<div class="tip">Order of the operations: first Face, then pockets and holes, then chamfers and engravings, last the outer Profile. The operations run from top to bottom; group those with the same tool to save tool changes.</div>
 
 <h3 id="cam-part">Part and jobs</h3>
 <ul>
@@ -1520,41 +1523,42 @@ python build.py --platform linux --venv</code></pre>
 <div class="tip">With several tools and <b>Z on top of the stock</b>, a Face operation removes the surface on which you would touch the next tool. Either use the bottom, or touch the new surface and enter its height as Z instead of 0: after 2 mm were taken off, that is Z −2. Every file says at its start at which Z the top of the material is (with <i>Comments in the G-code</i> switched off only when the surface was milled), the message after the export lists the files that begin on a milled surface, or with one file the stops at which the surface is a milled one, and in one file with pauses the comment before each stop names the height as well.</div>
 
 <h3 id="cam-tools">Tools and cutting data</h3>
-<p>The <b>tool library</b> holds flat end mills and drills. It comes with common sizes; correct the lengths to those of your tools and add your own. The library belongs to your SimpleCAD, not to the project (file <code>cam_library.json</code>, with Import and Export). Each job keeps a copy of the tools and the machine it uses, so it opens the same on another computer.</p>
+<p>The <b>tool library</b> holds flat end mills, drills and cone tools (V-bits, chamfer mills and engraving cutters). It comes with common sizes; correct the lengths to those of your tools and add your own. The library belongs to your SimpleCAD, not to the project (file <code>cam_library.json</code>, with Import and Export). A library from before CAM 1.1 gets the seven supplied cone tools once; what you delete stays deleted. In the window of the library, <kbd>Enter</kbd> only takes over the value you have typed; <i>OK</i> saves. Each job keeps a copy of the tools and the machine it uses, so it opens the same on another computer.</p>
 <div class="table-wrap"><table>
 <tr><th>Value</th><th>Meaning</th></tr>
 <tr><td>Number, name</td><td>Shown in the G-code comments and at a tool change. The diameter always stands beside the name. A name that was made by the program follows the diameter, your own name stays.</td></tr>
 <tr><td>Diameter</td><td>The cutting diameter. Measure it: worn or cheap tools are often a few hundredths smaller.</td></tr>
 <tr><td>Flutes</td><td>Number of cutting edges; the feed is proportional to it</td></tr>
-<tr><td>Flute length</td><td>Length of the cutting edges. No pass is deeper than that.</td></tr>
+<tr><td>Flute length</td><td>Length of the cutting edges. No pass is deeper than that. For a V-bit it is the height of its cone until you enter another value.</td></tr>
 <tr><td>Stick-out</td><td>How far the tool reaches out of the collet. Deeper cuts are refused, because the collet would hit the stock.</td></tr>
-<tr><td>Tip angle (drill)</td><td>118° for common twist drills. Through holes are drilled deeper by the length of the tip.</td></tr>
-<tr><td>Cuts over the centre (end mill)</td><td>Whether the end mill can plunge straight down. If not, it always enters by a ramp or a helix.</td></tr>
-<tr><td>Ramp angle (end mill)</td><td>The slope at which it enters the material (3°)</td></tr>
+<tr><td>Tip angle (drill, V-bit)</td><td>Drill: 118° for common twist drills. Through holes are drilled deeper by the length of the tip. V-bit: the <b>full</b> angle of the cone, so 90° makes a chamfer of 45°. Makers often name it so, but some give half the angle.</td></tr>
+<tr><td>Width of the tip (V-bit)</td><td>No tip is perfectly sharp. Measure the flat at its end, or engrave a line into scrap: if the line is wider than the program said, enter that much more. A chamfer mill has a tip of 1 mm and more.</td></tr>
+<tr><td>Cuts over the centre</td><td>Whether the end mill or the V-bit can plunge straight down. If not, it always enters by a ramp or a helix. Chamfer mills usually do not cut there.</td></tr>
+<tr><td>Ramp angle</td><td>The slope at which the tool enters the material (end mill 3°, V-bit 10°, chamfer mill 5°)</td></tr>
 <tr><td>Cutting data</td><td>For each material the cutting speed v<sub>c</sub> in m/min and the feed per tooth f<sub>z</sub> in mm. The supplied values follow the diameter until you change them.</td></tr>
 </table></div>
 <p>An operation calculates its <b>speed</b> and <b>feed</b> from these values unless you enter your own:</p>
 <pre><code>speed (rpm)     = 1000 · vc / (π · diameter)
 feed (mm/min)   = speed · flutes · fz</code></pre>
-<p>Example: 6 mm end mill, 2 flutes, v<sub>c</sub> 150 m/min and f<sub>z</sub> 0.03 mm: 7958 rpm and 477 mm/min. The result is limited to what the machine profile allows, and a message says so. If a spindle cannot turn as slowly as the tool wants, its slowest speed and the feed that belongs to it are used; a message appears when that is much too fast for the tool.</p>
-<div class="tip">The supplied values are starting points for light machines. Begin carefully: listen to the cut, and use the feed override of your sender. The first cut of a slot or a pocket is as wide as the tool. In aluminium and brass a light router then takes about 0.05 to 0.1 × the diameter in one pass, in steel less still, while the automatic <b>Step down</b> of 0.5 × the diameter suits wood and plastics. A new operation in a metal therefore starts with a smaller step down (0.48 mm for a 6 mm tool in aluminium), and a message warns when a pass is deep for the material. As long as you have not changed it, this value follows the tool: when you choose another tool, and when you change the diameter of the tool in the library and take that into the job. A stiff machine takes more. For small machines a tool of 3 mm is often better in metal, as far as its flutes are long enough.</div>
+<p>Example: 6 mm end mill, 2 flutes, v<sub>c</sub> 150 m/min and f<sub>z</sub> 0.03 mm: 7958 rpm and 477 mm/min. The result is limited to what the machine profile allows, and a message says so. For a V-bit the diameter in the formula is the width it really cuts at the surface, so its speed is mostly the highest one of the spindle; you see the final numbers after <i>Generate</i>. If a spindle cannot turn as slowly as the tool wants, its slowest speed and the feed that belongs to it are used; a message appears when that is much too fast for the tool.</p>
+<div class="tip">The supplied values are starting points for light machines. Begin carefully: listen to the cut, and use the feed override of your sender. The first cut of a slot or a pocket is as wide as the tool. In aluminium and brass a light router then takes about 0.05 to 0.1 × the diameter in one pass, in steel less still, while the automatic <b>Step down</b> of 0.5 × the diameter suits wood and plastics. A new operation in a metal therefore starts with a smaller step down (0.48 mm for a 6 mm tool in aluminium), and a message warns when a pass is deep for the material. As long as you have not changed it, this value follows the tool: when you choose another tool, and when you change the diameter of the tool in the library and take that into the job. A stiff machine takes more. For a V-bit the automatic step is a quarter of the diameter, less for a slim tip, and less still in metal. The values supplied for cone tools are careful ones from experience and were not tried in material by us: make the first cut in scrap. For small machines a tool of 3 mm is often better in metal, as far as its flutes are long enough.</div>
 <h4>Machine</h4>
 <p>The machine profile holds the travel in X, Y and Z, the speed range of the spindle, the largest feed and plunge rates, the rapid rates, the acceleration and the time the spindle needs to reach its speed. Travel and limits are used by the checks, the rates and the acceleration for the run time. In GRBL you find them as <code>$130</code>–<code>$132</code> (travel), <code>$110</code>–<code>$112</code> (largest rates), <code>$120</code>–<code>$122</code> (acceleration) and <code>$30</code> / <code>$31</code> (largest and smallest spindle speed).</p>
 <p>The program tells the spindle its speed in rpm. The controller only sets the right speed if <code>$30</code> is the real top speed of your spindle. On a router with a dial, set the speed by hand and enter it in the operations, so the feed fits.</p>
 
 <h3 id="cam-operations">Operations</h3>
-<p>Select an operation in the explorer to see its settings. A change marks its toolpath as outdated; <kbd>F5</kbd> calculates it again. To choose the geometry, press <b>Pick faces / holes</b> and click in the view: a click adds, a second click on the same place takes it out. The wall of a round hole counts as the hole. <b>From a sketch</b> lists the sketches of the project; a sketch has to be parallel to the table. The sketch has to lie on the part: when a pocket, a contour or a drilled place of a sketch lies completely beside the part (seen from the spindle), a message says how far away it is. In the stock beside the part that is a warning, outside of the stock an error; a contour around the part, or around one of several parts, and one that is partly over it are not meant. The list shows what is picked, <i>Remove</i> takes the marked lines out.</p>
+<p>Select an operation in the explorer to see its settings. A change marks its toolpath as outdated; <kbd>F5</kbd> calculates it again. To choose the geometry, press <b>Pick faces / holes</b> and click in the view: a click adds, a second click on the same place takes it out. The wall of a round hole counts as the hole. <b>From a sketch</b> lists the sketches of the project; a sketch has to be parallel to the table. <i>All contours</i> takes everything that is closed; lines that belong to no closed contour can only be engraved, and the other operations say how much of them they leave out. The sketch has to lie on the part: when a pocket, a contour or a drilled place of a sketch lies completely beside the part (seen from the spindle), a message says how far away it is. In the stock beside the part that is a warning, outside of the stock an error; a contour around the part, or around one of several parts, and one that is partly over it are not meant. The list shows what is picked, <i>Remove</i> takes the marked lines out.</p>
 <h4>Settings of all operations</h4>
 <div class="table-wrap"><table>
 <tr><th>Setting</th><th>Meaning</th></tr>
 <tr><td>Tool</td><td>Tools of the job and of the library. A suitable one is proposed.</td></tr>
 <tr><td>Spindle, Feed, Feed down</td><td>Automatic (0) from tool and material, or your own value. <i>Feed down</i> is used straight down.</td></tr>
-<tr><td>Starts at</td><td>Where the material begins. Automatic: at the top of the part when a Face operation comes before, else at the top of the stock. <i>Top of the part</i> does the same, but warns when stock is still above the part: that is always cut in steps as well, never in one go.</td></tr>
-<tr><td>Step down</td><td>Depth of one pass (not for Drill). Automatic is half the diameter, never more than the flute length; in metals a smaller value is proposed (see <a href="#cam-tools">Tools and cutting data</a>). The total depth is divided into equal steps.</td></tr>
+<tr><td>Starts at</td><td>(not for Chamfer and Engrave) Where the material begins. Automatic: at the top of the part when a Face operation comes before, else at the top of the stock. <i>Top of the part</i> does the same, but warns when stock is still above the part: that is always cut in steps as well, never in one go.</td></tr>
+<tr><td>Step down</td><td>Depth of one pass (not for Drill). Automatic is half the diameter, for a V-bit a quarter or less, never more than the flute length; in metals a smaller value is proposed (see <a href="#cam-tools">Tools and cutting data</a>). The total depth is divided into equal steps.</td></tr>
 </table></div>
 
 <h4 id="cam-solid">Cutting a sketch into the solid part</h4>
-<p>Normally the add-on never cuts into the part: what is to be milled has to be missing in the model. There is one exception. When the geometry is a <b>sketch</b> and you enter a <b>depth of your own</b>, the operation cuts exactly this, also where the part is solid: a sunk field for a label, a hole that is not in the model, a piece cut out of a plate.</p>
+<p>Normally the add-on never cuts into the part: what is to be milled has to be missing in the model. There are few exceptions. An <a href="#cam-engrave">engraving</a> and a <a href="#cam-chamfer">chamfer</a> on a sharp edge always cut into the solid part, only there and only as deep as their settings say. For the other operations: when the geometry is a <b>sketch</b> and you enter a <b>depth of your own</b>, the operation cuts exactly this, also where the part is solid: a sunk field for a label, a hole that is not in the model, a piece cut out of a plate.</p>
 <ul>
   <li><b>Pocket</b>: the area of the sketch contour, without the contours inside it, down to the depth. It may lie partly over a pocket the part has already. The contours inside stay as islands only with <i>All contours</i>: a single outer contour chosen in the menu is cleared completely, its islands are milled away. The menu and the status line say so.</li>
   <li><b>Drill</b>: a hole of the size of the drill at every circle and point. A smaller hole that is there already is opened. If that hole goes deeper than your depth, the warning says so: it is opened only down to the depth. If a small piece of the part stands under the drill beside its centre, the hole is refused and the message names the piece.</li>
@@ -1611,6 +1615,48 @@ feed (mm/min)   = speed · flutes · fz</code></pre>
 </ul>
 <p>GRBL has no drilling cycles (G81, G83), so the moves are written out one by one.</p>
 
+<h4 id="cam-chamfer"><svg width="20" height="20" viewBox="0 0 128 128" style="vertical-align:middle" stroke-width="5" stroke-linejoin="round" stroke-linecap="round"><rect width="128" height="128" fill="#1b2230"/><g fill="#2b3c55" stroke="#dfe6ee"><path d="M12 72H46L66 92V114H12Z"/><path d="M67 12h34v26H67Z"/></g><path d="M62 38h44v14L84 74 62 52Z" fill="#1b7fa5" stroke="#1cc6fb"/><path d="M46 72 66 92" stroke="#1cc6fb" stroke-width="8"/></svg> Chamfer</h4>
+<p>Bevels or deburrs the edges you see from above, with a V-bit or a chamfer mill. A new operation takes <b>all upper edges</b> of the part: outline, holes and pockets. They are drawn in orange. Or choose: click a flat face for the edges of this face, a hole for its rim, or use <i>Outline of the part</i> (the outside alone, without the holes and windows in it), <i>All holes</i>, <i>All of this size</i> (mark or click a hole first) and <i>From a sketch</i> (contours that run along an edge). Clicking the floor of a pocket takes the upper edge of the walls around it. What you pick replaces <i>All upper edges</i>. With an empty list nothing is cut: <i>Generate</i> asks you to pick something.</p>
+<div class="table-wrap"><table>
+<tr><th>Setting</th><th>Meaning</th></tr>
+<tr><td>Width</td><td>For an edge that is <b>sharp in the part</b>: how wide the chamfer gets, seen from above (0.5 mm). For deburring, 0.1 to 0.2 mm are enough. This cuts into the solid part, so the export asks. With a tool of 90° the chamfer is as high as it is wide; the line below says how high it gets and how deep the tip goes.</td></tr>
+<tr><td>Tip below it</td><td>The very tip of a cone hardly cuts, so it runs a little below the chamfer, beside the part. Automatic is 0.3 mm, less where a floor or the underside of the stock is close, or where the cone ends. The tip never goes below the stock.</td></tr>
+<tr><td>Direction</td><td>As for Profile</td></tr>
+</table></div>
+<ul>
+  <li><b>The part has the chamfer already</b> (drawn in the main window; a slope up to 12 mm high with an upright wall below it): its size and place are read from the part, and <i>Width</i> does not count. Chamfers of different size on one part are each cut to their own depth, also where they meet at a corner. The angle of the tool has to fit; the message names the right one and the place. To cut the other edges all the same, pick only those. No Profile or Pocket makes this slope, so put the chamfer after them.</li>
+  <li><b>What is left out</b>: stretches where a wall, a floor, an island or the other side of a narrow slot is in the way, edges that are rounded or sloping, also those of a side that slopes down to the bottom of the part and of a countersink (it has its bevel already), short notches that the chamfer of a pocket with sharp corners leaves beyond the corner, edges that lie under another place of the part, walls lower than the chamfer, slots and holes narrower than the tool is there, and places where the part or the wall is too thin, also above a hollow inside the part: at least 0.1 mm of it have to stay below the cone. If less than 0.3 mm stay, the chamfer is cut, but a warning names the thickness of the layer: it breaks easily. A wall never gets lower by it. A message says how many mm of the edges and names the first place. For a narrow slot or a small hole take a tool with a smaller tip, or enter a smaller <i>Tip below it</i>. A click on the message marks the place.</li>
+  <li><b>Corners</b>: the cone is round. In a sharp inner corner, and where an edge ends at a wall, the last 1 to 2 mm (more with a large tool) keep their edge or get a narrower chamfer; finish them by hand. No message names these short ends of sharp edges. Where a chamfer the part has already ends at a wall, as when only one edge of a pocket has one, the tool stops before the wall and a message says how many mm stay.</li>
+  <li><b>Upright sides</b>: the wall below the edge has to be upright, or the cone would cut into it. On a side that leans outwards by 1° (the draft of a moulded part) a chamfer of 0.2 mm still fits and one of 0.5 mm is left out; from 3° on there is none.</li>
+  <li><b>Order</b>: cut the Pocket or Profile beside an edge first when more material stands beside the edge than the cone is high. After a Profile with a thin cutter, the waste beside the slot can still touch a wide chamfer tool; the check says so. But a chamfer or an engraving <i>after a Profile without tabs</i> works on a loose part: put it before the Profile then.</li>
+  <li>An edge that exists only because of a CAM operation, as around a pocket cut from a sketch, cannot be chamfered: cut the pocket into the part in the main window.</li>
+  <li>The chamfer is only as wide as Z zero is right: 0.1 mm too deep makes a 45° chamfer 0.1 mm wider.</li>
+</ul>
+<div class="note">Clamps are not known to the program. The tool runs beside the edge: keep them farther from a chamfered edge than the diameter of the tool.</div>
+
+<h4 id="cam-engrave"><svg width="20" height="20" viewBox="0 0 128 128" style="vertical-align:middle" stroke-width="5" stroke-linejoin="round" stroke-linecap="round"><rect width="128" height="128" fill="#1b2230"/><path d="M16 108 42 44 68 108M26 86H58" fill="none" stroke="#dfe6ee" stroke-width="9"/><path d="M78 12h28v26H78Z" fill="#2b3c55" stroke="#dfe6ee"/><path d="M74 38h36v18L92 96 74 56Z" fill="#1b7fa5" stroke="#1cc6fb"/><path d="M80 110h32" stroke="#1cc6fb"/></svg> Engrave</h4>
+<p>Cuts the lines of a sketch, or its text, into the part. The sketch has to be parallel to the table. The engraving goes onto the level face the sketch lies on, else onto the top of the part; under <i>Engraved on</i> you can choose the top of the part or another height.</p>
+<ul>
+  <li><b>Along the lines</b>: the middle of the tool follows every line, arc and contour at the <i>Depth</i>, also <b>open</b> ones and ones that cross. The line below the settings says how wide the groove gets. Support geometry is not cut. An end mill can be used as well.</li>
+  <li><b>V-carve the areas</b>: for text and other closed contours, with a V-bit or an engraving cutter. The tool goes as deep as the letter is wide at each place, so both edges are sharp and the corners run to a point. <i>Largest depth</i> limits it; in wider places the material then stays in the middle, and a message says where. The deepest place stands in the status line after <i>Generate</i>.</li>
+</ul>
+<p>Under <i>From a sketch</i> a sketch with several contours has a menu. <b>Only the text</b> takes the letters and nothing else of the sketch, e.g. not the frame around them; <b>The whole text</b> or <b>All lines and contours</b> take everything. A single contour can be chosen too; in a V-carve it brings the contours directly inside it along, so an O keeps its middle. Only what you chose is filled: a contour that lies in the middle of the O is carved when you choose it as well, or all contours. A sketch with nothing but text is set to V-carve by itself, one with nothing but open lines to <i>along the lines</i>.</p>
+<p><b>A name in four steps</b></p>
+<ol class="steps">
+  <li>New Sketch on the top face of the part, tool <i>Text</i>: place it, choose font and size, accept the sketch.</li>
+  <li>Open CAM, import the part, click <i>Engrave</i>, then <i>From a sketch</i> and choose the sketch.</li>
+  <li><i>Generate</i>. Look at the deepest place in the status line and enter a <i>Largest depth</i> if it is too much for the part.</li>
+  <li>Play the job, then export.</li>
+</ol>
+<ul>
+  <li>Fonts with thin lines need a small tip, and small letters a slim one: a letter is not cut where it is narrower than the tip.</li>
+  <li>The surface has to be even. With a tool of 60°, 0.1 mm of height changes the width of a line by 0.12 mm. Plane it first (Face), or set <i>Above</i> to 0 when your material is as thick as the part. That also makes the engraving much faster: with stock above the part, every line is cut in more passes.</li>
+  <li>For letters on the floor of a pocket put the Pocket before the engraving. The tool then starts at the floor and not at the top of the stock.</li>
+  <li>Do not clear wide letters with a Pocket: it would cut the slanted walls away. A V-bit with a wider angle or a larger diameter reaches the middle.</li>
+  <li>At least 0.3 mm of the part stay below the groove. Where the part is too thin for the <i>Depth</i>, the message names the depth that is possible.</li>
+  <li>A sketch on the underside comes out <b>mirrored</b> when it is engraved from above; the export asks.</li>
+</ul>
+
 <h3 id="cam-checks">Checks</h3>
 <p>Before a file is written, the program is read again line by line, as the controller will read it, and compared with the toolpaths. Then the milling is simulated on the stock. <b>Errors</b> block the output until they are solved, <b>warnings</b> have to be confirmed. A click on a message shows the place.</p>
 <div class="table-wrap"><table>
@@ -1630,6 +1676,14 @@ feed (mm/min)   = speed · flutes · fz</code></pre>
 <tr><td>Deeper than the flutes, or than the tool sticks out</td><td>Use a longer tool, or correct its lengths in the library</td></tr>
 <tr><td>Feed or speed missing</td><td>Add cutting data for the material or enter values in the operation</td></tr>
 <tr><td>Toolpath missing, outdated or not possible</td><td>Generate again and read the message of the operation; switch an operation off that you do not need</td></tr>
+<tr><td>Not cut in one go: stock lies above a chamfer or an engraving</td><td>The cutting edges of the cone are shorter than the way down. Put a Face operation (or the Pocket, or the Profile that takes the material away) before it, or set <i>Above</i> to 0 when your material is as thick as the part.</td></tr>
+<tr><td>Goes through the part, or the part is too thin</td><td>The engraving or the chamfer would come out below, or into a hollow inside. Less depth, or a smaller Width. At least 0.3 mm of the part stay below an engraving.</td></tr>
+<tr><td>Leaves only so many mm of the part below it</td><td>A warning: the layer left below the chamfer or the engraving is thinner than 0.3 mm and breaks easily. Take a smaller Width or less depth.</td></tr>
+<tr><td>The cone of the tool is too small, or has another angle than the chamfer of the part</td><td>Take the tool the message names. When it is a high slope of the part you do not want to cut, pick only the edges you mean instead of all.</td></tr>
+<tr><td>The cutting edges are shorter than the engraving is deep</td><td>Less depth, or a tool with longer cutting edges</td></tr>
+<tr><td>There is nothing to chamfer</td><td>No upper edge of the part runs along what you picked. A pocket or an opening that exists only as an operation has no edges in the part: cut it in the project.</td></tr>
+<tr><td>The engraving lies beside the part, or no face of the part lies at its height</td><td>Move the sketch, or choose the height under <i>Engraved on</i></td></tr>
+<tr><td>The copy of the sketch does not know its open lines</td><td>The job comes from CAM 1.0. Press Update.</td></tr>
 <tr><td>Straight plunge with a tool that does not cut at the centre</td><td>Let it go down on a ramp or a helix, or use another tool</td></tr>
 </table></div>
 <div class="table-wrap"><table>
@@ -1650,7 +1704,16 @@ feed (mm/min)   = speed · flutes · fz</code></pre>
 <tr><td>A deep hole in one go</td><td>Set <i>Drilling</i> to <i>pull out fully</i></td></tr>
 <tr><td>No time for the spindle to run up</td><td>The profile of the machine has a spin-up of 0 s, and GRBL does not wait by itself</td></tr>
 <tr><td>Cuts below the stock</td><td>More than 0.5 mm into what lies under the stock. Is a sacrificial board there?</td></tr>
-<tr><td>Rest material</td><td>The tool does not reach every corner</td></tr>
+<tr><td>Rest material</td><td>The tool does not reach every corner. For a V-carve: the drawing is wider there than the tool, the thickness of the part or <i>Largest depth</i> allows, so the middle stays: untouched (the message says how many mm²), or as a ridge between the grooves, lower than the surface. The number of mm² does not contain the ridges.</td></tr>
+<tr><td>A number of mm of the edges or lines are left out</td><td>A chamfer or an engraving is not possible there: a wall, a floor or an island is in the way, a slot or a hole is narrower than the tool, the drawing hangs over a lower face, the edge is rounded or sloping or lies under another place of the part, the part is too thin, or there is no room for the tool to ramp in. The message gives the first place.</td></tr>
+<tr><td>Lines of a sketch lie on no closed contour</td><td>Pocket, Profile, Chamfer and V-carve leave them out. Close them in the sketch, or engrave them <i>along the lines</i>.</td></tr>
+<tr><td>Letters come out mirrored</td><td>The sketch is seen from behind in this setup, e.g. because the part was turned over. It is cut as it is seen: right for a stamp, wrong for a name. Turn the part, or draw the sketch on the face that is engraved.</td></tr>
+<tr><td>The sketch has a frame around its text</td><td>In a V-carve the area between frame and letters is cut and the letters stay. Choose <i>Only the text</i> to carve the letters.</td></tr>
+<tr><td>Chamfers take all of the top of a wall</td><td>Two chamfers, also of different operations, meet on a thin wall, and it gets lower. Take a smaller Width.</td></tr>
+<tr><td>Little is left below an engraving</td><td>Less than 0.3 mm of the part</td></tr>
+<tr><td>Part of the engraving lies beside the part, or above its surface</td><td>Nothing is cut there. Is the sketch in the right place, and the height right?</td></tr>
+<tr><td>The drawn outline is not reached, or the chamfer gets narrower</td><td>The letters get thinner there: the flat tip of the tool is wider than their strokes. A tool with a smaller tip reaches more, a wider angle or more depth does not help. When next to nothing would be engraved it is an error.</td></tr>
+<tr><td>An engraving cuts into the surface beside the engraved face that lies lower</td><td>The drawing hangs over the edge of its face, onto a rounded edge or a slope. A level face that lies lower is never cut: what comes too near to it is left out and named.</td></tr>
 <tr><td>One pass is deep for the material, a tool number is used twice</td><td>Hints of the add-on: set <i>Step down</i>, or give each tool its own number</td></tr>
 <tr><td>Part changed</td><td>The part was edited after it was imported: update it</td></tr>
 <tr><td>Work origin outside the stock</td><td>Possible, but is it meant?</td></tr>
@@ -1684,7 +1747,8 @@ feed (mm/min)   = speed · flutes · fz</code></pre>
   <li>The stock is a map of heights seen from the spindle, in cells of about 0.1 mm for a small part, 0.2 mm for 200 × 200 mm and 0.33 mm for 400 × 280 mm (finer for thin tools); the status line names the size. Along walls, up to about two cells, and never less than 0.22 mm, are not judged: a leftover skin or a cut into a wall as thin as that is green, and so is a hole or slot that nobody cut when it is less than about three to four cells wide. The <a href="#cam-checks">check</a> measures the walls themselves.</li>
   <li>Under an overhang, or in a hole across the spindle, nothing can be seen. The comparison marks such places.</li>
   <li>The point of a drill leaves its cone at the bottom of a blind hole. If the model has a flat bottom there, the cone is blue, and that is right.</li>
-  <li>On slanted surfaces, the values of the comparison are a little too low.</li>
+  <li>On slanted surfaces, the values of the comparison are a little too low. A chamfer or an engraving that is too deep is shown nevertheless.</li>
+  <li>A deburred edge of 0.1 mm is narrower than a cell of a larger part: you will hardly see it.</li>
   <li>Holder, collet, clamps and table are not there, and pieces that come loose stay where they are.</li>
 </ul>
 <div class="note">The playback replaces neither the check nor the dry run: it knows the stock and the zero point only as you entered them.</div>
@@ -1718,7 +1782,10 @@ feed (mm/min)   = speed · flutes · fz</code></pre>
 <h3 id="cam-limits">Limits of this version</h3>
 <ul>
   <li>Milling from one side at fixed heights (2.5-D). Slanted and freely curved surfaces are not machined; what they leave standing stays.</li>
-  <li>Flat end mills and drills only. There is no chamfering, engraving or thread milling.</li>
+  <li>Flat end mills, drills and V-bits only. There is no thread milling, and there are no ball-nose tools.</li>
+  <li>Chamfers are cut on level edges with an upright wall below them. Sloping and curved edges are left out and named.</li>
+  <li>An engraving goes onto flat faces only. In letters that are wider than the V-bit reaches, the middle is not cleared. There are no single-line fonts: along the lines, a text is engraved as the outline of its letters.</li>
+  <li>The shank of a V-bit counts as being as thick as its cutting diameter. If yours is thicker, no wall may stand beside a deep engraving.</li>
   <li>One setup for each job. What an earlier job has removed is not known to the next one.</li>
   <li>The stock is a box. Clamps, vices and the holder are not modelled; the holder is only covered by the stick-out length.</li>
   <li>The <a href="#cam-play">playback</a> shows the stock from above, in cells of about 0.1 mm for a small part and more for a large one.</li>
@@ -1773,7 +1840,7 @@ feed (mm/min)   = speed · flutes · fz</code></pre>
 <h2>File formats</h2>
 <table>
 <tr><th>Extension</th><th>Content</th></tr>
-<tr><td><code>.obj</code></td><td>SimpleCAD project: JSON with every explorer object, including sketch geometry and constraints. Solids are rebuilt on load. Embedded drawings, assemblies, simulation studies and CAM jobs are included. A project with a CAM job cannot be opened by SimpleCAD versions from before the CAM add-on. <i>(Not a Wavefront OBJ.)</i></td></tr>
+<tr><td><code>.obj</code></td><td>SimpleCAD project: JSON with every explorer object, including sketch geometry and constraints. Solids are rebuilt on load. Embedded drawings, assemblies, simulation studies and CAM jobs are included. A project with a CAM job cannot be opened by SimpleCAD versions from before the CAM add-on. CAM 1.0 opens jobs with chamfers or engravings without these operations and without the cone tools. <i>(Not a Wavefront OBJ.)</i></td></tr>
 <tr><td><code>.asby</code></td><td>Stand-alone assembly (with its motion studies)</td></tr>
 <tr><td><code>.thml</code></td><td>Simulation study, Thermal or Structural (add-on)</td></tr>
 <tr><td><code>.step</code> / <code>.stl</code></td><td>Import and export of 3-D geometry</td></tr>
@@ -1792,10 +1859,11 @@ feed (mm/min)   = speed · flutes · fz</code></pre>
 <h2>Developer notes</h2>
 <ul>
   <li>The application is a single module, <code>SimpleCAD.py</code>. Add-ons are loaded with <code>load_addon()</code> through importlib (e.g. <code>simplecad_simulation.py</code>, which loads <code>simplecad_structural.py</code> for Structural studies, and <code>simplecad_motion.py</code>, which attaches its Motion mode to the Assembly window through <code>attach(dialog)</code>).</li>
-  <li>The CAM add-on has four modules: <code>simplecad_cam_paths.py</code> (geometry of the part and toolpaths) and <code>simplecad_cam_gcode.py</code> (GRBL output, an interpreter that reads it back, stock simulation, checks) know nothing of each other or of any window; <code>simplecad_cam_sim.py</code> (playback, without a window as well) builds on the second one; <code>simplecad_cam.py</code> holds the job data, the library and the window. A toolpath is a list of plain moves in setup coordinates (the spindle is +Z), independent of the controller; only the output class knows the work origin, so another controller needs only another class. A toolpath that goes into the solid part because a sketch and a depth of the user say so carries that region in <code>allowed</code>, made from the sketch and never from the path; the checks take it out of the part for this one operation. What a contour leaves standing goes along as a narrow strip in <code>keeps</code>, for the check whether another operation cuts into it; <code>lines</code> has the way of the tool along contours that are cut on their line, where a cut into the part is a warning only. 2-D offsets and booleans use <code>manifold3d.CrossSection</code>.</li>
+  <li>The CAM add-on has five modules: <code>simplecad_cam_paths.py</code> (geometry of the part and toolpaths), with <code>simplecad_cam_cone.py</code> (toolpaths of cone tools, imported by the first one inside functions only, so <code>build.py</code> has to name it), and <code>simplecad_cam_gcode.py</code> (GRBL output, an interpreter that reads it back, stock simulation, checks) know nothing of each other or of any window; <code>simplecad_cam_sim.py</code> (playback, without a window as well) builds on the second one; <code>simplecad_cam.py</code> holds the job data, the library and the window. A toolpath is a list of plain moves in setup coordinates (the spindle is +Z), independent of the controller; only the output class knows the work origin, so another controller needs only another class. A toolpath that goes into the solid part because a sketch and a depth of the user say so carries that region in <code>allowed</code>, made from the sketch and never from the path; the checks take it out of the part for this one operation. For Chamfer and Engrave it also has a <code>top</code>: what stands higher over the region is part and must not be cut, and for a chamfer the checks cut the region down to a strip along the edge of the part themselves; for a V-carve they cut it down to the copy of the sketch in the job, and level faces that lie lower than the engraved one are never part of it. What a contour leaves standing goes along as a narrow strip in <code>keeps</code>, for the check whether another operation cuts into it; <code>lines</code> has the way of the tool along contours that are cut on their line, where a cut into the part is a warning only. 2-D offsets and booleans use <code>manifold3d.CrossSection</code>.</li>
   <li>Playback of a CAM job (<code>simplecad_cam_sim.py</code>): <code>Clock</code> gives every piece of the timeline its time, with the model of the run-time estimate; it costs some milliseconds and exists whenever all toolpaths are up to date. <code>Playback</code> adds the stock, a height map that is cut with the same strokes as in the simulation of the check. <code>seek(t)</code> goes to any time and returns the tiles of 32 × 32 cells that changed; the way there makes no difference, because the piece in progress is undone before the next step, and keyframes (at most 160 MB) keep jumps short. <code>comparison()</code> tells for every cell whether it fits the part; what should be gone beside the part comes from the contours in <code>keeps</code>, not from what the job has left. <code>Surface</code> makes the picture: equal cells of a tile are joined to rectangles, walls stand upright between cells of different height, light and colour are baked in, and only changed tiles are written into the one vertex buffer. The window prepares <code>Playback</code> in its worker when somebody wants to see the stock, and drops it with the next change of the job; nothing of it is saved.</li>
+  <li>Cone tools (<code>kind: "vbit"</code> with <code>tip_angle</code>, the full angle, and <code>tip_width</code>): z of a move is the height of the flat tip. A V-carve follows the centres of the largest circles that fit into the drawing, as deep as the cone needs to be as wide as the circle; its walls are right without any offset. The height map of the simulation is exact for a cone at the centre of each cell; walls are compared with discs of the cone below every level of the part. In files the cones stand in a list <code>cone_tools</code> of their own and never in <code>tools</code>, because CAM 1.0 would read an unknown kind as an end mill. A job without them is still written as version 1. The copy of a sketch has <code>chains</code> (lines on no closed contour, joined to runs) and <code>text_loops</code> (contours that are letters) with a signature of their own.</li>
   <li>A CAM job is an entry <code>{type: "cam", name, uid, cam_data}</code> and is saved under the key <code>cam</code>. The <code>uid</code> ties the open window to its entry across undo and renaming. The main window calls <code>job_new</code>, <code>job_from_data</code>, <code>job_to_data</code>, <code>job_state</code>, <code>state_key</code> and <code>open_window</code> of the add-on, and never looks into toolpaths, which are not saved. <code>cam_data</code> is replaced as a whole, because its text is cached for undo (<code>_project_state</code>). A component made from a mesh file has <code>file_coordinates: true</code> when it keeps the coordinates of the file; without the key it is centred, as in the Assembly. An operation has <code>moved</code> (the marks to be confirmed) and <code>confirmed</code> (how its geometry was when the user has seen it last); neither counts as a change of the job.</li>
-  <li>The tests <code>tests/test_cam_*.py</code> cover the CAM add-on: toolpaths, G-code and checks, the window, and the jobs in the project.</li>
+  <li>The tests <code>tests/test_cam_*.py</code> cover the CAM add-on: toolpaths, G-code and checks, the window, the jobs in the project, and the way from a text in a sketch to the G-code file. <code>text_contours</code> takes the outlines of letters from a very large font size and divides them to within 0.02 mm at the size of the text; texts that are stored in a project keep the outlines they were saved with.</li>
   <li><code>state["objects"]</code> is a flat list of entry dicts <code>{type, name, parent, visible, …}</code>. An extrusion's parent is its sketch. A sketch's parent is the extrusion it was drawn on, or <code>None</code>. Call <code>_rebuild_tree()</code> after every change.</li>
   <li>Tree items store <code>id(entry)</code> rather than the dict itself, because PyQt5 copies dicts through QVariant.</li>
   <li><code>Sketch.frame = (origin, u, v, w)</code>: the sketch axes in 3-D and the extrusion direction.</li>

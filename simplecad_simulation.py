@@ -2863,6 +2863,8 @@ def _saturation_pressure(t):
 EVAPORATION_HEAT = 2.45e6           # J/kg, water
 VAPOUR_LEWIS = 0.87                 # air: conductivity / (density · heat capacity · diffusivity of water vapour)
 VAPOUR_LIFT = 0.61                  # air gets lighter by this share per mass fraction of water vapour
+VAPOUR_FILM = 0.003                 # m: how far the vapour of a free surface reaches into the air above it
+                                    # (ρ·D over the film of a free surface, about 0.01 kg/m²s: e-fold)
 # Conduction: the evaporation of a liquid surface is that of the Lewis analogy with the coefficient
 # of a free plate of its size, times EVAPORATION_FREE at a surface of EVAPORATION_SIZE (area over
 # perimeter) and growing with the size by the power EVAPORATION_GROWTH, up to the plate value: the
@@ -5923,12 +5925,17 @@ def _dew_cover(air, enclosed, cells, roof, closed, h):
     "gap": m, their height, and "depth": m, the volume of the layer that is not above the
     surface over its rim (the length of the narrow way out: above a rim)}. The layer:
     the air between the level of the surface and the part, as far as it lies between two
-    faces.
+    faces. Where the layer opens to the air above the part of the same surface that is not
+    below the part (a lid with a hole, a plate over half of the surface), that air holds the
+    vapour of the surface below it: 1 at the surface, falling with VAPOUR_FILM above it; such
+    an open side counts in "rim" by what is missing to 1. (At 0 there, a lid with a hole of
+    12 mm lying on the rim of a cup in a housing read 81 °C where the Airflow solver reads
+    90 °C, and less with smaller cells, since the surface at 1 met the air at 0 beside it.)
     `cells`: (I, J, K) of the cells of the surface, `roof`: K of the first cell above each
     that is no air (−1: none), `closed`: whether the air above each is enclosed air."""
     sp, spla, ndi, _tree = _scipy()
     I, J, K = cells
-    _nx, ny, nz = air.shape
+    nx, ny, nz = air.shape
     label = np.where(closed, enclosed[I, J, np.minimum(K + 1, nz - 1)], 0)
     # the air beyond the part: of the same enclosed space?
     under = np.zeros(len(I), bool)
@@ -5964,53 +5971,73 @@ def _dew_cover(air, enclosed, cells, roof, closed, h):
     index[layer] = np.arange(n)
     index = np.pad(index, 1, constant_values=-1)
     beside = np.pad(inside_space & ~layer, 1, constant_values=False)
+    # the level of the surface in every column of it (−1: none) and the first cell above it
+    # that is no air, for the air above its part that is not below the part
+    surface = np.full((nx + 2, ny + 2), -1, np.int64)
+    surface[I + 1, J + 1] = K
+    ceiling = np.zeros((nx + 2, ny + 2), np.int64)
+    ceiling[I + 1, J + 1] = np.where(roof >= 0, roof, nz)
     # Laplace's equation on the cells of the layer, in units of the cell size: the faces
-    # between two cells, those to the air beside the layer (0 at the centre of that cell), and
-    # those on the surface (1 on the face)
-    diagonal, rows, columns = np.zeros(n), [], []
-    open_faces, side_faces, sides = np.zeros(n), 0, set()
+    # between two cells, those to the air beside the layer (its value at the centre of that
+    # cell), and those on the surface (1 on the face)
+    joined_faces, open_faces, held_open = np.zeros(n), np.zeros(n), np.zeros(n)
+    rows, columns = [], []
+    side_faces, sides = 0, set()
     for axis in range(3):
         for step in (-1, 1):
             shift = [0, 0, 0]
             shift[axis] = step
-            other = index[ri + 1 + shift[0], rj + 1 + shift[1], rk + 1 + shift[2]]
-            out = beside[ri + 1 + shift[0], rj + 1 + shift[1], rk + 1 + shift[2]]
+            at = (ri + 1 + shift[0], rj + 1 + shift[1], rk + 1 + shift[2])
+            other, out = index[at], beside[at]
             joined = np.nonzero(other >= 0)[0]
             rows.append(joined)
             columns.append(other[joined])
-            diagonal[joined] += 1.0
-            diagonal[out] += 1.0
+            joined_faces[joined] += 1.0
             open_faces += out
+            below = surface[at[0], at[1]]
+            own = out & (below >= 0) & (at[2] - 1 > below) & (at[2] - 1 < ceiling[at[0], at[1]])
+            held_open[own] += np.exp(-(at[2][own] - 1 - below[own] - 0.5) * h / VAPOUR_FILM)
             if axis < 2:
                 side_faces += int(out.sum())
                 sides.update(((ri[out] * ny + rj[out]) * 4 + 2 * axis + (step > 0)).tolist())
     source = index[I[under] + 1, J[under] + 1, K[under] + 2]
     source = source[source >= 0]
-    openings = int(open_faces.sum())
-    if not n or not openings or not len(source):
+    if not n or not open_faces.any() or not len(source):
         return None
     rows, columns = np.concatenate(rows), np.concatenate(columns)
-
-    def leaves(more, load):                # … with `more` on the diagonal: what leaves at the rim
-        matrix = sp.csc_matrix((np.concatenate([np.full(len(rows), -1.0), diagonal + more]),
-                                (np.concatenate([rows, np.arange(n)]), np.concatenate([columns, np.arange(n)]))),
-                               shape=(n, n))
-        return float((spla.spsolve(matrix, load) * open_faces).sum()) * h
-    # once from the surface through still air, and once from all the air above the surface,
-    # as if that air were mixed (held at 1 there)
+    between = sp.csr_matrix((np.ones(len(rows)), (rows, columns)), shape=(n, n))
     on_surface = np.bincount(source, minlength=n) * 2.0
-    mixed = np.zeros(n)
+
+    def settled(diagonal, load, free=None):       # the values of the cells (of the `free` ones)
+        matrix = sp.diags(diagonal) - between
+        if free is not None:
+            matrix, diagonal, load = matrix.tocsr()[free][:, free], diagonal[free], load[free]
+        if not len(load) or not load.any():
+            return np.zeros(len(load))
+        found, _info = spla.cg(matrix.tocsr(), load, rtol=1e-9, atol=0.0, maxiter=4000,
+                               M=spla.LinearOperator(matrix.shape, lambda v: v / diagonal, dtype=float))
+        return np.clip(found, 0.0, 1.0)
+    # once from the surface through still air, and once from all the air above the surface,
+    # as if that air were mixed (held at 1 there): what leaves the surface, or that air
+    values = settled(joined_faces + open_faces + on_surface, held_open + on_surface)
+    shape = float((on_surface * (1.0 - values)).sum()) * h
+    mixed = np.zeros(n, bool)
     for step in range(int((roof[under] - K[under] - 1).max())):
         chosen = roof[under] - K[under] - 1 > step
         cells_above = index[I[under][chosen] + 1, J[under][chosen] + 1, K[under][chosen] + 2 + step]
-        mixed[cells_above[cells_above >= 0]] = 1e9
-    rim = openings * h * h
+        mixed[cells_above[cells_above >= 0]] = True
+    beside_mixed = between @ mixed.astype(float)
+    values = settled(joined_faces + open_faces, held_open + beside_mixed, ~mixed)
+    passage = float((beside_mixed[~mixed] * (1.0 - values)).sum() + (open_faces - held_open)[mixed].sum()) * h
+    rim = float((open_faces - held_open).sum()) * h * h
+    if shape <= 0.0 or passage <= 0.0 or rim <= 0.0:
+        return None
     return {"under": under, "area": float(under.sum()) * h * h,
             "height": float((roof[under] - K[under] - 1).mean()) * h,
             "reach": float((highest - K[under]).mean()) * h,
-            "shape": leaves(on_surface, on_surface), "passage": leaves(mixed, mixed),
+            "shape": shape, "passage": passage,
             "rim": rim, "gap": h * (side_faces / len(sides) if sides else k_roof - k_low),
-            "depth": max(int((mixed == 0.0).sum()) * h ** 3 / rim, 0.5 * h)}
+            "depth": max(int((~mixed).sum()) * h ** 3 / rim, 0.5 * h)}
 
 
 def _dew_spaces(owner, air_index, tops, pit_cells, h, ndi):
@@ -7655,15 +7682,20 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
             # the open surfaces of liquids in these spaces (positions in `wet`)
             pits["wet"] = np.nonzero(inside[wet] >= 0)[0]
             pits["wet_of"] = inside[wet[pits["wet"]]]
-            if len(pits["wet"]):       # the longer side of the liquid's extent in each space
+            if len(pits["wet"]):       # the longer side of each liquid's extent in each space
+                # (of each liquid by itself: with the extent of all of them, an unheated
+                # liquid beside a warm one that gives no vapour halved what the rim holds
+                # back for the warm one: 0.8 K under a lid with a hole of 30 mm)
+                _, piece = np.unique(pits["wet_of"] * len(bodies) + face_body[wet[pits["wet"]]],
+                                     return_inverse=True)
                 spans = []
                 for c in (I, J):
                     at = c[face_element[wet[pits["wet"]]]]
-                    first = np.full(len(pits["area"]), np.iinfo(np.int64).max)
-                    last = np.full(len(pits["area"]), np.iinfo(np.int64).min)
-                    np.minimum.at(first, pits["wet_of"], at)
-                    np.maximum.at(last, pits["wet_of"], at)
-                    spans.append((last - first + 1)[pits["wet_of"]] * h)
+                    first = np.full(int(piece.max()) + 1, np.iinfo(np.int64).max)
+                    last = np.full(int(piece.max()) + 1, np.iinfo(np.int64).min)
+                    np.minimum.at(first, piece, at)
+                    np.maximum.at(last, piece, at)
+                    spans.append((last - first + 1)[piece] * h)
                 wet_span[pits["wet"]] = np.maximum(spans[0], spans[1])
             pits["vapour"] = np.ones(len(pits["area"]))        # of the evaporation: left by the space,
             pits["left"] = np.ones(len(pits["area"]))          # and by the space and a cover together
@@ -7878,7 +7910,10 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                 passage = still * cover["passage"] + carried
                 within = max(1.0 / (still * cover["shape"]) - 1.0 / (still * cover["passage"]), 0.0) / float(
                     _layer_nusselt(rise, max(cover["height"], h), mean_k[at]))
-                g_each[at] = film[at] * max(area[at] - cover["area"], 0.0) + 1.0 / (within + 1.0 / passage)
+                # (no more than the same cells give off without the part: with the part far
+                # above them, or narrow, the layer no longer holds anything back)
+                g_each[at] = film[at] * max(area[at] - cover["area"], 0.0) + min(
+                    1.0 / (within + 1.0 / passage), film[at] * min(cover["area"], area[at]))
             drives = area * np.maximum(e_each - e_above, 0.0)
             drives = drives if drives.sum() > 0.0 else area
             g_up = float((drives * film).sum() / drives.sum()) * dew["area"][mine]
@@ -8005,6 +8040,9 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                 own = np.maximum(np.maximum(face_t[plume_faces] - ambient, below), 1e-9)
                 draught = 1.0 - (1.0 - draught) * (below / own) ** PLUME_OWN
                 convection[plume_faces] /= 1.0 - draught * warmer / own
+            # (the open surfaces as far as they give vapour into the air above them, see
+            # dew_coefficients)
+            counts = np.ones(len(face_t)) if dew is None else dew["weight"]
             if gaps is not None and len(gaps["lower"]):
                 # the faces of a narrow horizontal gap: of their free-air convection the share
                 # stays by which the air in the gap is exchanged (see _gap_share); the rest of
@@ -8026,8 +8064,9 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                     # W/m²K of the wet faces for the vapour that diffuses to the open rim of
                     # the gap (see COVER_EDGE), the share of the air that the gap exchanges
                     # and how far the gap counts, per wet face
+                    # (the surfaces as far as they give vapour, see dew_coefficients)
                     soaked = face_evaporation[lower] > 0
-                    wet_area = np.bincount(region[soaked], weight[soaked], len(per_gap))
+                    wet_area = np.bincount(region[soaked], (weight * counts[lower])[soaked], len(per_gap))
                     way = COVER_EDGE + 0.5 * (np.sqrt(gaps["area"]) - np.sqrt(np.minimum(wet_area, gaps["area"])))
                     diffusion = AIR_CONDUCTIVITY / VAPOUR_LEWIS * gaps["rim"] / (way * np.maximum(wet_area, 1e-30))
                     values = np.zeros((3, len(face_t)))
@@ -8119,7 +8158,6 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
             extra = np.zeros(len(face_t))
             extra[wet] = face_evaporation[wet] * _evaporation_h(face_t[wet], ambient, h_air, 1.0) * \
                 (face_t[wet] > ambient)
-            counts = np.ones(len(face_t)) if dew is None else dew["weight"]
             extra[wet] *= counts[wet]
             if pits is not None and len(pits["wet"]):
                 # a surface below the rim of its container. No more vapour leaves than the air
@@ -10190,22 +10228,25 @@ def _airflow_liquid_results(T, owner, solid, bodies, bath_bodies, regions, regio
         """The vapour of the open surface of a liquid, for its line."""
         mine = [item for item in evaporation if item.get("owner") == key]
         condensed = sum(item.get("condensed", 0.0) for item in mine)
-        # (a liquid under two air spaces can give vapour off in one and take that of a warmer
-        # liquid in the other)
-        taken = sum(item.get("given", max(evap, 0.0)) for item in mine) - evap if mine else 0.0
+        # a liquid under two air spaces can give vapour off in one and take that of a warmer
+        # liquid in the other: its line then gives both, whatever is left of the two (also
+        # where they cancel, and where the liquid is closed in the space it gives into)
+        given = sum(item.get("given", 0.0) for item in mine) if mine else max(evap, 0.0)
+        taken = given - evap
+        if given > VAPOUR_NAMED and taken > VAPOUR_NAMED:
+            net = f"evaporation {evap:.4g} W" if evap > VAPOUR_NAMED else \
+                f"condensation {-evap:.4g} W" if evap < -VAPOUR_NAMED else "evaporation 0 W"
+            return f"{net} ({given:.4g} W given off, " + \
+                (f"of which {condensed:.4g} W condense on the parts around the air above it, "
+                 if condensed > VAPOUR_NAMED else "") + \
+                f"less {taken:.4g} W of the vapour of a warmer liquid that it takes)"
         if any(item["closed"] for item in mine) and abs(evap) < VAPOUR_NAMED:
             # (with fields that were put in by hand the vapour is not solved)
             return "evaporation 0 W (none: no vapour leaves a closed container" + \
                 (", and nothing in it is cold enough for the vapour to condense on it)"
                  if any(item["rate"] is not None for item in mine) else ")")
         if evap < -VAPOUR_NAMED:
-            return f"condensation {-evap:.4g} W (vapour of a warmer liquid" + \
-                (f"; of its own vapour {condensed:.4g} W condense on the parts around the air above it)"
-                 if condensed > VAPOUR_NAMED else ")")
-        if evap > VAPOUR_NAMED and taken > VAPOUR_NAMED and condensed > VAPOUR_NAMED:
-            return f"evaporation {evap:.4g} W ({evap + taken:.4g} W given off, of which {condensed:.4g} W " \
-                f"condense on the parts around the air above it, less {taken:.4g} W of the vapour of a " \
-                "warmer liquid that it takes)"
+            return f"condensation {-evap:.4g} W (vapour of a warmer liquid)"
         return f"evaporation {max(evap, 0.0):.4g} W" + \
             (f" (of which {condensed:.4g} W condense on the parts around the air above it)"
              if condensed > VAPOUR_NAMED else

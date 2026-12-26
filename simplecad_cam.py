@@ -11,12 +11,13 @@ upright. There you
 * add operations: Face, Profile (with holding tabs), Pocket (with islands) and Drill, on faces,
   holes and sketches,
 * choose tools and the machine from a library of your own (a job keeps a copy of what it uses),
-* calculate the toolpaths, look at them move by move, and
+* calculate the toolpaths, look at them move by move, play the job and watch the stock being cut, and
 * export G-code for GRBL. The output is interpreted again and checked: rapid moves through the
   stock, gouges, the travel of the machine … Errors block the export, warnings need a yes.
 
-The toolpaths come from simplecad_cam_paths.py, G-code and checks from simplecad_cam_gcode.py.
-Toolpaths are never saved: a job is calculated again after it was opened.
+The toolpaths come from simplecad_cam_paths.py, G-code and checks from simplecad_cam_gcode.py, the
+stock at any time of the job from simplecad_cam_sim.py. Toolpaths are never saved: a job is calculated
+again after it was opened.
 
 Units: mm, mm/min, rpm, everywhere.
 """
@@ -35,11 +36,11 @@ import numpy as np
 from OpenGL import GL as gl
 from PyQt5.QtWidgets import (
     QApplication, QDialog, QWidget, QToolBar, QAction, QLabel, QDoubleSpinBox, QTreeWidgetItem,
-    QFileDialog, QVBoxLayout, QHBoxLayout, QGridLayout, QMessageBox, QPushButton, QFrame, QMenu,
+    QFileDialog, QVBoxLayout, QHBoxLayout, QGridLayout, QMessageBox, QPushButton, QFrame, QMenu, QAbstractButton,
     QMenuBar, QShortcut, QPlainTextEdit, QToolButton, QCheckBox, QSizePolicy, QSplitter, QComboBox,
     QProgressBar, QAbstractItemView, QScrollArea, QListWidget, QListWidgetItem, QDialogButtonBox,
     QStackedWidget, QTabWidget, QTextEdit, QLineEdit, QSlider, QAbstractSpinBox, QTableWidget,
-    QTableWidgetItem, QHeaderView)
+    QTableWidgetItem, QHeaderView, QActionGroup, QStyle, QStyleOptionSlider)
 from PyQt5.QtCore import Qt, QObject, QThread, pyqtSignal, QSize, QPoint, QPointF, QRectF, QEvent, QTimer
 from PyQt5.QtGui import (QIcon, QKeySequence, QFont, QCursor, QColor, QPainter, QPen, QPixmap,
                          QPolygonF, QBrush, QTextCursor, QTextFormat, QPainterPath)
@@ -47,6 +48,7 @@ from PyQt5.QtGui import (QIcon, QKeySequence, QFont, QCursor, QColor, QPainter, 
 import SimpleCAD as cad        # the running application (SimpleCAD.load_addon registers it)
 import simplecad_cam_paths as paths
 import simplecad_cam_gcode as gcode
+import simplecad_cam_sim as sim
 
 ADDON_TITLE = "CAM"
 ADDON_VERSION = "1.0"          # add-on release, shown in SimpleCAD's Help → About
@@ -1406,6 +1408,25 @@ def calculate(job, results=None, geometry=None, geometry_key=None, stage="paths"
             "issues": issues}
 
 
+def prepare_playback(job, play=None, toolpaths=(), geometry=None, timeline=None, programs=(), compare=False,
+                     progress=None, cancelled=None):
+    """Work of the worker thread: the stock at any time of the job, `play` if it is there already. toolpaths: those
+    of the timeline. compare: also what the comparison with the part needs. {"play", "geometry", "line_maps"}"""
+    tell = progress if progress is not None else lambda percent, text: None
+    end = 75 if compare else 100
+    if play is None:
+        if geometry is None:
+            tell(0, "Preparing the part...")
+            geometry = paths.PartGeometry(job)
+        play = sim.Playback(job, toolpaths, geometry, timeline, cancelled=cancelled,
+                            progress=lambda percent, text: tell(int(percent*end/100), text + "..."))
+    if compare:
+        play.prepare_comparison(lambda percent, text: tell(end + int(percent*(100 - end)/100), text + "..."), cancelled)
+    places = {toolpath["op"]: place for place, toolpath in enumerate(toolpaths)}
+    return {"play": play, "geometry": geometry,
+            "line_maps": {index: line_pieces(program, timeline, places) for index, program in enumerate(programs)}}
+
+
 def _failed_toolpath(job, op, text):
     return {"op": op["uid"], "name": op["name"], "kind": op["kind"], "tool": job_tool(job, op["tool"]),
             "speed": 0.0, "coolant": False, "feeds": {}, "start": (0.0, 0.0, 0.0), "moves": [],
@@ -1512,17 +1533,53 @@ def build_timeline(toolpaths, clearance, chord=0.02):
 def line_pieces(program, timeline, places):
     """{line number (from 1): timeline piece that ends the move of this line} of one program;
     `places`: operation uid -> number of its toolpath in the timeline. The post tells for every
-    line which move it belongs to."""
-    last = {}
+    line which move it belongs to; the way to an operation (up, across, down) has the mark of its
+    first move. Lines without a move of their own, as M3, have the piece before them, -1: none."""
+    first, last = {}, {}
     for piece, key in enumerate(zip(timeline["ops"].tolist(), timeline["moves"].tolist())):
+        first.setdefault(key, piece)
         last[key] = piece
-    out = {}
-    for number, mark in enumerate(program.get("lines") or (), 1):
-        if mark is None or not 0 <= mark[0] < len(program["toolpaths"]):
-            continue
-        piece = last.get((places.get(program["toolpaths"][mark[0]]["op"]), mark[1]))
-        if piece is not None:
-            out[number] = piece
+    points, moves = timeline["points"], timeline["moves"]
+    def upright(piece):                            # up or down, not across
+        return bool((np.abs(points[piece, :2] - points[piece + 1, :2]) < 1e-9).all())
+    marks, texts = program.get("lines") or (), program.get("text", "").split("\n")
+    out, ways, end = {}, {}, None                  # ways: the lines before the first move of an operation is done
+    for number, mark in enumerate(marks, 1):
+        if mark is None:                           # the way up at the end; the one at the start has no piece
+            if end is not None and texts[number - 1].startswith("G0") and end + 1 < len(moves) and \
+                    moves[end + 1] < 0 and upright(end + 1):
+                out[number] = end + 1
+        elif 0 <= mark[0] < len(program["toolpaths"]):
+            place = places.get(program["toolpaths"][mark[0]]["op"])
+            piece = last.get((place, mark[1]))
+            if piece is None:
+                continue
+            out[number] = end = piece
+            if mark[1] == 0:
+                ways.setdefault((mark[0], place), []).append(number)
+    for (index, place), numbers in ways.items():
+        ahead = first[(place, 0)]                  # the pieces of the way, in their order
+        begin = ahead
+        while begin > 0 and moves[begin - 1] < 0:
+            begin -= 1
+        if index == 0 and ahead - begin > 1 and upright(begin):    # up: that was the program before
+            begin += 1
+        lines = [texts[number - 1] for number in numbers]
+        rapid = [k for k, text in enumerate(lines) if text.startswith("G0")]
+        own = {k for k, text in enumerate(lines) if text[:2] in ("G1", "G2", "G3")}
+        if rapid and program["toolpaths"][index]["moves"][0][0] == "rapid":
+            own.add(rapid.pop())
+        paused = max((k for k, text in enumerate(lines) if text == "M0"), default=-1)
+        for k, (number, text) in enumerate(zip(numbers, lines)):
+            if k in own:
+                continue
+            if k in rapid and begin < ahead:
+                across = "X" in text or "Y" in text
+                if across and k > paused:          # (before the pause: to the place of the tool change)
+                    begin = next((piece + 1 for piece in range(begin, ahead) if not upright(piece)), begin)
+                elif not across and upright(begin):
+                    begin += 1
+            out[number] = begin - 1
     return out
 
 
@@ -1567,22 +1624,27 @@ def write_programs(files, texts, written=None):
         raise
 
 
-def format_time(seconds):
+def format_time(seconds, of=None):
+    """"3:12 min"; of: with the time of the whole, "3:12 / 22:22 min"."""
     seconds = int(round(max(0.0, seconds)))
     hours, rest = divmod(seconds, 3600)
+    if of is not None:
+        whole = format_time(of)
+        return (f"{hours}:{rest // 60:02d}:{rest % 60:02d}" if whole.endswith("h") else
+                f"{seconds // 60}:{seconds % 60:02d}") + " / " + whole
     return f"{hours}:{rest // 60:02d}:{rest % 60:02d} h" if hours else f"{rest // 60}:{rest % 60:02d} min"
 
 
 # ── background worker ─────────────────────────────────────────────────────────
 class CamWorker(QThread):
-    """Runs calculate() on a snapshot of the job; the window is locked meanwhile."""
+    """Runs calculate(), or prepare_playback(), on a snapshot of the job; the window is locked meanwhile."""
     progressed = pyqtSignal(int, str)
     succeeded = pyqtSignal(object)
     failed = pyqtSignal(str)            # "" = cancelled
 
-    def __init__(self, state, options, parent=None):
+    def __init__(self, state, options, parent=None, work=calculate):
         super().__init__(parent)
-        self.state, self.options = state, options
+        self.state, self.options, self.work = state, options, work
         self._cancel, self._last_emit = False, 0.0
 
     def cancel(self):
@@ -1596,7 +1658,7 @@ class CamWorker(QThread):
 
     def run(self):
         try:
-            result = calculate(self.state, progress=self._progress, cancelled=lambda: self._cancel,
+            result = self.work(self.state, progress=self._progress, cancelled=lambda: self._cancel,
                                **self.options)
         except Exception as ex:          # report, never crash the application
             if self._cancel or isinstance(ex, CANCELLED):
@@ -1613,7 +1675,7 @@ class CamWorker(QThread):
 # ── 3-D view ──────────────────────────────────────────────────────────────────
 class CamView3D(cad.AssemblyView3D):
     """The part in setup coordinates with the stock, the work origin, picked geometry, the
-    toolpaths and the tool at the chosen move."""
+    toolpaths and the tool at the chosen move; or instead of the part the stock as it is then."""
     scenePicked = pyqtSignal(object)     # {"entry", "face", "point", "origin", "direction"}
     itemPicked = pyqtSignal(object)      # measure item (corner / edge / surface)
     escapePressed = pyqtSignal()
@@ -1627,6 +1689,10 @@ class CamView3D(cad.AssemblyView3D):
         self.work_origin = None          # point
         self.labels = []                 # [(point, text, rgb)]
         self.path_shown = None           # number of timeline pieces drawn (None = all)
+        self.path_end = None             # (point, point, rgb) of the piece the tool is in
+        self.cut_stock = None            # sim.Surface while the stock being cut is shown
+        self.hide_part = self.hide_paths = True      # meanwhile
+        self._cut_vbo, self._cut_room = None, 0
         self.tool_marker = None          # (tip point, tool)
         self.tool_inside = False         # it cuts into the solid part: seen through it
         self.issue_point = None
@@ -1688,10 +1754,50 @@ class CamView3D(cad.AssemblyView3D):
         gl.glDisableClientState(gl.GL_COLOR_ARRAY); gl.glDisableClientState(gl.GL_VERTEX_ARRAY)
         gl.glBindBuffer(gl.GL_ARRAY_BUFFER, 0)
 
+    # -- the stock while it is cut: one buffer of quads, light and colour in the corners --
+    def set_cut_stock(self, surface):
+        """sim.Surface, or None: it is not shown and its buffer is freed (by paintGL)."""
+        if surface is not self.cut_stock and self._cut_vbo is not None:
+            self._pending_buffer_deletes.append(self._cut_vbo)
+            self._cut_vbo = None
+        self.cut_stock = surface
+        self.update()
+
+    def part_hidden(self):
+        return self.cut_stock is not None and self.hide_part
+
+    def _draw_cut_stock(self):
+        surface, target = self.cut_stock, gl.GL_ARRAY_BUFFER
+        new, data = surface.changes(), surface.data
+        size = data[:1].nbytes
+        if self._cut_vbo is None:
+            self._cut_vbo, new = int(gl.glGenBuffers(1)), None
+        gl.glBindBuffer(target, self._cut_vbo)
+        if new is None or self._cut_room != len(data):
+            gl.glBufferData(target, data.nbytes, data.view(np.uint8), gl.GL_DYNAMIC_DRAW)
+            self._cut_room = len(data)
+        else:
+            for first, end in new:                 # only the tiles that have changed
+                gl.glBufferSubData(target, first * size, (end - first) * size, data[first:end].view(np.uint8))
+        gl.glPushAttrib(gl.GL_ENABLE_BIT | gl.GL_CURRENT_BIT | gl.GL_POLYGON_BIT)
+        gl.glDisable(gl.GL_LIGHTING); gl.glDisable(gl.GL_BLEND)
+        gl.glEnable(gl.GL_CULL_FACE)               # the back of a wall would show as dots along its edge
+        gl.glEnable(gl.GL_POLYGON_OFFSET_FILL); gl.glPolygonOffset(1.0, 1.0)      # (faces of the part win)
+        gl.glEnableClientState(gl.GL_VERTEX_ARRAY); gl.glEnableClientState(gl.GL_COLOR_ARRAY)
+        gl.glVertexPointer(3, gl.GL_FLOAT, sim.VERTEX.itemsize, ctypes.c_void_p(0))
+        gl.glColorPointer(4, gl.GL_UNSIGNED_BYTE, sim.VERTEX.itemsize, ctypes.c_void_p(12))
+        gl.glDrawArrays(gl.GL_QUADS, 0, 4 * surface.size)
+        gl.glDisableClientState(gl.GL_COLOR_ARRAY); gl.glDisableClientState(gl.GL_VERTEX_ARRAY)
+        gl.glPopAttrib()
+        gl.glBindBuffer(target, 0)
+
     # -- drawing: after the solids, before the highlight of the point picker --
     def _draw_solids(self):
-        super()._draw_solids()
+        if not self.part_hidden():
+            super()._draw_solids()
         try:
+            if self.cut_stock is not None:
+                self._draw_cut_stock()
             self._draw_cam()
         except Exception as ex:                    # never break the view
             cad._dbg(f"CAM overlay failed: {ex}")
@@ -1705,7 +1811,8 @@ class CamView3D(cad.AssemblyView3D):
         try:
             gl.glDisable(gl.GL_LIGHTING); gl.glDisable(gl.GL_CULL_FACE)
             gl.glEnable(gl.GL_BLEND); gl.glBlendFunc(gl.GL_SRC_ALPHA, gl.GL_ONE_MINUS_SRC_ALPHA)
-            self._draw_faces()
+            if not self.part_hidden():
+                self._draw_faces()
             # pulled 0.05 % towards the eye: same pixels, wins over a face at the same height
             gl.glMatrixMode(gl.GL_MODELVIEW); gl.glPushMatrix()
             world = gl.glGetDoublev(gl.GL_MODELVIEW_MATRIX)
@@ -1713,8 +1820,14 @@ class CamView3D(cad.AssemblyView3D):
             gl.glDisable(gl.GL_LINE_SMOOTH)        # smooth short lines show a gap at every joint
             try:
                 # (what lies in the part first: the lines in front of it cover it)
-                for layer in sorted(self._layers.values(), key=lambda layer: not layer["inside"]):
-                    self._draw_layer(layer)
+                for name, layer in sorted(self._layers.items(), key=lambda item: not item[1]["inside"]):
+                    if self.cut_stock is None or not (self.part_hidden() if name == "picked" else
+                                                      self.hide_paths or layer["inside"]):
+                        self._draw_layer(layer)
+                if self.path_end is not None and not (self.cut_stock is not None and self.hide_paths):
+                    start, end, color = self.path_end
+                    gl.glColor3f(*color); gl.glLineWidth(2.0)
+                    gl.glBegin(gl.GL_LINES); gl.glVertex3f(*start); gl.glVertex3f(*end); gl.glEnd()
             finally:
                 gl.glPopMatrix()                   # an exception must not leave the stack unbalanced
             gl.glEnable(gl.GL_LINE_SMOOTH)
@@ -1725,7 +1838,8 @@ class CamView3D(cad.AssemblyView3D):
                     gl.glDepthFunc(gl.GL_LESS); gl.glDepthMask(gl.GL_TRUE)
                 self._draw_tool(*self.tool_marker)
             if self.stock is not None:
-                self._draw_stock(*self.stock)      # translucent: last of the depth-tested things
+                # translucent: last of the depth-tested things; only its edges around the stock being cut
+                self._draw_stock(*self.stock, self.cut_stock is None)
             gl.glDisable(gl.GL_DEPTH_TEST)         # from here always on top
             if self.work_origin is not None:
                 self._draw_work_origin(np.asarray(self.work_origin, float))
@@ -1754,7 +1868,7 @@ class CamView3D(cad.AssemblyView3D):
         gl.glDisable(gl.GL_POLYGON_OFFSET_FILL)
         gl.glDepthMask(gl.GL_TRUE)
 
-    def _draw_stock(self, low, high):
+    def _draw_stock(self, low, high, sides=True):
         x0, y0, z0 = (float(v) for v in low); x1, y1, z1 = (float(v) for v in high)
         P = [(x0, y0, z0), (x1, y0, z0), (x1, y1, z0), (x0, y1, z0),
              (x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1)]
@@ -1762,7 +1876,7 @@ class CamView3D(cad.AssemblyView3D):
         gl.glEnable(gl.GL_POLYGON_OFFSET_FILL); gl.glPolygonOffset(1.0, 1.0)  # part faces win
         gl.glColor4f(0.95, 0.75, 0.35, 0.10)
         gl.glBegin(gl.GL_QUADS)
-        for quad in ((0, 3, 2, 1), (4, 5, 6, 7), (0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7)):
+        for quad in ((0, 3, 2, 1), (4, 5, 6, 7), (0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7)) * sides:
             for i in quad:
                 gl.glVertex3f(*P[i])
         gl.glEnd()
@@ -1842,7 +1956,8 @@ class CamView3D(cad.AssemblyView3D):
             if hit is not None:
                 self.scenePicked.emit(hit)
             return
-        super()._click_select3d(pos, ctrl, shift)
+        if not self.part_hidden():
+            super()._click_select3d(pos, ctrl, shift)
 
     def _measure_click(self, pos):                 # same, in "items" mode
         item = self._measure_pick(pos)
@@ -1895,13 +2010,17 @@ def _icon(name):
     return _drawn_icon(name)
 
 
+_BAR_ICONS = ("start", "back", "play", "pause", "forward", "end")      # of the playback, without a ground
+
+
 def _drawn_icon(name):
     """Icons the icons folder has no picture for, in its style: light lines, cyan accents."""
     pixmap = QPixmap(128, 128)
-    pixmap.fill(QColor("#1b2230"))
+    pixmap.fill(Qt.transparent if name in _BAR_ICONS else QColor("#1b2230"))
     painter = QPainter(pixmap)
     painter.setRenderHint(QPainter.Antialiasing)
     light, cyan = QPen(QColor("#dfe6ee"), 5), QPen(QColor("#1cc6fb"), 5)
+    white = QBrush(QColor("#dfe6ee"))
     for pen in (light, cyan):
         pen.setJoinStyle(Qt.RoundJoin); pen.setCapStyle(Qt.RoundCap)
     fill, blue = QBrush(QColor("#2b3c55")), QBrush(QColor("#1b7fa5"))
@@ -1949,6 +2068,29 @@ def _drawn_icon(name):
         painter.drawEllipse(QPointF(92, 90), 26, 26)
         painter.setPen(Qt.NoPen); painter.setBrush(QBrush(QColor("#1b2230")))
         polygon((84, 76), (84, 104), (107, 90))
+    elif name in _BAR_ICONS:
+        if name in ("forward", "end"):
+            painter.translate(128, 0); painter.scale(-1, 1)        # as "back" and "start", to the other side
+        painter.setPen(Qt.NoPen); painter.setBrush(white)
+        if name == "play":
+            polygon((36, 20), (36, 108), (108, 64))
+        elif name == "pause":
+            painter.drawRect(QRectF(32, 24, 22, 80)); painter.drawRect(QRectF(74, 24, 22, 80))
+        elif name in ("back", "forward"):
+            polygon((62, 28), (62, 100), (12, 64)); polygon((114, 28), (114, 100), (64, 64))
+        else:
+            painter.drawRect(QRectF(20, 28, 12, 72)); polygon((102, 28), (102, 100), (36, 64))
+    elif name == "cut_stock":
+        painter.setPen(light); painter.setBrush(fill)
+        polygon((14, 70), (40, 70), (40, 92), (70, 92), (70, 70), (114, 70), (114, 114), (14, 114))
+        painter.setPen(cyan)
+        painter.drawLine(40, 70, 40, 92); painter.drawLine(40, 92, 70, 92)
+        painter.setBrush(blue)
+        painter.drawRect(QRectF(46, 40, 24, 50))
+        painter.setPen(light); painter.setBrush(fill)
+        painter.drawRect(QRectF(50, 14, 16, 26))
+        painter.setPen(cyan); painter.setBrush(QBrush(QColor("#1cc6fb")))
+        polygon((86, 22), (86, 54), (110, 38))
     elif name == "tools":
         painter.setPen(light); painter.setBrush(fill)
         painter.drawRect(QRectF(26, 14, 24, 40)); painter.drawRect(QRectF(78, 14, 24, 40))
@@ -2512,7 +2654,70 @@ PICK_COLOR = (1.0, 0.62, 0.15)
 PART_COLOR = (0.46, 0.50, 0.57)          # the parts' own colours are mixed with this grey
 OPERATION_ICONS = {"face": "face", "profile": "profile", "pocket": "machine.png", "drill": "drilling.png"}
 AUTO_PROGRAM_PIECES = 60000              # up to here the G-code follows the origin at once
+# the playback
+PICK_HINTS = {"faces": "Click faces and the walls of holes; a second click takes one out, Esc ends",
+              "origin": "Click a corner, the middle of an edge or a hole rim; Esc ends"}
+SPEEDS = (1, 2, 5, 10, 20, 50, 100, 200)
+RAPID_CUT_COLOR = (0.92, 0.10, 0.10)     # a rapid move through material, whatever else the colours tell
+MATERIAL_COLORS = ((0.58, 0.56, 0.52), RAPID_CUT_COLOR, (0.78, 0.80, 0.84))
+# stock beside the part, fits, tab, allowed cut, overhang
+COMPARED_COLORS = ((0.62, 0.64, 0.68), (0.46, 0.80, 0.50), (0.90, 0.78, 0.46), (0.25, 0.72, 0.70), (0.74, 0.76, 0.40))
+MORE_COLORS = ((0.72, 0.89, 1.00), (0.50, 0.75, 0.98), (0.31, 0.58, 0.93), (0.20, 0.42, 0.84), (0.13, 0.27, 0.66))
+LESS_COLORS = ((1.00, 0.74, 0.95), (0.93, 0.42, 0.82), (0.72, 0.08, 0.60))
+STOCK_COLORS = (("Material", sim.MATERIAL, "What has been cut is lighter than the raw stock"),
+                ("Operation", sim.OPERATION, "The colour of the operation that has cut a place last"),
+                ("Compared with the part", sim.COMPARED, "What is too high, fits, or was cut too deep"))
 _AUTO = "automatic"
+
+
+class TimeSlider(QSlider):
+    """A click beside the handle goes there, and can go on as a drag; the usual slider only turns a page."""
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            option = QStyleOptionSlider()
+            self.initStyleOption(option)
+            groove, handle = (self.style().subControlRect(QStyle.CC_Slider, option, part, self)
+                              for part in (QStyle.SC_SliderGroove, QStyle.SC_SliderHandle))
+            if not handle.contains(e.pos()):
+                self.setValue(QStyle.sliderValueFromPosition(
+                    self.minimum(), self.maximum(), e.x() - groove.x() - handle.width() // 2,
+                    groove.width() - handle.width(), option.upsideDown))
+        super().mousePressEvent(e)
+
+
+class StockLegend(QWidget):
+    """What the colours of the stock mean, beside the 3-D view."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedWidth(156)
+        self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
+        self.rows = []
+        self.hide()
+
+    def set_rows(self, rows):
+        """[(rgb, text)], (None, text): a title"""
+        self.rows = list(rows)
+        self.setVisible(bool(rows))
+        self.update()
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor("#1c1c21"))
+        font, y = QFont(self.font()), 8
+        for color, text in self.rows:
+            font.setBold(color is None)
+            painter.setFont(font)
+            y += 6 if color is None and y > 8 else 0
+            left = 8 if color is None else 30
+            if color is not None:
+                painter.fillRect(QRectF(10, y + 3, 14, 12), QColor.fromRgbF(*color))
+            painter.setPen(QColor("#e2e5e9"))
+            space = QRectF(left, y, self.width() - left - 4, 200)
+            flags = int(Qt.AlignLeft | Qt.AlignTop | Qt.TextWordWrap)
+            painter.drawText(space, flags, text)
+            y += max(18, int(painter.boundingRect(space, flags, text).height()) + 3)
 
 
 def _outline(loop):
@@ -2541,6 +2746,10 @@ class CamDialog(QDialog):
         self._history, self._history_index = [], -1
         self._worker, self._after, self._running_key = None, "", None
         self._geometry = self._geometry_key = None
+        # playback: sim.Playback with its picture, what they were made of, whether the user wants to see the stock
+        self._play = self._surface = self._play_key = None
+        self._want_stock, self._playing, self._played_at, self._code_at = True, False, 0.0, 0.0
+        self._setting = False                   # the "Show the stock" button is set, not clicked
         self._forget_results()
         self.setWindowIcon(_icon("cam.png"))
         self.setWindowFlags(Qt.Window | Qt.WindowMinimizeButtonHint | Qt.WindowMaximizeButtonHint |
@@ -2554,8 +2763,13 @@ class CamDialog(QDialog):
         self._program_timer.setSingleShot(True)
         self._program_timer.setInterval(250)
         self._program_timer.timeout.connect(self._rebuild_programs)
+        self._play_timer = QTimer(self)
+        self._play_timer.setSingleShot(True)
+        self._play_timer.setTimerType(Qt.PreciseTimer)
+        self._play_timer.timeout.connect(self._play_step)
         self._refresh_all()
         self.view.fit_all()
+        self.view.setFocus()                    # Space plays from the beginning
         self._ready = True
         self._reset_history()
         self._update_title()
@@ -2569,8 +2783,9 @@ class CamDialog(QDialog):
         self._op_times, self._time = {}, 0.0
         self._programs, self._programs_key = [], None
         self._issues, self._issues_key = None, None
-        self._timeline, self._timeline_key = None, None
-        self._shown_issues, self._line_maps = [], {}
+        self._timeline, self._timeline_key, self._shown = None, None, []
+        self._shown_issues, self._line_maps, self._line_tables = [], {}, {}
+        self._clock, self._clock_key, self._now = None, None, 0.0    # sim.Clock while something can be played
 
     # ── UI ────────────────────────────────────────────────────────────────────
     def _build_ui(self):
@@ -2638,8 +2853,25 @@ class CamDialog(QDialog):
         self.act_show_all = action("show_all_objects.png", "Show all", "Show all parts", self._show_all)
         self.act_show_rapids = QAction("Rapid moves", self, checkable=True, checked=True)
         self.act_show_rapids.toggled.connect(lambda _on: self._refresh_paths(force=True))
-        self.act_show_stock = QAction("Stock", self, checkable=True, checked=True)
+        self.act_show_stock = QAction("Stock box", self, checkable=True, checked=True)
         self.act_show_stock.toggled.connect(lambda _on: self._refresh_setup_view())
+        # (not the helper above: this one is also set by the window itself)
+        self.act_cut = QAction(_icon("cut_stock"), "Show the stock", self, checkable=True, toolTip="Show the stock — "
+                               "as it is at the time of the slider; play the job to watch it being cut")
+        self.act_cut.toggled.connect(self._on_cut_toggled)
+        self.stock_menu, group = QMenu("&Colours of the stock", self), QActionGroup(self)
+        self._color_actions = {}
+        for text, kind, tip in STOCK_COLORS:
+            act = QAction(text, self, checkable=True, checked=kind == sim.MATERIAL, toolTip=tip)
+            act.triggered.connect(lambda _checked=False: self._on_stock_colors())
+            group.addAction(act); self.stock_menu.addAction(act)
+            self._color_actions[kind] = act
+        self.stock_menu.addSeparator()
+        self.act_hide_part = QAction("Hide the part meanwhile", self, checkable=True, checked=True)
+        self.act_hide_paths = QAction("Hide the toolpaths meanwhile", self, checkable=True, checked=True)
+        for act in (self.act_hide_part, self.act_hide_paths):
+            act.toggled.connect(lambda _on: self._refresh_cut_stock())
+            self.stock_menu.addAction(act)
         self.act_close = QAction("Close", self, toolTip="Close the CAM window")
         self.act_close.triggered.connect(lambda _checked=False: self.close())
         self.act_close.setShortcut(QKeySequence("Ctrl+W"))
@@ -2651,11 +2883,12 @@ class CamDialog(QDialog):
         toolbar.setIconSize(QSize(32, 32))
         toolbar.setToolButtonStyle(Qt.ToolButtonIconOnly)
         toolbar.setStyleSheet("QToolButton:checked{background:#315f94;border:1px solid #548ac2;"
-                              "border-radius:3px;}")
+                              "border-radius:3px;} QToolBar{spacing:2px;} "
+                              "QToolBar::separator{width:1px;margin:5px 0;background:#3b424d;}")
         for act in (self.act_new, self.act_save, None, self.act_import, self.act_update, None,
                     self.act_undo, self.act_redo, self.act_remove, None, self.act_stock,
                     self.act_work_origin, None, self.act_pick, *self._add_actions, None,
-                    self.act_generate, self.act_check, self.act_export, None, self.act_tools,
+                    self.act_generate, self.act_check, self.act_cut, self.act_export, None, self.act_tools,
                     self.act_machine, None, *self._view_actions, self.act_origin, self.act_show_all):
             toolbar.addSeparator() if act is None else toolbar.addAction(act)
 
@@ -2665,7 +2898,7 @@ class CamDialog(QDialog):
                            self.act_export, None, self.act_close)),
                 ("&Edit", (self.act_undo, self.act_redo, None, self.act_remove, None, self.act_tools)),
                 ("&View", (*self._view_actions, None, self.act_origin, self.act_show_all, None,
-                           self.act_show_stock, self.act_show_rapids)),
+                           self.act_show_stock, self.act_show_rapids, None, self.act_cut, self.stock_menu)),
                 ("&Machining", (self.act_stock, self.act_work_origin, self.act_machine, None, self.act_pick,
                                 *self._add_actions, None, self.act_generate, self.act_check,
                                 self.act_export))):
@@ -2687,13 +2920,15 @@ class CamDialog(QDialog):
         self.tree.itemChanged.connect(self._on_tree_item_changed)
         QShortcut(QKeySequence(Qt.Key_Delete), self.tree, activated=self._remove_selected,
                   context=Qt.WidgetShortcut)
-        self.btn_up = _button("Up", lambda: self._move_operation(-1), "Cut this operation earlier")
-        self.btn_down = _button("Down", lambda: self._move_operation(1), "Cut this operation later")
-        self.btn_duplicate = _button("Duplicate", self._duplicate_operation, "A copy of the operation below it")
-        self.btn_remove = _button("Remove", self._remove_selected)
+        clicked = lambda slot: lambda: (self.commit_field(), slot())
+        self.btn_up = _button("Up", clicked(lambda: self._move_operation(-1)), "Cut this operation earlier")
+        self.btn_down = _button("Down", clicked(lambda: self._move_operation(1)), "Cut this operation later")
+        self.btn_duplicate = _button("Duplicate", clicked(self._duplicate_operation), "A copy of the operation below it")
+        self.btn_remove = _button("Remove", clicked(self._remove_selected))
         buttons = QHBoxLayout()
         buttons.setContentsMargins(4, 2, 4, 2)
         for button in (self.btn_up, self.btn_down, self.btn_duplicate, self.btn_remove):
+            button.setFocusPolicy(Qt.TabFocus)     # (Space after a click plays, it does not press it again)
             buttons.addWidget(button)
         buttons.addStretch(1)
         explorer = QWidget()
@@ -2724,23 +2959,17 @@ class CamDialog(QDialog):
         self.view.itemPicked.connect(self._on_origin_picked)
         self.view.escapePressed.connect(self.reject)
         self.act_origin.trigger()               # starts hidden: the work origin has its own arrows
-        self.slider = QSlider(Qt.Horizontal)
-        self.slider.setToolTip("Shows the toolpaths up to a move")
-        self.slider.valueChanged.connect(self._on_slider)
-        self.lbl_move = QLabel("")
-        self.lbl_move.setMinimumWidth(330)
-        self.lbl_move.setStyleSheet(f"color:{HINT_COLOR};")
-        slider_row = QHBoxLayout()
-        slider_row.setContentsMargins(6, 2, 6, 2)
-        slider_row.addWidget(QLabel("Moves:"))
-        slider_row.addWidget(self.slider, 1)
-        slider_row.addWidget(self.lbl_move)
+        self.legend = StockLegend()
         middle = QWidget()
         middle_layout = QVBoxLayout(middle)
         middle_layout.setContentsMargins(0, 0, 0, 0)
         middle_layout.setSpacing(0)
-        middle_layout.addWidget(self.view, 1)
-        middle_layout.addLayout(slider_row)
+        view_layout = QHBoxLayout()
+        view_layout.setSpacing(0)
+        view_layout.addWidget(self.view, 1)
+        view_layout.addWidget(self.legend)
+        middle_layout.addLayout(view_layout, 1)
+        middle_layout.addLayout(self._play_bar())
 
         # right: G-code and messages
         self.tabs = QTabWidget()
@@ -2750,7 +2979,10 @@ class CamDialog(QDialog):
         code_layout = QVBoxLayout(code_page)
         code_layout.setContentsMargins(4, 4, 4, 4)
         self.cb_program = QComboBox()
+        self.cb_program.setToolTip("The files of the job; while it plays, the one the tool is in is shown: choosing one "
+                                   "stops the playback")
         self.cb_program.currentIndexChanged.connect(lambda _index: self._show_program())
+        self.cb_program.activated.connect(lambda _index: self._on_program_chosen())
         self.lbl_program = _hint()
         self.txt_code = QPlainTextEdit()
         self.txt_code.setReadOnly(True)
@@ -2779,6 +3011,12 @@ class CamDialog(QDialog):
         self.tabs.addTab(code_page, "G-code")
         self.tabs.addTab(message_page, "Messages")
         self.tabs.currentChanged.connect(lambda _index: self.list_messages.scheduleDelayedItemsLayout())
+        self.tabs.currentChanged.connect(lambda _index: self._follow_code())
+        # Space plays there as well: nothing can be typed, and in the tree it would tick the operation off that is
+        # only looked at (the mouse does that)
+        for listing in (self.txt_code, self.list_messages, self.tree, *(
+                self.forms[kind].geometry for kind in OPERATION_KINDS if kind != "face")):
+            listing.installEventFilter(self)
 
         self._job_panel, self._job_panel_state = _collapsible_panel("Job", left)
         self._job_panel.setMinimumWidth(330)       # the fields are never cut off
@@ -2800,24 +3038,84 @@ class CamDialog(QDialog):
         self.lbl_time = QLabel()
         self.progress = QProgressBar()
         self.progress.setRange(0, 100); self.progress.setFixedWidth(220); self.progress.hide()
-        self.btn_cancel = _button("Cancel", self._cancel)
+        self.btn_cancel, self.btn_close = _button("Cancel", self._cancel), _button("Close", self.close)
         self.btn_cancel.hide()
+        self.btn_cancel.setFocusPolicy(Qt.TabFocus)  # (a click leaves the focus where it is, see focusNextPrevChild)
+        self.btn_close.setFocusPolicy(Qt.NoFocus)    # Ctrl+W; Space must never close the window
         bottom = QHBoxLayout()
         bottom.addWidget(self.status, 1)
-        for widget in (self.lbl_time, self.progress, self.btn_cancel, _button("Close", self.close)):
+        for widget in (self.lbl_time, self.progress, self.btn_cancel, self.btn_close):
             bottom.addWidget(widget)
 
         root = QVBoxLayout(self)
         root.setMenuBar(menu_bar)
         cad.enlarge_toolbar_icons(toolbar)      # replaces the buttons: look them up afterwards
         for button in toolbar.findChildren(QToolButton):
+            button.setFocusPolicy(Qt.NoFocus)   # (Space would press them)
             if button.defaultAction() is self.act_import:
                 button.setPopupMode(QToolButton.InstantPopup)
+            elif button.defaultAction() is self.act_cut:       # its colours at the button itself
+                button.setMenu(self.stock_menu)
+                button.setPopupMode(QToolButton.MenuButtonPopup)
         root.addWidget(toolbar)
         root.addWidget(split, 1)
         root.addLayout(bottom)
         for checkbox in self.findChildren(QCheckBox):       # as the object explorer
             cad._style_checkbox_like_explorer(checkbox)
+
+    def _play_bar(self):
+        """The time of the job under the view: buttons, speed and slider, below them where the tool is."""
+        bar = QHBoxLayout()
+        bar.setSpacing(2)
+        self._play_buttons = []
+        for icon, tip, slot in (("start", "To the start", lambda: self._go_to(0.0)),
+                                ("back", "Previous operation", lambda: self._step_operation(-1)),
+                                ("play", "Play / pause (Space)", self._play_pause),
+                                ("forward", "Next operation", lambda: self._step_operation(1)),
+                                ("end", "To the end", lambda: self._go_to(math.inf))):
+            button = QToolButton()
+            button.setIcon(_icon(icon))
+            button.setIconSize(QSize(18, 18))
+            button.setToolTip(tip)
+            button.setAutoRaise(True)
+            button.clicked.connect(lambda _checked=False, slot=slot: (self._leave_field(), slot()))
+            bar.addWidget(button)
+            self._play_buttons.append(button)
+        self.btn_play = self._play_buttons[2]
+        self.cb_speed = QComboBox()
+        self.cb_speed.setToolTip("Speed of the playback; 1x is the real time")
+        for speed in SPEEDS:
+            self.cb_speed.addItem(f"{speed}x", speed)
+        self.cb_speed.setCurrentIndex(SPEEDS.index(20))
+        self.cb_speed.activated.connect(lambda _index: self.view.setFocus())
+        self.slider = TimeSlider(Qt.Horizontal)
+        self.slider.setToolTip("Time of the job: click or drag to see the tool and the stock then; ← → go from move to "
+                               "move")
+        self.slider.valueChanged.connect(self._on_slider)
+        self.slider.actionTriggered.connect(self._on_slider_action)
+        self.lbl_clock = QLabel("")
+        self.lbl_clock.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.lbl_clock.setMinimumWidth(self.fontMetrics().horizontalAdvance("88:88 / 88:88 min") + 6)
+        for widget, stretch in ((self.cb_speed, 0), (self.slider, 1), (self.lbl_clock, 0)):
+            bar.addWidget(widget, stretch)
+        self.lbl_move, self.lbl_next = QLabel(""), QLabel("")
+        for label in (self.lbl_move, self.lbl_next):
+            label.setStyleSheet(f"color:{HINT_COLOR};")
+            label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)      # (nothing moves with the text)
+        self.lbl_move.setMinimumWidth(330)
+        self.lbl_next.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.btn_crash = _button("", self._next_crash, "To the next one")
+        self.btn_crash.setStyleSheet(f"color:{ERROR_COLOR};")
+        self.btn_crash.setFocusPolicy(Qt.TabFocus)  # (Space goes on playing)
+        self.btn_crash.hide()
+        below = QHBoxLayout()
+        for widget, stretch in ((self.lbl_move, 3), (self.lbl_next, 2), (self.btn_crash, 0)):
+            below.addWidget(widget, stretch)
+        rows = QVBoxLayout()
+        rows.setContentsMargins(6, 3, 6, 2)
+        rows.setSpacing(2)
+        rows.addLayout(bar); rows.addLayout(below)
+        return rows
 
     # -- property pages --
     def _part_page(self):
@@ -3032,6 +3330,34 @@ class CamDialog(QDialog):
         return form
 
     # ── status, title, saved state ────────────────────────────────────────────
+    def eventFilter(self, obj, e):
+        if e.type() == QEvent.KeyPress and e.key() == Qt.Key_Space:
+            if e.modifiers() == Qt.NoModifier:
+                self.keyPressEvent(e)
+                return True
+            if obj is self.tree:                   # (it would tick the operation off with Shift or Ctrl as well)
+                return True
+        return super().eventFilter(obj, e)
+
+    def focusNextPrevChild(self, forward):
+        """Tab goes on to the next field. When what has the focus was just disabled or hidden, the view gets it: the
+        neighbour may be a button, which the next Space would press."""
+        focus = self.focusWidget()
+        if focus is None or not focus.isEnabled() or not focus.isVisibleTo(self):
+            self.view.setFocus()
+            return True
+        return super().focusNextPrevChild(forward)
+
+    def keyPressEvent(self, e):
+        """Space plays. No shortcut: a field or a button that has the focus takes the key first and it does not get
+        here."""
+        if e.key() == Qt.Key_Space and e.modifiers() == Qt.NoModifier:
+            e.accept()
+            if not e.isAutoRepeat():
+                self._play_pause()
+            return
+        super().keyPressEvent(e)
+
     def event(self, e):
         # parts may have been edited in the main window meanwhile: refresh the Outdated markers
         if e.type() == QEvent.WindowActivate and getattr(self, "_ready", False) and self._worker is None:
@@ -3158,11 +3484,13 @@ class CamDialog(QDialog):
 
     def closeEvent(self, e):
         self._after = ""                           # an export that waits for the check ends here
+        self._pause()
         if not self._confirm_close():
             e.ignore()
             return
         self._program_timer.stop()
         self._drop_worker()
+        self._drop_play()
         for component in self.job["components"]:      # GL buffers belong to this window's view
             for body in component["bodies"]:
                 body.pop("_render", None)
@@ -3449,7 +3777,7 @@ class CamDialog(QDialog):
             menu.exec_(self.tree.viewport().mapToGlobal(pos))
 
     def _on_body_clicked(self, entry):
-        if self._pick is not None or entry is None or "_cam_body" not in entry or self._worker is not None:
+        if self._pick is not None or self.view.part_hidden() or entry is None or "_cam_body" not in entry or self._worker is not None:
             return
         name = entry["_cam_body"][0]
         self._select(f"part:{next(i for i, c in enumerate(self.job['components']) if c['name'] == name)}")
@@ -3474,7 +3802,10 @@ class CamDialog(QDialog):
         op, component = self._operation(), self._component()
         name = op["kind"] if op is not None else "part" if component is not None else \
             self._selected if self._selected in ("stock", "origin", "machine") else "none"
-        self.pages.setCurrentIndex(self._page_index[name])
+        focus, index = self.focusWidget(), self._page_index[name]
+        if index != self.pages.currentIndex() and focus is not None and self.pages.isAncestorOf(focus):
+            self.view.setFocus()                   # (else the first field or button of the new page would get it)
+        self.pages.setCurrentIndex(index)
         if name == "part":
             self._show_part(component)
         elif name == "stock":
@@ -3941,6 +4272,7 @@ class CamDialog(QDialog):
         if not components and not sketches:
             self._set_status("Nothing to update: import a part first")
             return
+        self._drop_play()
         self._refresh_status()
         objects, updated, failed, lost, moved, drawn = self._window.state["objects"], [], [], 0, [], []
         QApplication.setOverrideCursor(Qt.WaitCursor)
@@ -4432,18 +4764,23 @@ class CamDialog(QDialog):
         if mode == "faces" and self._part_geometry() is None:
             mode = None
         changed, self._pick = mode != self._pick, mode
+        if mode is None and self.status.text() in PICK_HINTS.values():
+            self._set_status("")
         for widget, on in [(self.act_pick, mode == "faces"), (self.btn_pick_origin, mode == "origin")] + \
                 [(self.forms[kind].pick, mode == "faces") for kind in OPERATION_KINDS if kind != "face"]:
             blocked = widget.blockSignals(True)
             widget.setChecked(on)
             widget.blockSignals(blocked)
         self._sync_toolbar_check()
+        if mode is not None:
+            self._pause()
+        self._refresh_cut_stock()                  # (the part is seen while something of it is picked)
         self.view.set_pick_mode({"faces": "faces", "origin": "items"}.get(mode))
         if mode == "faces" and changed:
-            self._set_status("Click faces and the walls of holes; a second click takes one out, Esc ends")
+            self._set_status(PICK_HINTS[mode])
         elif mode == "origin" and changed:
             self.view.prepare_measure_pick()
-            self._set_status("Click a corner, the middle of an edge or a hole rim; Esc ends")
+            self._set_status(PICK_HINTS[mode])
 
     def _sync_toolbar_check(self):
         """A tool button does not hear a blocked action: set it by hand."""
@@ -4575,6 +4912,7 @@ class CamDialog(QDialog):
     def load_job(self, job, status=""):
         """Show another job (an entry of the Objects explorer, or a new one)."""
         self._drop_worker()
+        self._drop_play()
         self._set_pick(None)
         for component in self.job["components"]:   # (their pictures belong to this view)
             for body in component["bodies"]:
@@ -4588,6 +4926,7 @@ class CamDialog(QDialog):
         self._reset_history()
         self._mark_saved()
         self.view.fit_all()
+        self.view.setFocus()                      # Space plays from the beginning
         if status:
             self._set_status(status)
         self._tell_notes()
@@ -4629,19 +4968,26 @@ class CamDialog(QDialog):
 
     def _refresh_results(self):
         """After a change: which toolpaths are outdated, and does the G-code still fit?"""
+        self._pause()
+        if self._play is not None and state_key(job_state(self.job)) != self._play_key:
+            self._drop_play()
         self._refresh_keys()
         self._refresh_operation_items()
         self._refresh_paths()
-        fits = self._all_current() and self._programs_key == self._program_key()
-        if not fits:
-            self._program_timer.stop()
-            pieces = 0 if self._timeline is None else len(self._timeline["codes"])
-            if self._all_current() and self._geometry is not None and pieces <= AUTO_PROGRAM_PIECES:
-                self._program_timer.start()
-        self._show_programs(fits)
+        self._show_programs(self._programs_fit())
         if self._issues_key is not None and self._issues_key != self._program_key():
             self._issues = self._issues_key = None
         self._refresh_messages()
+
+    def _programs_fit(self):
+        """Whether the G-code belongs to the job as it is; if not, it is written soon when that is quick."""
+        if self._all_current() and self._programs_key == self._program_key():
+            return True
+        self._program_timer.stop()
+        pieces = 0 if self._timeline is None else len(self._timeline["codes"])
+        if self._all_current() and self._geometry is not None and pieces <= AUTO_PROGRAM_PIECES:
+            self._program_timer.start()
+        return False
 
     def _rebuild_programs(self):
         """New G-code for a moved origin or other output settings; the toolpaths stay."""
@@ -4661,7 +5007,7 @@ class CamDialog(QDialog):
             self._set_status(f"The G-code could not be written: {ex}")
             return
         self._programs_key = self._program_key()
-        self._line_maps = {}
+        self._line_maps, self._line_tables = {}, {}
         self._refresh_paths()                      # (the clearance shows in the links)
         self._refresh_operation_items()
         self._show_programs(True)
@@ -4674,28 +5020,35 @@ class CamDialog(QDialog):
                 if op["uid"] in self._results and self._results[op["uid"]]["moves"] and
                 self._results[op["uid"]].get("setup", setup) == setup]
 
+    def _path_colors(self):
+        return {op["uid"]: PATH_COLORS[index % len(PATH_COLORS)] for index, op in enumerate(self.job["operations"])}
+
     def _clearance_height(self):
         box = job_stock_box(self.job)
         return 0.0 if box is None else float(box[1][2]) + self.job["setup"]["clearance"]
 
     def _refresh_paths(self, force=False):
         """Lines of the toolpaths in the view, only when something about them changed."""
-        shown = self._shown_toolpaths()
-        colors = {op["uid"]: PATH_COLORS[index % len(PATH_COLORS)]
-                  for index, op in enumerate(self.job["operations"])}
+        shown = self._shown = self._shown_toolpaths()
+        colors = self._path_colors()
         key = (tuple((op["uid"], id(toolpath), self._is_current(op), colors[op["uid"]])
                      for op, toolpath in shown), round(self._clearance_height(), 6))
-        if key == self._timeline_key and not force:
+        fresh = key != self._timeline_key
+        if not fresh and not force:
+            self._refresh_clock()
             return
-        self._timeline_key = key
-        self._line_maps = {}
-        timeline = self._timeline = build_timeline([toolpath for _op, toolpath in shown], self._clearance_height()) \
-            if shown else None
+        if fresh:
+            self._drop_play()
+            self._timeline_key = key
+            self._line_maps, self._line_tables = {}, {}
+            self._timeline = build_timeline([toolpath for _op, toolpath in shown], self._clearance_height()) \
+                if shown else None
+        timeline = self._timeline
         self.view.issue_point = None
         if timeline is None or not len(timeline["codes"]):
             for name in ("inside", "region", "feed", "rapid"):
                 self.view.set_lines(name)
-            self._set_slider(0)
+            self._refresh_clock(fresh)
             return
         P, codes = timeline["points"], timeline["codes"]
         pieces = np.stack([P[:-1], P[1:]], axis=1)
@@ -4722,47 +5075,452 @@ class CamDialog(QDialog):
                             np.concatenate(tints) if tints else None, width=1.2, inside=True)
         rapid = np.flatnonzero(codes == CODE_RAPID) if self.act_show_rapids.isChecked() else np.zeros(0, int)
         self.view.set_lines("rapid", pieces[rapid], RAPID_COLOR, dashed=True, width=1.2, order=rapid)
-        self._set_slider(len(codes))
+        self._refresh_clock(fresh)
 
-    def _set_slider(self, count):
+    # -- the time of the job: slider, tool, stock --
+    def _why_nothing_plays(self):
+        """"" when the job can be played, else what is missing."""
+        operations = enabled_operations(self.job)
+        if not self.job["components"] or not self.job["operations"]:
+            return "Nothing to play yet: " + "import a part, " * (not self.job["components"]) + \
+                "add operations, then Generate (F5)"
+        if job_part_box(self.job) is None or not operations:
+            return f"Nothing to play: no {'operation' if not operations else 'part'} is ticked in the job"
+        for word, some in (("not calculated", [op["name"] for op in operations if op["uid"] not in self._results]),
+                           ("outdated", [op["name"] for op in operations if op["uid"] in self._results and
+                                         not self._is_current(op)])):
+            if some:
+                return "Nothing to play: " + ", ".join(some[:3]) + (f" and {len(some) - 3} more" if len(some) > 3 else "") + \
+                    f" {'is' if len(some) == 1 else 'are'} {word}. Generate (F5) first"
+        if self._timeline is None or not len(self._timeline["codes"]):
+            return "Nothing to play: no operation has a toolpath, see Messages"
+        return ""
+
+    def _refresh_clock(self, fresh=False):
+        """The times of all moves, when they can be played; without them the slider counts moves. fresh: other
+        toolpaths, all of them are shown."""
+        key = None if self._why_nothing_plays() else (self._timeline_key, self._program_key())
+        if key == self._clock_key and not fresh:
+            self._refresh_labels()                 # (a new name, or another reason why nothing plays)
+            return
+        self._pause(False)
+        pieces, self._clock_key, self._clock = None if fresh else self._pieces_done(), key, None
+        if key is not None:
+            try:
+                self._clock = sim.Clock(job_state(self.job), [toolpath for _op, toolpath in self._shown], self._timeline)
+            except Exception as ex:                # the moves can still be looked at
+                cad._trace(f"CAM playback: {ex}\n" + traceback.format_exc())
+        count = 0 if self._timeline is None else len(self._timeline["codes"])
+        top = count if self._clock is None else max(1, int(round(1000.0 * self._clock.duration)))      # ms
         blocked = self.slider.blockSignals(True)
-        self.slider.setRange(0, count)
-        self.slider.setPageStep(max(1, count // 50))
-        self.slider.setValue(count)
+        self.slider.setRange(0, top)
+        self.slider.setPageStep(max(1, top // 50))
+        self.slider.setSingleStep(1 if self._clock is None else max(1, top // 500))
         self.slider.blockSignals(blocked)
         self.slider.setEnabled(count > 0)
-        self._show_move(count)
+        self._show_move(count if pieces is None else min(pieces, count))
+
+    def _pieces_done(self):
+        """How many pieces of the timeline the tool has done."""
+        if self._clock is None:
+            return self.slider.value()
+        _tip, piece, part = self._clock.position(self._now)
+        return piece + int(part >= 1.0)
 
     def _on_slider(self, value):
-        self._show_move(value)
-        self._mark_code_line(value)
+        if self._clock is None:
+            self._show_move(value)
+        else:
+            self._show_time(math.inf if value >= self.slider.maximum() else value / 1000.0)
+        self._follow_code()
+
+    def _on_slider_action(self, action):
+        """The arrow keys go from move to move."""
+        step = {QSlider.SliderSingleStepAdd: 1, QSlider.SliderSingleStepSub: -1}.get(action)
+        if step is None or self._clock is None:
+            return
+        done = self._pieces_done()
+        if step < 0 and self._now > self._clock.time_of(done - 1) + 1e-9:
+            step = 0                               # (back to the start of this move)
+        self._show_move(min(max(done + step, 0), len(self._clock.times)))
+        self._follow_code()
+
+    def _go_to(self, t):
+        """The time t of the job, playing or not."""
+        if self._preparing():
+            return
+        if self._clock is None:
+            self._show_move(0 if t <= 0 else self.slider.maximum())
+        else:
+            self._show_time(t)
+        self._follow_code()
+
+    def _step_operation(self, step):
+        """To the start of the operation before or after."""
+        if self._clock is None:
+            self._set_status(self._why_nothing_plays())
+            return
+        starts = [0.0] + [start for _place, start, _end in self._clock.operations[1:]]
+        # (while it plays, a second click soon after the first one means the operation before)
+        near = 1.5 * self.cb_speed.currentData() if self._playing else 1e-6
+        if step > 0:
+            self._go_to(min([start for start in starts if start > self._now + 1e-6], default=math.inf))
+        else:
+            self._go_to(max([start for start in starts if start < self._now - near], default=0.0))
 
     def _show_move(self, value):
-        """The path up to a move and the tool standing there."""
-        timeline = self._timeline
+        """The path up to a move (so many pieces are done) and the tool standing there."""
+        timeline, clock = self._timeline, self._clock
+        if clock is not None:
+            self._show_time(0.0 if value <= 0 else math.inf if value >= len(clock.times) else clock.time_of(value - 1))
+            return
+        reason = self._why_nothing_plays()
+        self.view.path_end = None
+        self.lbl_clock.setText(""); self.lbl_next.setText("")
         if timeline is None or not len(timeline["codes"]):
             self.view.path_shown = self.view.tool_marker = None
             self.view.tool_inside = False
-            self.lbl_move.setText("")
+            self.lbl_move.setText(reason)
+            self.lbl_move.setToolTip(reason)
             self.view.update()
             return
         count = len(timeline["codes"])
-        at_end = value >= count
-        self.view.path_shown = None if at_end else value
-        shown = self._shown_toolpaths()
-        piece = min(value, count - 1) if value < count else count - 1
-        point = timeline["points"][min(value, count)]
-        op, toolpath = shown[int(timeline["ops"][max(0, piece - (value == piece and value > 0))])]
-        tool = toolpath["tool"]
-        self.view.tool_marker = None if at_end or tool is None else (point, tool)
-        self.view.tool_inside = bool(toolpath.get("allowed"))
-        zero = self._origin_point()
-        work = point if zero is None else point - zero
-        kind = {CODE_RAPID: "rapid", CODE_CUT: "cut", CODE_RAMP: "down", CODE_LEAD: "lead"}[
-            int(timeline["codes"][max(0, min(value, count) - 1)])]
-        self.lbl_move.setText(f"{count} moves" if at_end else
-                              f"{op['name']}: X {work[0]:.3f}  Y {work[1]:.3f}  Z {work[2]:.3f}  ({kind})")
+        value = min(max(value, 0), count)
+        blocked = self.slider.blockSignals(True)
+        self.slider.setValue(value)
+        self.slider.blockSignals(blocked)
+        self.view.path_shown = None if value >= count else value
+        op, toolpath = self._shown[int(timeline["ops"][max(0, value - 1)])]
+        self._show_tool(timeline["points"][value], toolpath["tool"], toolpath, value >= count)
+        text = reason if value >= count else self._place_text(op, timeline["points"][value], self._kind(max(0, value - 1)))
+        self.lbl_move.setText(text)
+        self.lbl_move.setToolTip(reason)
+        self.lbl_clock.setText(f"{value} / {count} moves")
         self.view.update()
+
+    def _show_piece(self, piece):
+        """The end of a piece of the path, at a tool change still with the tool that has made it."""
+        if self._clock is None:
+            self._show_move(piece + 1)
+        else:
+            self._show_time(self._clock.moment(piece))
+
+    def _show_time(self, t):
+        """Tool, path, stock and labels at the time t; the slider goes there."""
+        clock, timeline = self._clock, self._timeline
+        self._now = t = min(max(t, 0.0), clock.duration)
+        tip, piece, part = clock.position(t)
+        at_end = t >= clock.duration
+        op, toolpath = self._shown[int(timeline["ops"][piece])]
+        tool = self._shown[int(clock.tools[piece])][1]["tool"]
+        self.view.path_shown = None if at_end else piece + int(part >= 1.0)
+        rapid = timeline["codes"][piece] == CODE_RAPID
+        self.view.path_end = None if not 0.0 < part < 1.0 or rapid and not self.act_show_rapids.isChecked() else \
+            (timeline["points"][piece], tip, RAPID_COLOR if rapid else self._path_colors()[op["uid"]])
+        self._show_tool(tip, tool, toolpath, at_end)
+        if self.view.cut_stock is not None:
+            self._surface.update(self._play.seek(t))
+        blocked = self.slider.blockSignals(True)
+        self.slider.setValue(self.slider.maximum() if at_end else int(round(1000.0 * t)))
+        self.slider.blockSignals(blocked)
+        self._show_labels(t, tip, piece, op)
+        self.view.update()
+
+    def _show_tool(self, tip, tool, toolpath, at_end):
+        self.view.tool_marker = None if at_end or tool is None else (tip, tool)
+        self.view.tool_inside = bool(toolpath.get("allowed")) and not self.view.part_hidden()
+
+    def _kind(self, piece):
+        return {CODE_RAPID: "rapid", CODE_CUT: "cut", CODE_RAMP: "down", CODE_LEAD: "lead"}[
+            int(self._timeline["codes"][piece])]
+
+    def _place_text(self, op, point, kind):
+        zero = self.view.work_origin
+        work = point if zero is None else np.asarray(point) - zero
+        name = op["name"] if len(op["name"]) <= 24 else op["name"][:23] + "…"
+        return f"{name}: X {work[0]:.3f}  Y {work[1]:.3f}  Z {work[2]:.3f}  ({kind})"
+
+    def _left_out(self):
+        """Which operations are not in what is played, though the job has them."""
+        shown = {op["uid"] for op, _toolpath in self._shown}
+        names = [op["name"] for op in enabled_operations(self.job) if op["uid"] not in shown]
+        return f"Without {', '.join(names)}: no toolpath, see Messages" if names else ""
+
+    def _show_labels(self, t, tip, piece, op):
+        clock = self._clock
+        change = next(((when, new) for when, _old, new in reversed(clock.changes) if when <= t), None)
+        later = next(((when, new) for when, _old, new in clock.changes if when > t), None)
+        kind = self._kind(piece)
+        if t < clock.duration and clock.waiting(t) > 0.0:
+            # the spindle runs up before the first move of an operation, else it is a dwell
+            starts = [start for _place, start, _end in clock.operations if start <= t]
+            kind = "the spindle runs up" if starts and clock.position(starts[-1])[1] >= piece - 1 else "waits"
+        text = self._place_text(op, tip, kind)
+        # what the hand has to do is told for a while: while it plays fast, that is only a moment
+        if change is not None and t < clock.duration and \
+                t - change[0] <= max(clock.waiting(change[0]), 2.0 * self.cb_speed.currentData() * self._playing):
+            note, color = "Tool change: " + tool_label(self._shown[change[1]][1]["tool"]), WARNING_COLOR
+        elif later is not None:
+            # (the tool first: a narrow window cuts the end off)
+            note, color = f"Next: {tool_label(self._shown[later[1]][1]['tool'])}, at {format_time(later[0])}", HINT_COLOR
+        else:
+            note = self._left_out()
+            color = WARNING_COLOR if note else HINT_COLOR
+        self.lbl_move.setText(text)
+        self.lbl_move.setToolTip("")
+        self.lbl_next.setToolTip(note)
+        self.lbl_next.setText(self.lbl_next.fontMetrics().elidedText(note, Qt.ElideRight, max(self.lbl_next.width(), 80)))
+        if color != self.lbl_next.property("color"):
+            self.lbl_next.setProperty("color", color)
+            self.lbl_next.setStyleSheet(f"color:{color};")
+        self.lbl_clock.setText(format_time(t, clock.duration))
+
+    def _refresh_labels(self):
+        """The same moment, told anew."""
+        if self._clock is None:
+            self._show_move(self.slider.value())
+            return
+        tip, piece, _part = self._clock.position(self._now)
+        self._show_labels(self._now, tip, piece, self._shown[int(self._timeline["ops"][piece])][0])
+
+    def _piece_of(self, item):
+        """The piece of the timeline a message is about: its move, or the first one of the operation whose tool comes
+        to its place. None: no moment of the job."""
+        timeline = self._timeline
+        if timeline is None or not len(timeline["codes"]):
+            return None
+        uids = [op["uid"] for op, _toolpath in self._shown]
+        own = np.ones(len(timeline["codes"]), dtype=bool)
+        if item["op"] is not None:
+            if item["op"] not in uids:
+                return None
+            own = timeline["ops"] == uids.index(item["op"])
+        if item["move"] is not None and item["op"] is not None:
+            found = np.flatnonzero(own & (timeline["moves"] == item["move"]))
+            return int(found[-1]) if len(found) else None
+        if item["point"] is None:
+            return None
+        point, found = np.asarray(item["point"], float), np.flatnonzero(own)
+        a, b = timeline["points"][found], timeline["points"][found + 1]
+        d = b - a
+        way = np.clip(((point - a)[:, :2] * d[:, :2]).sum(1) / np.maximum((d[:, :2]**2).sum(1), 1e-12), 0.0, 1.0)
+        way[(d[:, :2]**2).sum(1) < 1e-12] = 1.0     # (straight down: where it ends)
+        near = a + d * way[:, None]
+        radius = np.array([0.5 * toolpath["tool"]["diameter"] for _op, toolpath in self._shown])[timeline["ops"][found]]
+        aside = np.maximum(np.hypot(*(near - point)[:, :2].T) - radius, 0.0) + np.maximum(near[:, 2] - point[2], 0.0)
+        return int(found[np.argmax(aside <= aside.min() + 0.05)]) if len(found) else None
+
+    # -- playing --
+    def _preparing(self):
+        return self._worker is not None and self._worker.work is prepare_playback
+
+    def _leave_field(self):
+        """A button of the bar was clicked: a value being typed counts, and Space plays from now on."""
+        self.commit_field()
+        self._focus_view()
+
+    def _focus_view(self):
+        """Space plays from now on: the view gets the focus, unless something has it where Space plays anyway, or a
+        button of the bar."""
+        focus = self.focusWidget()
+        if focus is None or self.pages.isAncestorOf(focus) or focus is self.cb_speed or focus is self.cb_program or \
+                isinstance(focus, QAbstractButton) and focus not in self._play_buttons:
+            self.view.setFocus()
+
+    def _play_pause(self):
+        if self._worker is not None:
+            return
+        if self._playing:
+            self._pause()
+            return
+        self.commit_field()
+        if self._clock is None:
+            self._set_status(self._why_nothing_plays() or "Nothing to play")
+        elif self._want_stock and self._play is None:
+            self._prepare_play("play")
+        else:
+            self._play_on()
+
+    def _play_on(self):
+        if self._clock is None or self._worker is not None:
+            return
+        if self._now >= self._clock.duration:
+            self._go_to(0.0)
+        self._set_pick(None)
+        self._playing, self._played_at = True, time.perf_counter()
+        self.btn_play.setIcon(_icon("pause"))
+        self._play_timer.start(0)
+
+    def _pause(self, follow=True):
+        """Also when nothing plays. follow: the G-code shows where the tool stands now."""
+        if not self._playing:
+            return
+        self._playing = False
+        self._play_timer.stop()
+        self.btn_play.setIcon(_icon("play"))
+        if follow:
+            self._follow_code()
+            self._refresh_labels()                 # (while it plays, a tool change is told longer than it takes)
+
+    def _play_step(self):
+        """One picture: the time that has gone by times the speed. A slow picture makes the next step longer, nothing
+        queues up."""
+        if not self._playing or self._clock is None:
+            return
+        now = time.perf_counter()
+        passed, self._played_at = min(now - self._played_at, 2.0), now
+        if not self.slider.isSliderDown():         # (the user holds the time)
+            t = self._now + passed * self.cb_speed.currentData()
+            self._show_time(t)
+            if t >= self._clock.duration:
+                self._pause()
+                return
+            self._follow_code()
+        self._play_timer.start(max(1, 16 - int(1000.0 * (time.perf_counter() - now))))
+
+    def _follow_code(self):
+        """The G-code line of the tool; now and then while it plays, and only when it can be seen."""
+        now = time.perf_counter()
+        if self._timeline is None or self.tabs.currentIndex() != 0 or self._out_panel_state["collapsed"] or \
+                self._playing and now - self._code_at < 0.12:
+            return
+        self._code_at = now
+        done = self._pieces_done()
+        if self._clock is not None and self._clock.position(self._now)[2] not in (0.0, 1.0):
+            done += 1                              # (the line it is at)
+        self._mark_code_line(done)
+
+    def _next_crash(self):
+        """To the next rapid move that goes through material."""
+        if self._play is None or self._clock is None or not self._play.crashes:
+            return
+        self._pause()
+        times = [self._clock.time_of(piece) for piece, _depth in self._play.crashes]
+        self._go_to(min([t for t in times if t > self._now + 1e-6], default=times[0]))
+
+    # -- the stock while it is cut --
+    def _stock_kind(self):
+        return next(kind for kind, act in self._color_actions.items() if act.isChecked())
+
+    def _prepare_play(self, after=""):
+        """The stock at any time of the job is worked out by the worker."""
+        self._pause()
+        self._set_pick(None)
+        self._program_timer.stop()
+        state = job_state(self.job)
+        fits = self._programs and self._programs_key == self._program_key()
+        options = {"play": self._play, "toolpaths": [toolpath for _op, toolpath in self._shown],
+                   "geometry": self._geometry if self._geometry_key == paths.geometry_key(self.job) else None,
+                   "timeline": self._timeline, "programs": self._programs if fits else (),
+                   "compare": self._stock_kind() == sim.COMPARED}
+        self._run(CamWorker(state, options, work=prepare_playback), self._on_play_ready, after,
+                  "Preparing the playback...")
+
+    def _on_play_ready(self, result, worker):
+        if worker is not self._worker:
+            return
+        if state_key(job_state(self.job)) != self._running_key[1] or self._clock is None or \
+                worker.options["timeline"] is not self._timeline:
+            self._after = ""
+            self._set_status("The job changed meanwhile — start again")
+            return
+        self._play, self._play_key = result["play"], self._running_key[1]
+        if result["geometry"] is not None and self._geometry is None:
+            self._geometry, self._geometry_key = result["geometry"], paths.geometry_key(self.job)
+        if worker.options["programs"] is self._programs:
+            self._line_maps, self._line_tables = result["line_maps"], {}
+        crashes = self._play.crashes
+        self._set_status(f"The stock is shown in cells of {self._play.cell:.2g} mm" + (
+            f" — {len(crashes)} rapid move{'s go' if len(crashes) > 1 else ' goes'} through material, up to {max(deep for _piece, deep in crashes):.2f} mm "
+            "deep (red)" if crashes else "") + (f" — {self._left_out()}" if self._left_out() else ""))
+
+    def _drop_play(self):
+        """The job has changed, or is gone: what was prepared does not show it any more."""
+        self._pause(False)
+        if self.status.text().startswith("The stock is shown"):
+            self._set_status("")
+        self._play = self._surface = self._play_key = None
+        self._refresh_cut_stock()
+
+    def _on_cut_toggled(self, on):
+        """The user wants to see the stock being cut, or not."""
+        if self._setting:
+            return
+        self.commit_field()
+        if on and self._clock is None:
+            self._set_status(self._why_nothing_plays() or "Nothing to play")
+        elif self._worker is None:
+            self._want_stock = on
+            if on and self._pick is not None:
+                self._set_pick(None)
+            if on and self._play is None:
+                self._prepare_play("play" * self._playing)
+        self._refresh_cut_stock()
+
+    def _on_stock_colors(self):
+        """Who chooses colours wants to see them: the stock is switched on."""
+        self.commit_field()
+        if self._clock is None:
+            self._set_status(self._why_nothing_plays() or "Nothing to play")
+        elif self._worker is None:
+            self._want_stock = True
+            if self._pick is not None:
+                self._set_pick(None)
+            if self._play is None or self._stock_kind() == sim.COMPARED and not self._play.compared:
+                self._prepare_play("play" * self._playing)
+        self._refresh_cut_stock()
+
+    def _refresh_cut_stock(self):
+        """The stock at the time of the slider in the wanted colours; or not, then the button says so."""
+        play, kind = self._play, self._stock_kind()
+        on = play is not None and self._want_stock and self._pick is None and self._clock is not None and \
+            not self._preparing() and (kind != sim.COMPARED or play.compared)
+        self._setting = True
+        self.act_cut.setChecked(on or self._preparing() and self._want_stock)
+        self._setting = False
+        self.view.hide_part, self.view.hide_paths = self.act_hide_part.isChecked(), self.act_hide_paths.isChecked()
+        crashes = len(play.crashes) if play is not None else 0
+        self.btn_crash.setVisible(crashes > 0)
+        self.btn_crash.setText(f"⚠ {crashes} rapid move{'s' * (crashes != 1)} through material")
+        if not on:
+            self.view.set_cut_stock(None)
+            self.legend.set_rows(())
+            return
+        tiles = play.seek(self._now)
+        if self._surface is None:
+            self._surface = sim.Surface(play)
+        colors, rows = self._stock_colors(kind)
+        if self._surface.kind != kind:
+            self._surface.paint(kind, colors)
+        else:
+            self._surface.update(tiles)
+        self.view.set_cut_stock(self._surface)
+        self.legend.set_rows(rows)
+        self._show_time(self._now)
+
+    def _stock_colors(self, kind):
+        """(colours of the classes of sim.Surface, rows of the legend)"""
+        rapid = [(RAPID_CUT_COLOR, "Cut by a rapid move")] if self._play.crashes else []
+        if kind == sim.MATERIAL:
+            return MATERIAL_COLORS, rapid
+        if kind == sim.OPERATION:
+            colors = self._path_colors()
+            rows = [(colors[op["uid"]], op["name"]) for op, _toolpath in self._shown]
+            return [MATERIAL_COLORS[0], RAPID_CUT_COLOR, *(color for color, _name in rows)], \
+                [(None, "Cut last by"), *rows, (MATERIAL_COLORS[0], "Not cut"), *rapid]
+        def steps(limits, colors):
+            limits = [sim.FIT_TOL, *limits]
+            return [(color, f"{low:g} – {high:g} mm") for low, high, color in zip(limits, limits[1:], colors)] + \
+                [(colors[-1], f"more than {limits[-1]:g} mm")]
+        there = self._play.meanings()
+        rows = [(None, "Still too high"), *reversed(steps(sim.MORE, MORE_COLORS)), (COMPARED_COLORS[1], "Fits the part"),
+                (None, "Cut too deep"), *steps(sim.LESS, LESS_COLORS), *rapid, (None, "Besides"),
+                (COMPARED_COLORS[0], "Stock beside the part")]
+        rows += [(color, text) for what, color, text in (
+            (sim.TAB, COMPARED_COLORS[2], "Holding tab"),
+            (sim.ALLOWED, COMPARED_COLORS[3], "Cut you allow in the solid part"),
+            (sim.HIDDEN, COMPARED_COLORS[4], "Fits; what is under the overhang cannot be seen")) if what in there]
+        return [MATERIAL_COLORS[0], RAPID_CUT_COLOR, *COMPARED_COLORS, *MORE_COLORS, *LESS_COLORS], rows
 
     # -- G-code tab --
     def _show_programs(self, fits):
@@ -4789,7 +5547,10 @@ class CamDialog(QDialog):
         else:
             self.lbl_program.setText("No G-code yet — add operations, then Generate (F5).")
         self.lbl_time.setText(f"Run time about {format_time(self._time)}" if programs else "")
+        written = bool(programs) and not self.txt_code.toPlainText()
         self._show_program()
+        if written and self.slider.value() < self.slider.maximum():     # (at the end: the first program, from its top)
+            self._mark_code_line(self._pieces_done())
 
     def _show_program(self):
         index = self.cb_program.currentIndex()
@@ -4800,6 +5561,13 @@ class CamDialog(QDialog):
             self.txt_code.setPlainText(text)
             self.txt_code.setExtraSelections([])
             self.txt_code.blockSignals(blocked)
+
+    def _on_program_chosen(self):
+        """The user reads another file: while it plays, the G-code would go back to that of the tool at once."""
+        if self._playing:
+            self._pause(False)
+            self._refresh_labels()
+        self._focus_view()
 
     def _line_map(self, index):
         """{line: timeline piece} of program `index`."""
@@ -4816,26 +5584,44 @@ class CamDialog(QDialog):
         line = self.txt_code.textCursor().blockNumber() + 1
         table = self._line_map(index)
         self._highlight_line(line)
-        if line in table:
-            blocked = self.slider.blockSignals(True)
-            self.slider.setValue(table[line] + 1)
-            self.slider.blockSignals(blocked)
-            self._show_move(table[line] + 1)
+        if not table:
+            return
+        self._pause(False)
+        if line not in table:                      # the first lines of a program: its start; the last ones: its end
+            line = max((number for number in table if number < line), default=min(table))
+        # at a tool change two places belong to one time: the old tool up there until the program stops for the change
+        # or ends, then the new one above its start
+        piece, uids = table[line], {toolpath["op"] for toolpath in self._programs[index]["toolpaths"]}
+        changed = self._clock is not None and piece >= 0 and \
+            self._shown[int(self._clock.tools[piece])][0]["uid"] not in uids
+        block = self.txt_code.document().findBlockByNumber(line - 1).previous()
+        while not changed and block.isValid() and table.get(block.blockNumber() + 1) == piece:
+            changed, block = block.text().startswith("M0"), block.previous()
+        if changed:
+            self._show_move(piece + 1)
+        else:
+            self._show_piece(piece)
 
     def _mark_code_line(self, value):
         """The G-code line of the move the slider stands on."""
-        if not self._programs or self.cb_program.count() != len(self._programs) or \
-                self._timeline is None or len(self._timeline["codes"]) > AUTO_PROGRAM_PIECES:
+        if not self._programs or self.cb_program.count() != len(self._programs) or self._timeline is None or \
+                not self._line_maps and len(self._timeline["codes"]) > AUTO_PROGRAM_PIECES:
             return
         for index in range(len(self._programs)):
-            table = self._line_map(index)
-            if table and value - 1 <= max(table.values()):
-                line = next((number for number, piece in table.items() if piece >= value - 1), None)
-                if line is not None:
-                    if self.cb_program.currentIndex() != index:
-                        self.cb_program.setCurrentIndex(index)
-                    blocked = self.txt_code.blockSignals(True)
+            if index not in self._line_tables:         # pieces, ascending, and the first line of each
+                table = self._line_map(index)
+                pieces, first = np.unique(np.fromiter(table.values(), np.int64, len(table)), return_index=True)
+                self._line_tables[index] = pieces, np.fromiter(table, np.int64, len(table))[first]
+            pieces, lines = self._line_tables[index]
+            if len(pieces) and (value - 1 <= pieces[-1] or index == len(self._programs) - 1):
+                line = int(lines[min(np.searchsorted(pieces, value - 1), len(lines) - 1)])
+                if self.cb_program.currentIndex() != index:
+                    self.cb_program.setCurrentIndex(index)
+                if self.txt_code.textCursor().blockNumber() != line - 1 or not self.txt_code.extraSelections():
+                    blocked, first = self.txt_code.blockSignals(True), self.txt_code.verticalScrollBar().value()
                     self.txt_code.setTextCursor(QTextCursor(self.txt_code.document().findBlockByNumber(line - 1)))
+                    if self.txt_code.verticalScrollBar().value() != first:     # it was out of sight
+                        self.txt_code.centerCursor()
                     self.txt_code.blockSignals(blocked)
                     self._highlight_line(line)
                 return
@@ -4934,13 +5720,11 @@ class CamDialog(QDialog):
         if item["op"] is not None and job_operation(self.job, item["op"]) is not None:
             self._select(f"op:{item['op']}")
         self.view.issue_point = None if item["point"] is None else [float(v) for v in item["point"]]
-        if item["move"] is not None and item["op"] is not None and self._timeline is not None:
-            shown = [op["uid"] for op, _toolpath in self._shown_toolpaths()]
-            if item["op"] in shown:
-                found = np.flatnonzero((self._timeline["ops"] == shown.index(item["op"])) &
-                                       (self._timeline["moves"] == item["move"]))
-                if len(found):
-                    self.slider.setValue(int(found[-1]) + 1)
+        piece = self._piece_of(item)
+        if piece is not None and not self._preparing():
+            self._pause(False)
+            self._show_piece(piece)
+            self._follow_code()
         self.view.update()
 
     # ── calculation ───────────────────────────────────────────────────────────
@@ -4957,18 +5741,24 @@ class CamDialog(QDialog):
             return
         self._set_pick(None)
         self._program_timer.stop()
+        self._pause()
+        if stage == "paths":
+            self._drop_play()
         state = job_state(self.job)
         options = {"results": self._results, "geometry": self._geometry, "geometry_key": self._geometry_key,
                    "stage": stage, "title": self._job_title()}
-        worker = CamWorker(state, options)
+        self._run(CamWorker(state, options), self._on_done, after,
+                  "Checking the job..." if stage == "check" else "Calculating the toolpaths...")
+
+    def _run(self, worker, done, after, status):
         # signals that wait in the queue still arrive when the worker was given up: they say who sent them
         worker.progressed.connect(lambda percent, text: self._on_progress(percent, text, worker))
-        worker.succeeded.connect(lambda result: self._on_done(result, worker))
+        worker.succeeded.connect(lambda result: done(result, worker))
         worker.failed.connect(lambda text: self._on_failed(text, worker))
         worker.finished.connect(lambda: self._on_worker_finished(worker))
-        self._worker, self._after, self._running_key = worker, after, (state, state_key(state))
+        self._worker, self._after, self._running_key = worker, after, (worker.state, state_key(worker.state))
         self._set_running(True)
-        self._set_status("Checking the job..." if stage == "check" else "Calculating the toolpaths...")
+        self._set_status(status)
         worker.start()
 
     def _cancel(self):
@@ -4994,6 +5784,7 @@ class CamDialog(QDialog):
 
     def _set_running(self, running):
         self._pause_main_redraw(running)
+        self._focus_view()                         # (much is disabled now, or Cancel goes away)
         for act in (self.act_new, self.act_save, self.act_import, self.act_update, self.act_stock,
                     self.act_work_origin, self.act_pick, *self._add_actions, self.act_generate, self.act_check,
                     self.act_export, self.act_tools, self.act_machine, self.act_show_all):
@@ -5001,6 +5792,9 @@ class CamDialog(QDialog):
         self.import_menu.setEnabled(not running)
         self._update_history_actions()
         self._left_content.setEnabled(not running)
+        for widget in (*self._play_buttons, self.act_cut, self.stock_menu, self.btn_crash):
+            widget.setEnabled(not running)
+        self.slider.setEnabled(self._timeline is not None and not (running and self._preparing()))
         self._update_buttons()
         self.progress.setVisible(running)
         self.btn_cancel.setVisible(running)
@@ -5026,7 +5820,7 @@ class CamDialog(QDialog):
         self._programs = result["programs"]
         self._programs_key = (tuple(self._results[op["uid"]]["key"] for op in enabled_operations(self.job)
                                     if op["uid"] in self._results), result["output_key"])
-        self._line_maps = {}
+        self._line_maps, self._line_tables = {}, {}
         if result["issues"] is not None:
             self._issues, self._issues_key = result["issues"], self._programs_key
         self._refresh_results()
@@ -5049,7 +5843,7 @@ class CamDialog(QDialog):
         self._after = ""
         if text:
             self._set_status("Stopped: " + text)
-            QMessageBox.warning(self, "Toolpaths not possible", text)
+            QMessageBox.warning(self, "Playback not possible" if self._preparing() else "Toolpaths not possible", text)
         else:
             self._set_status("Cancelled")
 
@@ -5061,8 +5855,14 @@ class CamDialog(QDialog):
         self._running_key = None
         self._set_running(False)
         after, self._after = self._after, ""
+        if self._play is not None and not self._play.compared and self._stock_kind() == sim.COMPARED:
+            self._color_actions[sim.MATERIAL].setChecked(True)     # (the comparison was cancelled)
+        self._refresh_cut_stock()
+        self._programs_fit()                       # (it may have been about to be written)
         if after == "export":
             self._finish_export()
+        elif after == "play":
+            self._play_on()
 
     # ── export ────────────────────────────────────────────────────────────────
     def _export(self):

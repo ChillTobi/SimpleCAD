@@ -1213,6 +1213,64 @@ class Conduction(unittest.TestCase):
         self.assertIn("condense on the parts around the air above it)", line)
         self.assertNotIn(": )", line)
 
+    def test_cold_bath_beside_a_warm_one_under_a_lid(self):
+        # a plastic container with a low partition: water on a floor plate with 5 W on one
+        # side, water on an unheated plate on the other, 10 mm lower. Under a lid with a slot
+        # of 10 mm, and under a plate 3 mm above the rim, the air of the container holds more
+        # vapour than the cold water can give off, so the warm water reads the same whether
+        # the cold one is set to evaporate or not: 63.7 and 65.2 °C. (What leaves through the
+        # opening was estimated from the free evaporation of both: the cold water was
+        # credited with 0.14 W under the slot and the warm one read 65.0 for 63.8 °C. And the
+        # plate above the cold water took vapour only while that one evaporated as well:
+        # 65.2 for 66.2 °C.)
+        def container(top):
+            return [((38.5, 34, 3), (-20.75, 0, -18.5), 5.0, "Aluminium"), ((38.5, 34, 3), (20.75, 0, -18.5), 0.0, "Aluminium"),
+                    ((3, 34, 25), (0, 0, -7.5), 0.0, "ABS"),
+                    ((3, 34, 40), (-41.5, 0, 0), 0.0, "ABS"), ((3, 34, 40), (41.5, 0, 0), 0.0, "ABS"),
+                    ((86, 3, 40), (0, -18.5, 0), 0.0, "ABS"), ((86, 3, 40), (0, 18.5, 0), 0.0, "ABS")] + top
+
+        tops = {"slot": ([((38, 40, 3), (-24, 0, 21.5), 0.0, "ABS"), ((38, 40, 3), (24, 0, 21.5), 0.0, "ABS")], 63.7),
+                "cover": ([((100, 60, 3), (0, 0, 24.5), 0.0, "ABS")], 65.2)}
+        for name, (top, expected) in tops.items():
+            found = [solve(container(top), "thermal", cell_mm=2.0, conditions=[
+                ("bath", ((0, TOP),), {"fill_auto": False, "fill_z": 0.0, "evaporation": True}),
+                ("bath", ((1, TOP),), {"fill_auto": False, "fill_z": -10.0, "evaporation": on})]) for on in (True, False)]
+            warm = [result["liquids"][0]["t_liquid"] for result in found]
+            self.assertAlmostEqual(warm[0], warm[1], delta=0.3, msg=name)
+            self.assertAlmostEqual(warm[0], expected, delta=1.5, msg=name)
+            self.assertLess(found[0]["liquids"][1]["evaporation"], 0.01, name)
+            self.assertLess(abs(found[0]["balance_error"]), 0.001, name)
+
+    def test_plate_above_a_bath_in_a_housing(self):
+        # a cup with 5 W in a closed plastic housing, the water 2 mm below its rim, and a
+        # plastic plate of the size of the cup lying above it, held by nothing: the vapour has
+        # to leave the layer of air below the plate past the rim of the cup. Airflow solver
+        # (60 000 cells; 200 000 for the first two): 71.2 (70.5) °C without the plate, 87.9
+        # (87.4) °C with it 2 mm above the rim, 82.3 °C with it 4 mm above and 71.2 °C 14 mm
+        # above; here 67.5, 87.4, 80.6 and 67.2 °C. (The layer below the plate counted as the
+        # way of the vapour into all the air of the housing: 61.9 °C with the plate 2 mm above
+        # the rim, cooler than without it.)
+        housing = [((84, 64, 2), (0, 0, -31), 0.0, "ABS"), ((84, 64, 2), (0, 0, 41), 0.0, "ABS"),
+                   ((2, 64, 70), (-41, 0, 5), 0.0, "ABS"), ((2, 64, 70), (41, 0, 5), 0.0, "ABS"),
+                   ((80, 2, 70), (0, -31, 5), 0.0, "ABS"), ((80, 2, 70), (0, 31, 5), 0.0, "ABS")]
+
+        def run(underside):
+            plate = [] if underside is None else [((40, 40, 2), (0, 0, underside + 1.0), 0.0, "ABS")]
+            return solve(cup(40, 40, 40, 3, 5.0) + housing + plate, "thermal", cell_mm=2.0, conditions=[
+                ("bath", (TOP,), {"fill_auto": False, "fill_z": 18.0, "evaporation": True})])
+
+        bare, close, near, far = run(None), run(22.0), run(24.0), run(34.0)
+        self.assertAlmostEqual(bare["liquids"][0]["t_liquid"], 67.5, delta=1.5)
+        self.assertAlmostEqual(close["liquids"][0]["t_liquid"], 87.9, delta=4.0)
+        self.assertAlmostEqual(near["liquids"][0]["t_liquid"], 82.3, delta=4.0)
+        self.assertAlmostEqual(far["liquids"][0]["t_liquid"], bare["liquids"][0]["t_liquid"], delta=2.0)
+        self.assertLess(close["liquids"][0]["evaporation"], 0.7 * bare["liquids"][0]["evaporation"])
+        for result in (bare, close, near, far):
+            self.assertLess(abs(result["balance_error"]), 0.001)
+            self.assertAlmostEqual(result["liquids"][0]["condensed"], result["liquids"][0]["evaporation"], delta=1e-6)
+        self.assertTrue(any("a part lies 4 mm above its surface" in message for message in close["messages"]))
+        self.assertFalse(any("above its surface" in message for message in bare["messages"]))
+
     def test_vapour_between_plates(self):
         # a sealed cell: water on a floor held at 40 °C under a lid held at 30 °C, 6 mm of
         # still air between them and walls that conduct nothing. The vapour diffuses from the
@@ -2046,6 +2104,38 @@ class Airflow(unittest.TestCase):
             found.append((double["condensed"], single["condensed"]))
         self.assertAlmostEqual(found[0][0], found[1][0], delta=0.05 * found[0][0])
         self.assertAlmostEqual(found[0][1], found[1][1], delta=0.05 * found[0][1])
+
+    def test_bath_that_gives_and_takes_vapour(self):
+        # one bath condition over a cup with 5 W closed by its own lid and over the unheated
+        # side of a closed container, whose floor is held at 10 °C; a second liquid with 5 W
+        # on the other side of that container. The first liquid gives off 0.70 W under the lid
+        # of its cup, all of which condense on that lid, and takes 0.30 W of the vapour of
+        # the second one in the container: its evaporation reads the 0.40 W left, and its
+        # figure for the condensation the 0.70 W on its lid. (Limited to its evaporation over
+        # all its surfaces it read 0.40 W, and the liquids' figures were 0.30 W short of the
+        # line Condensation.)
+        blocks = [((38.5, 34, 3), (-20.75, 0, -18.5), 0.0, "Aluminium"), ((38.5, 34, 3), (20.75, 0, -18.5), 5.0, "Aluminium"),
+                  ((3, 34, 25), (0, 0, -7.5), 0.0, "ABS"),
+                  ((3, 34, 40), (-41.5, 0, 0), 0.0, "ABS"), ((3, 34, 40), (41.5, 0, 0), 0.0, "ABS"),
+                  ((86, 3, 40), (0, -18.5, 0), 0.0, "ABS"), ((86, 3, 40), (0, 18.5, 0), 0.0, "ABS"),
+                  ((86, 40, 3), (0, 0, 21.5), 0.0, "ABS")] + \
+            [(size, (at[0] - 110.0, at[1], at[2]), power, material) for size, at, power, material in cup(40, 40, 40, 3, 5.0)] + \
+            [((40, 40, 3), (-110.0, 0, 21.5), 0.0, "ABS")]
+        bath = {"fill_auto": False, "fill_z": 0.0, "evaporation": True}
+        result = solve(blocks, "airflow", flow_max_cells=20000, flow_space=25.0, flow_above=60.0, flow_below=15.0,
+                       conditions=[("bath", (TOP, (8, TOP)), dict(bath)), ("bath", ((1, TOP),), dict(bath)),
+                                   ("fixed", ((0, BOTTOM),), {"temperature_c": 10.0})])
+        self.assertTrue(result["converged"], result["messages"])
+        parts = {entry["name"]: entry["heat"] for entry in result["condensation"]}
+        double, single = result["liquids"]
+        self.assertAlmostEqual(double["condensed"], parts["B13"], delta=0.01 * parts["B13"])
+        self.assertGreater(double["condensed"], double["evaporation"] + 0.2)
+        self.assertGreater(double["evaporation"], 0.2)
+        self.assertAlmostEqual(double["condensed"] + single["condensed"], sum(parts.values()),
+                               delta=0.01 * sum(parts.values()))
+        line = next(text for text in result["summary"] if text.startswith("Liquid bath 'C0'"))
+        self.assertIn("W given off, of which", line)
+        self.assertIn("of the vapour of a warmer liquid that it takes", line)
 
     def test_baths_under_a_lid_and_open(self):
         # two cups in one room, 70 mm apart: one with 1 W under a plastic lid with a hole of

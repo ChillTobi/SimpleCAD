@@ -7996,6 +7996,9 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
     def face_coefficients(T):
         """(convection h, radiation h) per exposed face for the nodal temperatures T."""
         face_t = T[face_nodes].mean(1)
+        # (the open surfaces as far as they give vapour into the air above them, see
+        # dew_coefficients)
+        counts = np.ones(len(face_t)) if dew is None else dew["weight"]
         if settings["convection"] == "fixed":
             convection = np.full(len(face_t), max(0.0, settings["h"]))
         else:
@@ -8040,9 +8043,6 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                 own = np.maximum(np.maximum(face_t[plume_faces] - ambient, below), 1e-9)
                 draught = 1.0 - (1.0 - draught) * (below / own) ** PLUME_OWN
                 convection[plume_faces] /= 1.0 - draught * warmer / own
-            # (the open surfaces as far as they give vapour into the air above them, see
-            # dew_coefficients)
-            counts = np.ones(len(face_t)) if dew is None else dew["weight"]
             if gaps is not None and len(gaps["lower"]):
                 # the faces of a narrow horizontal gap: of their free-air convection the share
                 # stays by which the air in the gap is exchanged (see _gap_share); the rest of

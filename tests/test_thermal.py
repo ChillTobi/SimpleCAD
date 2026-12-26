@@ -1378,6 +1378,18 @@ class Conduction(unittest.TestCase):
         self.assertAlmostEqual(bath["t_liquid"], 63.5, delta=2.5)
         self.assertAlmostEqual(bath["evaporation"], 0.38, delta=0.06)
 
+    def test_bath_with_a_fixed_coefficient(self):
+        # with a fixed coefficient the evaporation follows from that coefficient. (The weights
+        # of the surfaces were once set in the branch of the natural convection only: every
+        # run with a fixed coefficient and an evaporating liquid in the open air stopped.)
+        for level, expected in ((20.0, 55.9), (10.0, 54.7)):
+            result = solve(cup(40, 40, 40, 3, 5.0), "thermal", cell_mm=2.0, convection="fixed", h=8.0, conditions=[
+                ("bath", (TOP,), {"fill_auto": False, "fill_z": level, "evaporation": True})])
+            bath = result["liquids"][0]
+            self.assertAlmostEqual(bath["t_liquid"], expected, delta=1.0)
+            self.assertGreater(bath["evaporation"], 1.0)
+            self.assertLess(abs(result["balance_error"]), 0.001)
+
     def test_spaces_with_conditions(self):
         # a plastic cup whose walls are insulated, its aluminium floor gives off 2 W: no face
         # along the rim warms the air that comes in, so it comes in fresh. (The mesh leaves a

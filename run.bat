@@ -1,8 +1,11 @@
 @echo off
 cd /d "%~dp0"
-if not exist ".venv\Scripts\python.exe" (
+if not exist ".venv\Scripts\pythonw.exe" (
     echo [error] .venv not found. Run: python build.py --venv
+    pause
     exit /b 1
 )
 call .venv\Scripts\activate.bat
-python SimpleCAD.py
+rem pythonw has no console; "start" lets this window close right away.
+rem Errors are written to simplecad_error.txt. To see output: python SimpleCAD.py
+start "" ".venv\Scripts\pythonw.exe" SimpleCAD.py

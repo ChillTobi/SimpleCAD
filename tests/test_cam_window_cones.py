@@ -660,7 +660,7 @@ class ConeWindowCase(base.WindowCase):
         try:
             sized.setPixelSize(12)
             self.app.setFont(sized)
-            self.assertEqual(cam._field_width(), cam.FIELD_WIDTH)
+            self.assertEqual(cam._field_width(), cad.ui_px(cam.FIELD_WIDTH))
             sized.setPixelSize(24)
             self.app.setFont(sized)
             form = cam._Form()
@@ -714,6 +714,59 @@ class ConeWindowCase(base.WindowCase):
         finally:
             self.app.setStyleSheet(sheet)
             self.app.setPalette(palette)
+
+    def test_number_fields_of_the_other_windows_have_arrows(self):
+        """nothing in the style of a single window or field takes them away"""
+        sheet, palette = self.app.styleSheet(), self.app.palette()
+        try:
+            cad._apply_dark_theme(self.app)
+            window = cad.MainWindow()
+            simulation = cad.load_addon("simplecad_simulation")
+            for root in (window, cad.AssemblyDialog(window), simulation.ThermalDialog(window), cad.FanDialog(window)):
+                spins = root.findChildren(cam.QAbstractSpinBox)
+                self.assertGreater(len(spins), 3)
+                for spin in spins:
+                    spin.ensurePolished()
+                    spin.resize(max(spin.sizeHint().width(), 80), spin.sizeHint().height())
+                    image, middle = spin.grab().toImage(), spin.height() // 2
+                    for half, rows in enumerate((range(2, middle - 1), range(middle + 1, 2 * middle - 2))):
+                        spans = []
+                        for y in rows:
+                            seen = [x for x in range(spin.width() - 14, spin.width() - 2)
+                                    if image.pixelColor(x, y).lightness() > 80]
+                            spans += [seen[-1] - seen[0]] if seen else []
+                        self.assertTrue(spans, (type(root).__name__, spin.toolTip()))
+                        self.assertTrue(spans[0] < spans[-1] if half == 0 else spans[0] > spans[-1],
+                                        (type(root).__name__, spin.toolTip(), spans))
+        finally:
+            self.app.setStyleSheet(sheet)
+            self.app.setPalette(palette)
+
+    def test_toolbar_follows_the_screen(self):
+        """larger buttons on a screen with more dots, smaller ones when the window has no room for all"""
+        scale, sizes = cad.ui_scale, []
+        try:
+            for factor in (1.0, 1.5):
+                cad.ui_scale = lambda: factor
+                dialog = cam.CamDialog(cad.MainWindow())
+                dialog.show()
+                narrow = dialog.minimumSizeHint().width()
+                for width in (4000, 1700, 1366, narrow):
+                    dialog.resize(width, 860)
+                    self.app.processEvents()
+                    bar = dialog._toolbar
+                    for button, full in dialog._toolbar_buttons:
+                        self.assertTrue(button.isVisible(), (factor, width, button.toolTip()))
+                        self.assertLessEqual(button.mapTo(bar, cam.QPoint(button.width(), 0)).x(), bar.width())
+                        self.assertLess(button.iconSize().height(), button.height())
+                        if width in (4000, narrow):
+                            self.assertEqual(button.size() == full, width == 4000, (factor, width))
+                    if width == 4000:
+                        sizes.append(button.height())
+                dialog.close()
+        finally:
+            cad.ui_scale = scale
+        self.assertGreater(sizes[1], 1.3 * sizes[0])
 
     def test_nothing_in_the_job_panel_is_cut_off(self):
         """every page, in a small and in large fonts: whole entries, no scrolling sideways"""

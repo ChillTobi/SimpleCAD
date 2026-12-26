@@ -5,4 +5,6 @@ if [ ! -f ".venv/bin/python" ]; then
     exit 1
 fi
 source .venv/bin/activate
-python SimpleCAD.py
+# Detached, so the shell / terminal window can close while SimpleCAD keeps running.
+# Errors are written to simplecad_error.txt. To see output: python SimpleCAD.py
+nohup python SimpleCAD.py </dev/null >/dev/null 2>&1 &

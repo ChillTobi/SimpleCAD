@@ -2380,7 +2380,7 @@ class MotionPlot(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setMinimumHeight(170)
+        self.setMinimumHeight(cad.ui_px(170))
         self._times, self._curves, self._unit, self._cursor = None, [], "", None
         self._clock, self._x_unit = None, "s"
 
@@ -2490,7 +2490,7 @@ def attach(dialog):
 def _hint(text):
     label = QLabel(text)
     label.setWordWrap(True)
-    label.setStyleSheet("color:#aab2bd;font-size:9px;")
+    label.setStyleSheet("color:#aab2bd;font-size:6.75pt;")
     return label
 
 
@@ -2502,8 +2502,7 @@ def _spin(low, high, suffix, step=1.0, decimals=3, width=None):
     spin.setSingleStep(step)
     spin.setSuffix(suffix)
     spin.setKeyboardTracking(False)
-    if width:
-        spin.setFixedWidth(width)
+    cad.ui_spin_width(spin)
     return spin
 
 
@@ -2713,14 +2712,14 @@ class MotionController(QObject):
         row.setContentsMargins(4, 0, 4, 2)
         self.btn_play = QPushButton()
         self.btn_play.setIcon(d.style().standardIcon(QStyle.SP_MediaPlay))
-        self.btn_play.setFixedWidth(34)
+        self.btn_play.setFixedWidth(cad.ui_px(34))
         self.btn_play.setToolTip("Play / pause")
         self.btn_play.clicked.connect(self._toggle_play)
         self.sl_time = QSlider(Qt.Horizontal)
         self.sl_time.setRange(0, 0)
         self.sl_time.valueChanged.connect(self._on_slider)
         self.lbl_time = QLabel("t = —")
-        self.lbl_time.setMinimumWidth(130)
+        self.lbl_time.setMinimumWidth(cad.ui_px(130))
         self.cb_speed = QComboBox()
         for speed in PLAYBACK_SPEEDS:
             self.cb_speed.addItem(f"{speed:g}×", speed)
@@ -2753,7 +2752,9 @@ class MotionController(QObject):
                                 ("✖", "Delete the motion study", self._delete_study)):
             button = QPushButton(text)
             button.setToolTip(tip)
-            button.setFixedWidth(28 if len(text) == 1 else 62)
+            button.ensurePolished()
+            button.setFixedWidth(max(cad.ui_px(28 if len(text) == 1 else 62),
+                                     button.fontMetrics().horizontalAdvance(text) + cad.ui_px(14)))
             button.clicked.connect(lambda _c=False, s=slot: s())
             study_row.addWidget(button)
         layout.addLayout(study_row)
@@ -2762,7 +2763,7 @@ class MotionController(QObject):
         self.tree.setTextElideMode(Qt.ElideNone)          # whole names, scroll sideways instead
         self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeToContents)
         self.tree.header().setStretchLastSection(False)
-        self.tree.setFixedHeight(190)
+        self.tree.setFixedHeight(cad.ui_px(190))
         self.tree.itemSelectionChanged.connect(self._on_tree_selected)
         self.tree.itemChanged.connect(self._on_tree_changed)
         layout.addWidget(self.tree)
@@ -2783,7 +2784,7 @@ class MotionController(QObject):
         layout.addWidget(self.pages)
         layout.addWidget(self._settings_box())
         self.lbl_dof = _hint("")
-        self.lbl_dof.setStyleSheet("color:#9fd0ff;font-size:9px;")
+        self.lbl_dof.setStyleSheet("color:#9fd0ff;font-size:6.75pt;")
         layout.addWidget(self.lbl_dof)
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
@@ -2793,7 +2794,7 @@ class MotionController(QObject):
         self.txt_messages = QPlainTextEdit()
         self.txt_messages.setReadOnly(True)
         self.txt_messages.setFont(QFont("Consolas", 8))
-        self.txt_messages.setMinimumHeight(110)
+        self.txt_messages.setMinimumHeight(cad.ui_px(110))
         layout.addWidget(self.txt_messages)
         plot_row = QHBoxLayout()
         self.cb_series = QComboBox()
@@ -2816,6 +2817,7 @@ class MotionController(QObject):
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
         scroll.setWidget(panel)
+        cad.ui_fit_scroll(scroll)
         self.tab = scroll
         self._style_checks(panel)
 
@@ -2922,7 +2924,7 @@ class MotionController(QObject):
         form.addRow(self.chk_coupling_reverse)
         self.txt_cam_table = QPlainTextEdit()
         self.txt_cam_table.setFont(QFont("Consolas", 8))
-        self.txt_cam_table.setFixedHeight(100)
+        self.txt_cam_table.setFixedHeight(cad.ui_px(100))
         self.txt_cam_table.setPlaceholderText("cam angle °, lift of the follower mm — one pair per "
                                               "line, e.g.\n0, 0\n90, 5\n180, 10\n270, 5")
         self._cam_label = QLabel("Lift table:")
@@ -2964,7 +2966,7 @@ class MotionController(QObject):
         form.addRow(self._period_label, self.sp_driver_period)
         self.txt_driver_table = QPlainTextEdit()
         self.txt_driver_table.setFont(QFont("Consolas", 8))
-        self.txt_driver_table.setFixedHeight(90)
+        self.txt_driver_table.setFixedHeight(cad.ui_px(90))
         self.txt_driver_table.setPlaceholderText("time s, position (° or mm) — one pair per line")
         self._table_label = QLabel("Table:")
         form.addRow(self._table_label, self.txt_driver_table)
@@ -3052,7 +3054,7 @@ class MotionController(QObject):
         form.addRow(self._spring_max_label, self.sp_spring_max)
         self.txt_spring_table = QPlainTextEdit()
         self.txt_spring_table.setFont(QFont("Consolas", 8))
-        self.txt_spring_table.setFixedHeight(70)
+        self.txt_spring_table.setFixedHeight(cad.ui_px(70))
         self.txt_spring_table.setPlaceholderText("optional: length mm, force N — one pair per line\n"
                                                  "(a progressive or gas spring; replaces the rate)")
         form.addRow("Table:", self.txt_spring_table)
@@ -3079,7 +3081,7 @@ class MotionController(QObject):
         self.sp_steps.setRange(1, 10000)
         self.sp_steps.setSingleStep(10)
         self.sp_steps.setKeyboardTracking(False)
-        self.sp_steps.setFixedWidth(110)
+        self.sp_steps.setFixedWidth(cad.ui_px(110))
         self.sp_steps.setToolTip("Time steps (frames) of the motion")
         form.addRow("Steps:", self.sp_steps)
         self.cb_forces = QComboBox()
@@ -3099,13 +3101,13 @@ class MotionController(QObject):
         self.sp_substeps.setRange(0, 2000)
         self.sp_substeps.setSpecialValueText("auto")
         self.sp_substeps.setKeyboardTracking(False)
-        self.sp_substeps.setFixedWidth(110)
+        self.sp_substeps.setFixedWidth(cad.ui_px(110))
         self.sp_substeps.setToolTip("Dynamics: time steps between two frames. auto = about "
                                     f"{DYNAMICS_PER_PERIOD} per cycle of the fastest spring swing")
         self._substeps_label = QLabel("Time steps:")
         form.addRow(self._substeps_label, self.sp_substeps)
         self.lst_ground = QListWidget()
-        self.lst_ground.setFixedHeight(80)
+        self.lst_ground.setFixedHeight(cad.ui_px(80))
         self.lst_ground.setToolTip("Fixed parts (the frame of the mechanism); without one, the "
                                    "base part of the first joint stays fixed")
         self.lst_ground.itemChanged.connect(self._settings_edited)
@@ -5124,7 +5126,8 @@ class MotionController(QObject):
                     fps = max(1.0, 1000.0 / frame_ms)
                     subprocess.run([ffmpeg, "-y", "-loglevel", "error", "-framerate", f"{fps:.4f}",
                                     "-i", os.path.join(folder, "frame_%05d.png"), "-pix_fmt", "yuv420p",
-                                    "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", path], check=True)
+                                    "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", path], check=True,
+                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 finally:
                     shutil.rmtree(folder, ignore_errors=True)
             else:

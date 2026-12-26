@@ -2163,13 +2163,14 @@ class CamView3D(cad.AssemblyView3D):
 
 # ── small helpers (as in the Simulation add-on, so CAM runs without it) ───────
 HINT_COLOR, WARNING_COLOR, ERROR_COLOR, OK_COLOR = "#aab2bd", "#ffb454", "#ff6b6b", "#7fd88f"
-FIELD_WIDTH = 180          # px, one width for all fields of the property pages (see _field_width)
+TOOLBAR_SMALLEST = 22      # px, height of a toolbar button in a very narrow window
+FIELD_WIDTH = 180          # px at 96 dpi, one width for all fields of the property pages (see _field_width)
 
 
 def _field_width():
     """FIELD_WIDTH, and more with a large font: the longest automatic value has to be seen as a whole."""
     longest = QFontMetrics(QApplication.font()).horizontalAdvance("auto  10000 mm/min")
-    return max(FIELD_WIDTH, longest + 64)          # (margins and arrows)
+    return max(cad.ui_px(FIELD_WIDTH), longest + cad.ui_px(64))          # (margins and arrows)
 
 
 def _combo_width(combo):
@@ -2357,19 +2358,20 @@ def _spin(minimum, maximum, suffix="", step=1.0, decimals=3, width=None):
 
 def _set_spin_width(spin, width):
     # (the application's style caps number fields at 63 px; widths here are without padding)
-    spin.setStyleSheet(f"QAbstractSpinBox {{ min-width:{width - 25}px; max-width:{width - 25}px; }}")
+    inner = width - cad.ui_px(25)
+    spin.setStyleSheet(f"QAbstractSpinBox {{ min-width:{inner}px; max-width:{inner}px; }}")
 
 
 def _header(text):
     label = QLabel(f"<b>{text}</b>")
-    label.setStyleSheet("color:#e2e5e9; padding-top:6px;")
+    label.setStyleSheet(cad.scale_qss("color:#e2e5e9; padding-top:6px;"))
     return label
 
 
 def _hint(text=""):
     label = QLabel(text)
     label.setWordWrap(True)
-    label.setStyleSheet(f"color:{HINT_COLOR}; font-size:11px;")
+    label.setStyleSheet(f"color:{HINT_COLOR}; font-size:8.25pt;")
     return label
 
 
@@ -2390,12 +2392,12 @@ def _collapsible_panel(title_text, content):
     layout.setSpacing(0)
     title_bar = QWidget(panel)
     title_bar.setObjectName("camPanelTitleBar")
-    title_bar.setStyleSheet(
+    title_bar.setStyleSheet(cad.scale_qss(
         "QWidget#camPanelTitleBar { background:#292e36; border-bottom:1px solid #3b424d; }"
         "QLabel { color:#e2e5e9; font-weight:bold; }"
         "QToolButton { padding:0; margin:0; min-width:16px; max-width:16px; "
-        "min-height:16px; max-height:16px; }")
-    title_bar.setFixedHeight(24)
+        "min-height:16px; max-height:16px; }"))
+    title_bar.setFixedHeight(cad.ui_px(24))
     title_layout = QHBoxLayout(title_bar)
     title_layout.setContentsMargins(6, 1, 4, 1)
     title_layout.setSpacing(4)
@@ -2403,7 +2405,7 @@ def _collapsible_panel(title_text, content):
     title.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
     title_layout.addWidget(title)
     button = QToolButton(title_bar)
-    button.setFixedSize(18, 18)
+    button.setFixedSize(cad.ui_px(18), cad.ui_px(18))
     button.setAutoRaise(True)
     button.setArrowType(Qt.DownArrow)
     button.setToolTip("Collapse panel")
@@ -2429,7 +2431,7 @@ class _Form(QWidget):
         self.grid.setContentsMargins(6, 4, 6, 6)
         self.grid.setHorizontalSpacing(8)
         self.grid.setVerticalSpacing(5)
-        self.grid.setColumnMinimumWidth(0, 92)
+        self.grid.setColumnMinimumWidth(0, cad.ui_px(92))
         self.grid.setColumnMinimumWidth(1, _field_width())
         self.grid.setColumnStretch(2, 1)      # nothing moves when the panel gets wider
         self.fields, self._rows, self._loading = {}, {}, False
@@ -2446,7 +2448,7 @@ class _Form(QWidget):
         captions = [row[0] for row in self._rows.values() if len(row) == 2 and row[1] not in self._long]
         for caption in captions:
             caption.ensurePolished()
-        self.grid.setColumnMinimumWidth(0, max([92] + [caption.sizeHint().width() for caption in captions]))
+        self.grid.setColumnMinimumWidth(0, max([cad.ui_px(92)] + [caption.sizeHint().width() for caption in captions]))
         self.grid.setColumnMinimumWidth(1, width)
         for widget in self._stretched:
             widget.setMinimumWidth(width)
@@ -2612,7 +2614,7 @@ class LibraryDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Tool library and machines")
         self.setWindowIcon(_icon("tools"))
-        self.resize(1010, 700)
+        cad.ui_resize(self, 1010, 700)
         self.items = {"tools": copy.deepcopy(LIBRARY["tools"]),
                       "machines": copy.deepcopy(LIBRARY["machines"])}
         self._current = {"tools": None, "machines": None}
@@ -2652,10 +2654,10 @@ class LibraryDialog(QDialog):
                 table.setMinimumWidth(bar + 8 + sum(
                     max(table.sizeHintForColumn(column), table.horizontalHeader().sectionSizeHint(column)) + 6
                     for column in range(table.columnCount())))
-            names = min(max(405, listing.sizeHintForColumn(0) + bar + 12), 700)     # (a name is free text)
+            names = min(max(cad.ui_px(405), listing.sizeHintForColumn(0) + bar + 12), cad.ui_px(700))  # (a name is free text)
             listing.setMinimumWidth(names)
             wide = max(wide, names + self.forms[key].minimumSizeHint().width() + bar + 100)
-        self.resize(min(max(1010, wide), QApplication.desktop().availableGeometry(self).width()), 700)
+        self.resize(min(max(self.width(), wide), QApplication.desktop().availableGeometry(self).width()), self.height())
 
     def showEvent(self, e):
         super().showEvent(e)
@@ -2666,7 +2668,7 @@ class LibraryDialog(QDialog):
         row = QHBoxLayout(page)
         left = QVBoxLayout()
         listing = QListWidget()
-        listing.setMinimumWidth(405)               # (a cone tool has more to say)
+        listing.setMinimumWidth(cad.ui_px(405))               # (a cone tool has more to say)
         listing.currentRowChanged.connect(lambda index: self._show(key, index))
         self.lists[key] = listing
         left.addWidget(listing, 1)
@@ -2722,14 +2724,14 @@ class LibraryDialog(QDialog):
             item = QTableWidgetItem(material)
             item.setFlags(Qt.ItemIsEnabled)
             table.setItem(row, 0, item)
-            fields = (_spin(0.0, 5000.0, "", 10.0, 0, 110), _spin(0.0, 10.0, "", 0.005, 4, 110))
+            fields = (_spin(0.0, 5000.0, "", 10.0, 0, cad.ui_px(110)), _spin(0.0, 10.0, "", 0.005, 4, cad.ui_px(110)))
             for column, field in enumerate(fields):
                 field.setSpecialValueText("—")
                 field.valueChanged.connect(lambda _value, m=material: self._data_edited(m))
                 table.setCellWidget(row, column + 1, field)
             self.data_fields[material] = fields
-            table.setRowHeight(row, 30)
-        table.setFixedHeight(30 * len(MATERIALS) + 34)
+            table.setRowHeight(row, cad.ui_px(30))
+        table.setFixedHeight(cad.ui_px(30) * len(MATERIALS) + cad.ui_px(34))
         form.wide(table)
         form.wide(_button("Suggested values for this diameter", self._suggest,
                           "Careful starting values: carbide end mills, HSS drills, light hobby router"))
@@ -2991,7 +2993,7 @@ class StockLegend(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedWidth(156)
+        self.setFixedWidth(cad.ui_px(156))
         self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
         self.rows = []
         self.hide()
@@ -3005,19 +3007,20 @@ class StockLegend(QWidget):
     def paintEvent(self, _event):
         painter = QPainter(self)
         painter.fillRect(self.rect(), QColor("#1c1c21"))
-        font, y = QFont(self.font()), 8
+        px = cad.ui_px
+        font, y = QFont(self.font()), px(8)
         for color, text in self.rows:
             font.setBold(color is None)
             painter.setFont(font)
-            y += 6 if color is None and y > 8 else 0
-            left = 8 if color is None else 30
+            y += px(6) if color is None and y > px(8) else 0
+            left = px(8) if color is None else px(30)
             if color is not None:
-                painter.fillRect(QRectF(10, y + 3, 14, 12), QColor.fromRgbF(*color))
+                painter.fillRect(QRectF(px(10), y + px(3), px(14), px(12)), QColor.fromRgbF(*color))
             painter.setPen(QColor("#e2e5e9"))
-            space = QRectF(left, y, self.width() - left - 4, 200)
+            space = QRectF(left, y, self.width() - left - px(4), px(200))
             flags = int(Qt.AlignLeft | Qt.AlignTop | Qt.TextWordWrap)
             painter.drawText(space, flags, text)
-            y += max(18, int(painter.boundingRect(space, flags, text).height()) + 3)
+            y += max(px(18), int(painter.boundingRect(space, flags, text).height()) + px(3))
 
 
 def _outline(loop):
@@ -3055,8 +3058,7 @@ class CamDialog(QDialog):
         self.setWindowIcon(_icon("cam.png"))
         self.setWindowFlags(Qt.Window | Qt.WindowMinimizeButtonHint | Qt.WindowMaximizeButtonHint |
                             Qt.WindowCloseButtonHint | Qt.WindowSystemMenuHint)
-        room = QApplication.primaryScreen().availableGeometry()
-        self.resize(min(1710, room.width()), min(900, room.height()))    # the whole toolbar is seen
+        cad.ui_resize(self, 1710, 900)          # the whole toolbar in its usual size, if the screen has room for it
         self._build_ui()
         _no_default_buttons(self)
         self._wheel_guard = _guard_wheel(self)
@@ -3187,11 +3189,11 @@ class CamDialog(QDialog):
 
         toolbar = QToolBar(self)
         toolbar.setMovable(False)
-        toolbar.setIconSize(QSize(32, 32))
+        toolbar.setIconSize(QSize(cad.ui_px(32), cad.ui_px(32)))
         toolbar.setToolButtonStyle(Qt.ToolButtonIconOnly)
-        toolbar.setStyleSheet("QToolButton:checked{background:#315f94;border:1px solid #548ac2;"
-                              "border-radius:3px;} QToolBar{spacing:2px;} "
-                              "QToolBar::separator{width:1px;margin:5px 0;background:#3b424d;}")
+        toolbar.setStyleSheet(cad.scale_qss(
+            "QToolButton:checked{background:#315f94;border:1px solid #548ac2;border-radius:3px;} "
+            "QToolBar{spacing:2px;} QToolBar::separator{width:1px;margin:5px 0;background:#3b424d;}"))
         for act in (self.act_new, self.act_save, None, self.act_import, self.act_update, None,
                     self.act_undo, self.act_redo, self.act_remove, None, self.act_stock,
                     self.act_work_origin, None, self.act_pick, *self._add_actions, None,
@@ -3253,7 +3255,7 @@ class CamDialog(QDialog):
         left = QSplitter(Qt.Vertical)
         left.addWidget(explorer); left.addWidget(self.pages)
         left.setStretchFactor(0, 2); left.setStretchFactor(1, 3)
-        left.setSizes([300, 500])
+        left.setSizes([cad.ui_px(300), cad.ui_px(500)])
         self._left_content = left
 
         # middle: 3-D view with the move slider under it
@@ -3311,7 +3313,7 @@ class CamDialog(QDialog):
         self.list_messages.setResizeMode(QListWidget.Adjust)      # lines wrap anew with the width
         self.list_messages.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.list_messages.setTextElideMode(Qt.ElideNone)
-        self.list_messages.setStyleSheet("QListWidget::item { padding: 3px 2px; }")
+        self.list_messages.setStyleSheet(cad.scale_qss("QListWidget::item { padding: 3px 2px; }"))
         self.list_messages.itemClicked.connect(self._on_message_clicked)
         message_layout.addWidget(self.lbl_messages)
         message_layout.addWidget(self.list_messages, 1)
@@ -3339,10 +3341,10 @@ class CamDialog(QDialog):
 
         self.status = QLabel()
         self.status.setWordWrap(True)
-        self.status.setStyleSheet("color:#80c8ff;font-size:11px;")
+        self.status.setStyleSheet("color:#80c8ff;font-size:8.25pt;")
         self.lbl_time = QLabel()
         self.progress = QProgressBar()
-        self.progress.setRange(0, 100); self.progress.setFixedWidth(220); self.progress.hide()
+        self.progress.setRange(0, 100); self.progress.setFixedWidth(cad.ui_px(220)); self.progress.hide()
         self.btn_cancel, self.btn_close = _button("Cancel", self._cancel), _button("Close", self.close)
         self.btn_cancel.hide()
         self.btn_cancel.setFocusPolicy(Qt.TabFocus)  # (a click leaves the focus where it is, see focusNextPrevChild)
@@ -3362,11 +3364,36 @@ class CamDialog(QDialog):
             elif button.defaultAction() is self.act_cut:       # its colours at the button itself
                 button.setMenu(self.stock_menu)
                 button.setPopupMode(QToolButton.MenuButtonPopup)
+        self._toolbar = toolbar
+        self._toolbar_buttons = [(button, button.size()) for button in toolbar.findChildren(QToolButton)
+                                 if button.property("_enlarged_icon")]
         root.addWidget(toolbar)
         root.addWidget(split, 1)
         root.addLayout(bottom)
         for checkbox in self.findChildren(QCheckBox):       # as the object explorer
             cad._style_checkbox_like_explorer(checkbox)
+
+    def _fit_toolbar(self):
+        """The buttons in the size of the other windows; smaller ones when the window is too narrow for all of them,
+        so that none of them is hidden behind the arrow at the end of the toolbar."""
+        room = self._toolbar.contentsRect().width() - cad.ui_px(4)
+        now = sum(button.width() for button, _full in self._toolbar_buttons)
+        rest = self._toolbar.sizeHint().width() - now         # separators and gaps
+        share = (room - rest) / sum(full.width() for _button, full in self._toolbar_buttons)
+        smallest = TOOLBAR_SMALLEST
+        for button, full in self._toolbar_buttons:
+            size = max(min(full.height(), int(share * full.height())), min(smallest, full.height()))
+            if size != button.height():
+                button.setFixedSize(max(size, int(full.width() * size / full.height())), size)
+                button.setIconSize(QSize(size - 4, size - 4))
+                button.parentWidget().layout().activate()
+        self._toolbar.layout().invalidate()
+        self._toolbar.layout().activate()       # (at once, else the last buttons flicker)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self.layout().activate()                # (the toolbar has its new width now)
+        self._fit_toolbar()
 
     def _fit_job_panel(self, split):
         """The panel on the left is never narrower than what is in it, whatever the font and the style. It starts wide
@@ -3384,10 +3411,10 @@ class CamDialog(QDialog):
         names.addItems([tool_label(tool) for tool in LIBRARY["tools"]] +
                        [machine["name"] for machine in LIBRARY["machines"]])
         margins = self.forms["machine"].grid.contentsMargins()
-        wanted = _combo_width(names) + margins.left() + margins.right() + bar + 2
+        wanted = _combo_width(names) + cad.ui_px(6) + margins.left() + margins.right() + bar + 2
         room = max(self.width(), 1000)
-        wide = max(least, 352, min(wanted, int(0.36*room)))
-        split.setSizes([wide, max(room - wide - 360, 420), 360])
+        wide, right = max(least, cad.ui_px(352), min(wanted, int(0.40*room))), min(cad.ui_px(360), int(0.28*room))
+        split.setSizes([wide, max(room - wide - right - cad.ui_px(30), self.view.minimumWidth()), right])
 
     def _play_bar(self):
         """The time of the job under the view: buttons, speed and slider, below them where the tool is."""
@@ -3401,7 +3428,7 @@ class CamDialog(QDialog):
                                 ("end", "To the end", lambda: self._go_to(math.inf))):
             button = QToolButton()
             button.setIcon(_icon(icon))
-            button.setIconSize(QSize(18, 18))
+            button.setIconSize(QSize(cad.ui_px(18), cad.ui_px(18)))
             button.setToolTip(tip)
             button.setAutoRaise(True)
             button.clicked.connect(lambda _checked=False, slot=slot: (self._leave_field(), slot()))
@@ -3413,6 +3440,7 @@ class CamDialog(QDialog):
         for speed in SPEEDS:
             self.cb_speed.addItem(f"{speed}x", speed)
         self.cb_speed.setCurrentIndex(SPEEDS.index(20))
+        self.cb_speed.setMinimumWidth(_combo_width(self.cb_speed))
         self.cb_speed.activated.connect(lambda _index: self.view.setFocus())
         self.slider = TimeSlider(Qt.Horizontal)
         self.slider.setToolTip("Time of the job: click or drag to see the tool and the stock then; ← → go from move to "
@@ -3428,7 +3456,7 @@ class CamDialog(QDialog):
         for label in (self.lbl_move, self.lbl_next):
             label.setStyleSheet(f"color:{HINT_COLOR};")
             label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)      # (nothing moves with the text)
-        self.lbl_move.setMinimumWidth(max(330, self.fontMetrics().horizontalAdvance(
+        self.lbl_move.setMinimumWidth(max(cad.ui_px(330), self.fontMetrics().horizontalAdvance(
             "Chamfer 1: X -100.000  Y -100.000  Z -10.000  (rapid)")))
         self.lbl_next.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.btn_crash = _button("", self._next_crash, "To the next one")
@@ -3551,7 +3579,7 @@ class CamDialog(QDialog):
         if kind != "face":
             form.section("Geometry")
             form.geometry = QListWidget()
-            form.geometry.setFixedHeight(92)
+            form.geometry.setFixedHeight(cad.ui_px(92))
             form.geometry.setSelectionMode(QAbstractItemView.ExtendedSelection)
             form.geometry.setTextElideMode(Qt.ElideRight)
             form.geometry.itemSelectionChanged.connect(self._refresh_geometry_view)
@@ -4622,11 +4650,11 @@ class CamDialog(QDialog):
         layout = QVBoxLayout(dialog)
         layout.addWidget(QLabel(text))
         listing = QListWidget()
-        listing.setStyleSheet(
+        listing.setStyleSheet(cad.scale_qss(
             "QListWidget::indicator { width:15px; height:15px; border:2px solid rgb(28, 198, 251); "
             "border-radius:3px; background-color:#171a1f; }"
             "QListWidget::indicator:checked { background-color:rgb(28, 198, 251); image:none; }"
-            "QListWidget::indicator:unchecked { image:none; }")
+            "QListWidget::indicator:unchecked { image:none; }"))
         for label in labels:
             item = QListWidgetItem(label)
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
@@ -4637,7 +4665,7 @@ class CamDialog(QDialog):
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
-        dialog.resize(420, 360)
+        cad.ui_resize(dialog, 420, 360)
         if dialog.exec_() != QDialog.Accepted:
             return []
         return [row for row in range(listing.count()) if listing.item(row).checkState() == Qt.Checked]

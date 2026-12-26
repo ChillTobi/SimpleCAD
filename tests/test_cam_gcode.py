@@ -388,10 +388,20 @@ class Gouges(Base):
         p.line(z=-3).line(60).line(y=40).line(0).line(y=0).rapid(z=2)
         job = job_of(p.data)
         job["operations"][0]["side"] = "on"
+        # the way of the tool along the contours that are cut on their line
+        square = lambda x0, y0, x1, y1: [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+        p.data["lines"] = [{"region": [square(-3, -3, 63, 43), square(3, 3, 57, 37)[::-1]], "bottom": -3.0}]
         found = gcode.check(job, [p.data], self.part)
         self.assertEqual(codes(found, "error"), [])
         self.assertFound(found, "gouge", severity="warning")
         self.assertEqual(data["op"], "outline")
+        # beside its contour or below it a cut is an error, on the line or not
+        for change in ((0.3, 0, 0), (0, 0, -0.3)):
+            for problems in (gcode.check(job, [moved(p.data, change)], self.part),
+                             gcode.simulate(job, [moved(p.data, tuple(3*c for c in change))], self.part).problems):
+                self.assertFound(problems, "gouge", severity="error")
+        del p.data["lines"]
+        self.assertFound(gcode.check(job, [p.data], self.part), "gouge", severity="error")
 
     def test_height_map_finds_it_as_well(self):
         """the coarse test of the simulation, without the exact one"""

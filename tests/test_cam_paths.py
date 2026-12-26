@@ -14,6 +14,7 @@ import json
 import math
 import os
 import sys
+import time
 import types
 import unittest
 
@@ -1774,6 +1775,493 @@ class SolidCuts(Base):
             op = operation(job, "pocket", [self.REF], bottom="value", depth=3.0)
             _, path = self.make(job, op, g)
             self.exact(job, op, g, path, 3.0)
+
+
+class SketchAndPart(Base):
+    """Where a sketch lies on the part, what the part already has there and what other operations leave."""
+    REF = {"kind": "sketch", "name": "S", "loop": None}
+    NO_TABS = {"count": 0, "width": 5.0, "height": 1.0}
+
+    def plate(self):
+        return prism(0, 12, ("rect", 0, 0, 90, 60))
+
+    def run_job(self, part, tools, sketches, *steps, margin=(10, 10, 10, 10, 0, 1)):
+        """steps: (kind, geometry or f(PartGeometry), values) -> job, geometry, toolpaths, problems"""
+        job = make_job(part if isinstance(part, list) else [part], tools, sketches=sketches, margin=margin)
+        g = paths.PartGeometry(job)
+        made = [paths.generate(job, operation(job, kind, refs(g) if callable(refs) else refs, **values), g)
+                for kind, refs, values in steps]
+        return job, g, made, gcode.check(job, made, g)
+
+    def points(self, *places):
+        sk = sketch()
+        sk.points_free += [cad.Vertex(*p) for p in places]
+        return sk
+
+    def told(self, problems, code):
+        return [(p["severity"], p["text"]) for p in problems if p["code"] == code]
+
+    # ── beside the part ───────────────────────────────────────────────────────
+    def test_sketch_beside_the_part(self):
+        for kind, values in (("pocket", {"bottom": "value", "depth": 6.0}), ("pocket", {}),
+                             ("profile", {"side": "outside", "bottom": "value", "depth": 6.0, "tabs": self.NO_TABS}),
+                             ("profile", {"side": "on", "bottom": "value", "depth": 6.0, "tabs": self.NO_TABS})):
+            for shape, margin, severity, far in (
+                    (("rect", 107, 20, 127, 40), (50,)*4 + (0, 1), "warning", "17.00 mm away"),
+                    (("rect", 140, 20, 160, 40), (10,)*4 + (0, 1), "error", "50.00 mm away")):
+                _, _, made, found = self.run_job(self.plate(), [flat_tool(6)], [("S", sketch(shape))],
+                                                 (kind, [self.REF], values), margin=margin)
+                told = self.told(found, "beside")
+                self.assertEqual([t[0] for t in told], [severity], (kind, values, shape))
+                self.assertIn(far, told[0][1])
+                self.assertIn("imported file", told[0][1])
+                self.assertIn("moved", told[0][1])
+                self.assertTrue(made[0]["moves"])
+
+    def test_sketch_on_or_around_the_part_is_quiet(self):
+        value = {"bottom": "value", "depth": 6.0}
+        for kind, shapes, values in (
+                ("pocket", [("rect", 80, 20, 97, 40)], value),                         # over the edge
+                ("pocket", [("rect", -8, -8, 98, 68), ("rect", 0, 0, 90, 60)], value), # around the part
+                ("pocket", [("rect", 80, 20, 88, 40), ("rect", 92, 20, 99, 40)], value),
+                ("profile", [("rect", -4, -4, 94, 64)], dict(value, side="outside", tabs=self.NO_TABS)),
+                ("profile", [("rect", -4, -4, 94, 64)], dict(value, side="on", tabs=self.NO_TABS)),
+                ("profile", [("rect", 80, 20, 97, 40)], dict(value, side="inside", tabs=self.NO_TABS))):
+            _, _, _, found = self.run_job(self.plate(), [flat_tool(6)], [("S", sketch(*shapes))],
+                                          (kind, [self.REF], values))
+            self.assertEqual(self.told(found, "beside"), [], (kind, shapes))
+            self.assertEqual([p["text"] for p in found if p["severity"] == "error"], [])
+        # around one of several bodies; beside all of them it is told
+        bodies = [prism(0, 12, ("rect", 0, 0, 30, 30)), prism(0, 12, ("rect", 70, 0, 100, 30))]
+        for shapes, severities in (([("rect", -8, -8, 38, 38), ("rect", 0, 0, 30, 30)], []),
+                                   ([("rect", 40, 5, 60, 25)], ["warning"])):
+            _, _, _, found = self.run_job(bodies, [flat_tool(6)], [("S", sketch(*shapes))],
+                                          ("pocket", [self.REF], value))
+            self.assertEqual([t[0] for t in self.told(found, "beside")], severities)
+        # the window of a frame is stock as well, inside of the outline of the part
+        frame = cut(self.plate(), prism(-1, 13, ("rect", 20, 15, 70, 45)))
+        _, _, _, found = self.run_job(frame, [flat_tool(6)], [("S", sketch(("rect", 30, 20, 60, 40)))],
+                                      ("pocket", [self.REF], value))
+        self.assertEqual(self.told(found, "beside"), [])
+
+    def test_drill_points_beside_the_part(self):
+        value = {"bottom": "value", "depth": 6.0}
+        for places, expected in ((((95, 20),), [("warning", "2.50 mm away")]), (((160, 20),), [("error", "67.50 mm")]),
+                                 (((20, 20), (40, 20)), []), (((89, 20),), []),
+                                 # (the others are where they belong: asked, not refused)
+                                 (((20, 20), (95, 20), (160, 20)), [("warning", "2.50 mm"), ("warning", "67.50 mm")])):
+            for more in (value, {}) if len(places) == 1 and places[0][0] > 90 else (value,):
+                _, _, _, found = self.run_job(self.plate(), [drill_tool(5)], [("S", self.points(*places))],
+                                              ("drill", [self.REF], more))
+                told = sorted(self.told(found, "beside"), key=lambda t: t[1].find("67.50") >= 0)
+                self.assertEqual([t[0] for t in told], [e[0] for e in expected], places)
+                for (_, text), (_, far) in zip(told, expected):
+                    self.assertIn(far, text)
+
+    # ── holes the part already has ────────────────────────────────────────────
+    def test_which_depth_a_hole_gets(self):
+        """The hole of the part tells the depth: that is said when another one is entered."""
+        blind = cut(self.plate(), prism(7, 13, ("circle", 30, 30, 2.5)))
+        through = cut(self.plate(), prism(-1, 13, ("circle", 30, 30, 2.5)))
+        circle, point = sketch(("circle", 30, 30, 2.5)), self.points((30, 30))
+        for refs in ([self.REF], lambda g: g.holes()):
+            for sk in (circle, point) if isinstance(refs, list) else (circle,):
+                for part, depth, severity, words in (
+                        (blind, 9.0, "info", ("5.00 mm deep", "less deep than the entered 9.00 mm")),
+                        (blind, 3.0, "warning", ("5.00 mm deep", "deeper than the entered 3.00 mm")),
+                        (through, 3.0, "warning", ("14.00 mm deep", "deeper than the entered 3.00 mm")),
+                        (blind, 5.0, None, ())):
+                    _, _, made, found = self.run_job(part, [drill_tool(5)], [("S", sk)],
+                                                     ("drill", refs, {"bottom": "value", "depth": depth}))
+                    told = [m for m in made[0]["messages"] if m[1] == "hole-depth"]
+                    self.assertEqual([m[0] for m in told], [severity] if severity else [], (depth, severity))
+                    self.assertEqual(len(self.told(found, "hole-depth")), severity == "warning")
+                    for word in words:
+                        self.assertIn(word, told[0][2])
+
+    def test_point_over_a_smaller_hole(self):
+        """A point opens a pilot hole down to the entered depth, like a circle of the size of the drill."""
+        part = cut(self.plate(), prism(-1, 13, ("circle", 30, 30, 2.0)))
+        made = []
+        for sk in (self.points((30, 30)), sketch(("circle", 30, 30, 4.0))):
+            job, g, (path,), found = self.run_job(part, [drill_tool(8)], [("S", sk)],
+                                                  ("drill", [self.REF], {"bottom": "value", "depth": 8.0}))
+            self.assertEqual([p["text"] for p in found if p["severity"] == "error"], [])
+            self.assertEqual([m[1] for m in path["messages"]], ["solid"])
+            self.assertAlmostEqual(min(m[3] for m in path["moves"]), 4.0, 9)
+            self.assertIn("The hole of 4 mm that is there goes deeper: it is opened only down to the entered depth.",
+                          self.told(found, "solid")[0][1])
+            for shift in ((0.3, 0, 0), (0, 0, -0.3)):
+                self.assertIn("gouge", [p["code"] for p in gcode.check(job, [shifted(path, *shift)], g)
+                                        if p["severity"] == "error"])
+            made.append(path["moves"])
+        self.assertEqual(*made)
+        # a hole that ends higher needs no word, several are counted
+        higher = cut(self.plate(), prism(6, 13, ("circle", 30, 30, 2.0)))
+        two = cut(self.plate(), prism(-1, 13, ("circle", 30, 30, 2.0), ("circle", 60, 30, 1.5)))
+        for plate, words in ((higher, "from the side +Z."), (two, "2 smaller holes that are there go deeper: they are "
+                                                                   "opened only down to the entered depth.")):
+            _, _, _, found = self.run_job(plate, [drill_tool(8)], [("S", self.points((30, 30), (60, 30)))],
+                                          ("drill", [self.REF], {"bottom": "value", "depth": 8.0}))
+            self.assertEqual([p["text"] for p in found if p["severity"] == "error"], [])
+            self.assertTrue(self.told(found, "solid")[0][1].endswith(words), found)
+        # without a depth it stays an error
+        _, _, _, found = self.run_job(part, [drill_tool(8)], [("S", self.points((30, 30)))], ("drill", [self.REF], {}))
+        self.assertIn("gouge", [p["code"] for p in found if p["severity"] == "error"])
+
+    def test_small_post_under_the_drill(self):
+        """What stands beside the centre is named, and the hole is refused."""
+        parts = [cut(self.plate(), prism(2, 13, ("rect", 20, 20, 40, 40))), prism(1.5, 9, ("rect", 31.5, 28, 33.5, 30))]
+        _, _, made, found = self.run_job(parts, [drill_tool(10)], [("S", sketch(("circle", 30, 30, 5)))],
+                                         ("drill", [self.REF], {"bottom": "value", "depth": 10.0}))
+        errors = [p for p in found if p["severity"] == "error"]
+        self.assertEqual([p["code"] for p in errors], ["post"])
+        self.assertIn("4.00 mm² near x 32.50 y 29.00, 7.00 mm above the depth", errors[0]["text"])
+        self.assertEqual(made[0]["moves"], [])
+        # a corner that comes in from the side is no piece beside the centre
+        corner = [cut(self.plate(), prism(2, 13, ("rect", -1, -1, 40, 30)), prism(2, 13, ("rect", -1, -1, 91, 20)))]
+        way = math.radians(232.5)
+        place = 40 + 4.7*math.cos(way), 20 + 4.7*math.sin(way)
+        _, _, made, found = self.run_job(corner, [drill_tool(10)], [("S", sketch(("circle", *place, 5)))],
+                                         ("drill", [self.REF], {"bottom": "value", "depth": 10.0}))
+        errors = [p for p in found if p["severity"] == "error"]
+        self.assertEqual([p["code"] for p in errors], ["post"])
+        self.assertIn("an edge of the part reaches a little into the hole from the side", errors[0]["text"])
+        # a very small one has a height as well
+        parts[1] = prism(1.5, 5, ("rect", 31.5, 29.94, 31.62, 30.06))
+        _, _, made, found = self.run_job(parts, [drill_tool(10)], [("S", sketch(("circle", 30, 30, 5)))],
+                                         ("drill", [self.REF], {"bottom": "value", "depth": 10.0}))
+        errors = [p for p in found if p["severity"] == "error"]
+        self.assertEqual([p["code"] for p in errors], ["post"])
+        self.assertIn("0.01 mm² near x 31.56 y 30.00, 3.00 mm above the depth", errors[0]["text"])
+        # below the cone of the tip nothing is touched
+        parts[1] = prism(1.5, 2.3, ("rect", 33.0, 29, 33.5, 30))
+        _, _, _, found = self.run_job(parts, [drill_tool(10)], [("S", sketch(("circle", 30, 30, 5)))],
+                                      ("drill", [self.REF], {"bottom": "value", "depth": 10.0}))
+        self.assertEqual([p["text"] for p in found if p["severity"] == "error"], [])
+
+    # ── on the line ───────────────────────────────────────────────────────────
+    def test_on_the_line_every_contour_counts_for_itself(self):
+        part = cut(self.plate(), prism(-1, 13, ("circle", 20, 20, 6)))
+        values = {"side": "on", "bottom": "value", "depth": 6.0, "tabs": self.NO_TABS}
+        for refs in (lambda g: [self.REF] + g.holes(), lambda g: g.holes(), [{"kind": "outline"}]):
+            job, g, (path,), found = self.run_job(part, [flat_tool(6)], [("S", sketch(("rect", 40, 15, 70, 45)))],
+                                                  ("profile", refs, values))
+            self.assertEqual([p["text"] for p in found if p["severity"] == "error"], [])
+            self.assertEqual([t[0] for t in self.told(found, "gouge")], ["warning"])
+            for shift in ((0.3, 0, 0), (0, -0.3, 0), (0, 0, -0.3)):
+                wrong = gcode.check(job, [shifted(path, *shift)], g)
+                self.assertEqual([t[0] for t in self.told(wrong, "gouge")], ["error"], shift)
+                wrong = gcode.simulate(job, [shifted(path, *(3*s for s in shift))], g).problems
+                self.assertEqual([t[0] for t in self.told(wrong, "gouge")], ["error"], shift)
+
+    # ── what other operations leave standing ──────────────────────────────────
+    def test_pockets_and_holes_into_what_others_leave(self):
+        value = {"bottom": "value", "depth": 6.0}
+        ref = lambda name: [{"kind": "sketch", "name": name, "loop": None}]
+        sketches = [("A", sketch(("rect", 15, 15, 40, 45))), ("B", sketch(("rect", 36, 20, 70, 40))),
+                    ("C", sketch(("circle", 40, 30, 2.5))), ("D", sketch(("rect", 10, 10, 60, 50))),
+                    ("E", sketch(("circle", 28, 30, 4))), ("F", sketch(("rect", 70, 20, 96, 40))),
+                    ("G", sketch(("rect", 60, 30, 89.9, 50))), ("H", sketch(("circle", 28, 24, 2.5)))]
+        boss = ("profile", ref("E"), dict(value, side="outside", tabs=self.NO_TABS))
+        around = ("profile", [{"kind": "outline"}], {})
+        for steps, expected in (
+                ((("pocket", ref("A"), value), ("pocket", ref("B"), dict(value, depth=3.0))), "the sketch 'A'|the sketch 'B'"),
+                ((("pocket", ref("A"), value), ("drill", ref("C"), dict(value, tool="drill5"))), "the sketch 'A'"),
+                ((boss, ("pocket", ref("A"), value)), "the sketch 'E'"),
+                ((("pocket", ref("G"), value), around), "the outline"),
+                # a step, a hole in the floor, a lower boss and a pocket open at the side are no accident
+                ((("pocket", ref("A"), value), ("pocket", ref("D"), dict(value, depth=3.0))), None),
+                ((("pocket", ref("A"), value), ("drill", ref("H"), dict(value, depth=9.0, tool="drill5"))), None),
+                ((boss, ("pocket", ref("A"), dict(value, depth=2.0))), None),
+                ((("pocket", ref("F"), value), around), None)):
+            for order in (steps, steps[::-1]):
+                _, _, made, found = self.run_job(self.plate(), [flat_tool(6), drill_tool(5)], sketches, *order)
+                self.assertTrue(all(path["moves"] for path in made))
+                told = self.told(found, "neighbour")
+                self.assertEqual([t[0] for t in told], ["warning"] if expected else [], told)
+                if expected:
+                    self.assertRegex(told[0][1], expected)
+
+    def neighbour_of(self, sketches, *steps, part=None):
+        _, _, made, found = self.run_job(part or self.plate(), [flat_tool(6), drill_tool(5)], sketches, *steps)
+        self.assertTrue(all(path["moves"] for path in made))
+        self.assertEqual([p["text"] for p in found if p["severity"] == "error"], [])
+        return [t[1] for t in self.told(found, "neighbour")]
+
+    def test_pocket_open_at_the_edge_of_the_part(self):
+        """Drawn over the edge or just to it the pocket is open there; a wall that stays is told, also beside
+        a pocket that is open at another side."""
+        value, around = {"bottom": "value", "depth": 5.0}, ("profile", [{"kind": "outline"}], {})
+        pocket = ("pocket", [self.REF], value)
+        for quiet, shape in (
+                [(x1 not in (89.95, 89.9, 89.8), ("rect", 70, 20, x1, 40))
+                 for x1 in (95, 90.01, 90.0, 89.99, 89.95, 89.9, 89.8, 89.5)] +
+                [(True, ("rect", 0, 25, 90, 35)), (True, ("rect", 60, 0, 90, 20)), (True, ("rect", 0, 40, 90, 60)),
+                 (True, ("round", 60, 20, 90, 50, 8)), (True, ("circle", 85, 30, 12)), (True, ("circle", 78, 30, 12)),
+                 (True, ("poly", [(50, -5), (60, -5), (95, 30), (95, 40)])),
+                 (False, ("rect", -5, 0.1, 95, 30)), (False, ("rect", 5, 0.1, 85, 30)),
+                 (False, ("rect", 60, 0.1, 90, 20)), (False, ("rect", 0.1, 25, 95, 35))]):
+            told = self.neighbour_of([("S", sketch(shape))], pocket, around)
+            self.assertEqual(len(told), 0 if quiet else 1, (shape, told))
+        self.assertIn("near x 0.2 y 30.0", told[0])
+        # the same with an outline that is drawn, not picked; inside of the part it is a wall like any other
+        for outline, quiet in ((("rect", 0, 0, 90, 60), True), (("rect", 0.01, 0, 90, 60), True),
+                               (("rect", 10, 10, 80, 50), False)):
+            told = self.neighbour_of([("S", sketch(("rect", 40, 25, 95, 35))), ("O", sketch(outline))], pocket,
+                                     ("profile", [{"kind": "sketch", "name": "O", "loop": None}],
+                                      {"side": "outside", "bottom": "value", "depth": 12.0}))
+            self.assertEqual(not [text for text in told if text.startswith("Pocket")], quiet, (outline, told))
+
+    def test_steps_that_share_a_side(self):
+        """An opening that lies in a wider one is a step, whether it shares a side with it or not."""
+        ref = lambda name: [{"kind": "sketch", "name": name, "loop": None}]
+        deep = ("pocket", ref("A"), {"bottom": "value", "depth": 8.0})
+        A, wide = ("rect", 20, 20, 50, 40), ("pocket", ref("B"), {"bottom": "value", "depth": 3.0})
+        ring = [("rect", 20, 20, 70, 50), ("rect", 38, 32, 52, 38)]
+        for quiet, first, second in (
+                (True, [A], [("rect", 10, 20, 60, 50)]), (True, [A], [("rect", 20, 20, 60, 50)]),
+                (True, [A], [("rect", 19.75, 19.75, 50.25, 40.25)]), (True, [A], [A]),
+                (True, [A, ("rect", 60, 20, 80, 40)], [("rect", 10, 10, 55, 50)]),
+                (True, ring, [("rect", 20, 10, 80, 55)]),          # (the island is lowered all around)
+                (True, ring, [("rect", 20, 20, 70, 55), ("rect", 38, 32, 52, 38)]),
+                (True, ring, [("rect", 36, 30, 54, 40)]),
+                (False, ring, [("rect", 20, 20, 70, 55), ("rect", 40, 32, 52, 38)]),    # (its wall is cut)
+                (False, [("rect", 5, 5, 85, 55)], [("rect", 5.3, 5, 85.3, 55)]),
+                (False, [A], [("rect", 10, 30, 60, 50)]), (False, [A], [("rect", 20.5, 20, 60, 50)]),
+                (False, [A], [("rect", 50.1, 20, 70, 40)]),
+                (False, [A, ("rect", 50.1, 20, 70, 40)], [("rect", 10, 10, 50.05, 50)])):
+            told = self.neighbour_of([("A", sketch(*first)), ("B", sketch(*second))], deep, wide)
+            self.assertEqual(not told, quiet, (first, second, told))
+
+    def test_whole_island_taken_away(self):
+        """An island another pocket leaves standing is only lowered as long as something of it is left; at the
+        depth of that pocket or below it is gone, however much wider the cut is."""
+        ref = lambda name, loop=None: [{"kind": "sketch", "name": name, "loop": loop}]
+        first = sketch(("rect", 15, 10, 70, 50), ("rect", 35, 22, 50, 38))
+        loops = paths.sketch_snapshot({"name": "A", "sketch": first})["loops"]
+        outer = ref("A", max(range(2), key=lambda k: abs(loops[k]["area"])))
+        sketches = [("A", first), ("B", sketch(("rect", 32, 19, 53, 41))), ("C", sketch(("rect", 35, 22, 50, 38))),
+                    ("D", sketch(("rect", 5, 5, 85, 55)))]
+        value = lambda depth, **more: dict(more, bottom="value", depth=depth)
+        around = ("pocket", ref("A"), value(5.0))
+        for second in (outer, ref("B"), ref("C"), ref("D")):
+            for depth, quiet in ((2.0, True), (4.9, True), (5.0, False), (7.0, False)):
+                for order in (1, -1):
+                    told = self.neighbour_of(sketches, *(around, ("pocket", second, value(depth)))[::order])
+                    self.assertEqual(len(told), 0 if quiet else 1, (second, depth, told))
+                    if told:
+                        self.assertRegex(told[0], "the pocket goes into what .* leaves standing beside the sketch 'A'")
+        # the first one goes through the part and a little below it: what is left has to be part
+        for first_depth in (12.0, 12.5):
+            for depth, quiet in ((11.0, True), (12.0, False), (12.5, False)):
+                told = self.neighbour_of(sketches, ("pocket", ref("A"), value(first_depth)),
+                                         ("pocket", ref("B"), value(depth)))
+                self.assertEqual(len(told), 0 if quiet else 1, (first_depth, depth, told))
+        # an island a Profile leaves
+        for steps, depth, quiet in (
+                ((("profile", ref("A"), value(5.0, side="inside", tabs=self.NO_TABS)), ("pocket", ref("B"))), 5.0, False),
+                ((("profile", ref("A"), value(5.0, side="inside", tabs=self.NO_TABS)), ("pocket", ref("B"))), 3.0, True)):
+            told = self.neighbour_of(sketches, steps[0], (*steps[1], value(depth)))
+            self.assertEqual(not [text for text in told if text.startswith("Pocket")], quiet, (depth, told))
+        # a small island under a drill
+        ring = [("G", sketch(("rect", 15, 10, 70, 50), ("circle", 40, 30, 1.8))), ("H", sketch(("circle", 40, 30, 2.5)))]
+        for depth, quiet in ((3.0, True), (5.0, False), (9.0, False)):
+            told = self.neighbour_of(ring, ("pocket", ref("G"), value(5.0)), ("drill", ref("H"), value(depth, tool="drill5")))
+            self.assertEqual(not told, quiet, (depth, told))
+        # with its island the same pocket again is no question, whatever the depth
+        for depth in (3.0, 5.0, 7.0):
+            self.assertEqual(self.neighbour_of(sketches, around, ("pocket", ref("A"), value(depth))), [])
+
+    # ── a contour drawn along a wall ──────────────────────────────────────────
+    def test_contour_a_little_inside_of_a_wall(self):
+        """Drawn over an existing wall by hand it is never exactly there: up to 0.05 mm are the tolerance
+        of the checks, more is a cut into the solid part."""
+        for off in (0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.08):
+            for side, finish in (("inside", 0.0), ("outside", 0.0), ("outside", 0.3)):
+                shape = lambda o: ("rect", 20 - o, 20 - o, 60 + o, 50 + o)
+                if side == "inside":
+                    part, drawn = cut(self.plate(), prism(6, 13, shape(0))), shape(off)
+                else:
+                    part, drawn = [prism(0, 6, ("rect", 0, 0, 90, 60)), prism(5, 12, shape(0))], shape(-off)
+                job, g, (path,), found = self.run_job(
+                    part, [flat_tool(6)], [("S", sketch(drawn))],
+                    ("profile", [self.REF], {"side": side, "bottom": "value", "depth": 6.0, "finish": finish,
+                                             "tabs": self.NO_TABS}))
+                self.assertEqual([p["text"] for p in found if p["severity"] == "error"], [], (off, side))
+                codes = {p["code"] for p in found}
+                self.assertNotIn("blocked", codes)
+                # (at a square corner it is the diagonal that counts, for a tool that runs around it)
+                bite = off*math.sqrt(2.0) if side == "outside" else off
+                if abs(bite - 0.041) > 0.004:
+                    self.assertEqual("solid" in codes, bite > 0.041, (off, side))
+                if "solid" in codes:
+                    self.assertIn("cuts 6.00 mm deep", self.told(found, "solid")[0][1])
+                for sign in (-0.1, 0.1):               # the checks are as strict as before
+                    wrong = gcode.check(job, [shifted(path, sign)], g)
+                    self.assertIn("gouge", [p["code"] for p in wrong if p["severity"] == "error"])
+
+    def test_contour_off_the_centre_of_a_boss(self):
+        """Without a depth the tool follows the wall as far as the tolerance allows. Where it stops, the checks
+        (they walk an arc in chords) must not call it a cut into the part."""
+        ground = lambda *boss: [prism(0, 8, ("rect", 0, 0, 90, 60)), prism(7, 12, ("circle", 45, 30, *boss))]
+        for radius, d, smaller, dx, dy in (
+                (9.7, 3, 0.02, 0.03, 0.0), (9.7, 3, 0.02, 0.0, -0.03), (9.7, 3, 0.02, 0.02, 0.022),
+                (15.9, 6, 0.04, 0.006, 0.008), (12.0, 6, 0.036, 0.0, 0.012), (12.0, 3, 0.03, 0.016, 0.0),
+                (8.3, 3, 0.041, 0.006, 0.005), (20.0, 6, 0.0, 0.052, 0.0), (16.6, 6, 0.043, 0.0, 0.007)):
+            deviation = smaller + math.hypot(dx, dy)
+            self.assertTrue(0.045 < deviation < 0.053)
+            for finish in (0.0, 0.2):
+                job, g, (path,), found = self.run_job(
+                    ground(radius), [flat_tool(d)], [("S", sketch(("circle", 45 + dx, 30 + dy, radius - smaller)))],
+                    ("profile", [self.REF], {"side": "outside", "tabs": self.NO_TABS, "finish": finish}))
+                case = (radius, d, smaller, dx, dy, finish)
+                self.assertTrue(path["moves"], case)
+                self.assertEqual([p["text"] for p in found if p["severity"] == "error"], [], case)
+                self.assertFalse(path.get("allowed"))
+                told = self.told(found, "blocked")             # (a stretch is left out, and why is told)
+                self.assertEqual([t[0] for t in told], ["warning"], case)
+                self.assertRegex(told[0][1], r"left out: the sketch 'S' runs up to 0\.0[45] mm inside the wall")
+                self.assertIn("choose Depth and enter how deep to cut", told[0][1])
+                self.assertNotIn("other places", told[0][1])
+                # the cutter really stays within the tolerance of the round wall
+                deepest, pos = 0.0, path["start"]
+                for move in path["moves"]:
+                    if move[0] in ("line", "arc"):
+                        seg = {"kind": "line", "a": pos[:2], "b": move[1:3]} if move[0] == "line" else \
+                            {"kind": "arc", "a": pos[:2], "b": move[1:3], "c": move[4:6], "ccw": bool(move[6]),
+                             "r": math.dist(pos[:2], move[4:6])}
+                        if min(pos[2], move[3]) < 11.99 and math.dist(pos[:2], move[1:3]) > 1e-6:
+                            points = np.array(paths._sample(seg, 0.0005) + [move[1:3]])
+                            z = np.linspace(pos[2], move[3], len(points))
+                            deep = radius + d/2.0 - np.hypot(*(points - (45, 30)).T)
+                            deepest = max(deepest, float(deep[z < 11.99].max(initial=0.0)))
+                    if move[0] != "dwell":
+                        pos = move[1:4]
+                self.assertLess(deepest, 0.05, case)
+                self.assertGreater(deepest, 0.03, case)        # (else the case tests nothing)
+                for sign in (-0.1, 0.1):
+                    wrong = gcode.check(job, [shifted(path, sign)], g)
+                    self.assertIn("gouge", [p["code"] for p in wrong if p["severity"] == "error"])
+        # on the line, with a depth: the same limit
+        for radius, d, bite in ((8.35, 3, 0.0467), (10.93, 6, 0.0461), (16.69, 3, 0.0484), (9.6, 6, 0.046),
+                                (9.6, 6, 0.03)):
+            job, g, (path,), found = self.run_job(
+                ground(radius), [flat_tool(d)], [("S", sketch(("circle", 45, 30, radius + d/2.0 - bite)))],
+                ("profile", [self.REF], {"side": "on", "bottom": "value", "depth": 4.0, "tabs": self.NO_TABS}))
+            self.assertEqual([p["text"] for p in found if p["severity"] == "error"], [], (radius, d, bite))
+            self.assertEqual(bool(self.told(found, "solid")), bite > 0.041)
+            wrong = gcode.check(job, [shifted(path, 0.1)], g)
+            self.assertIn("gouge", [p["code"] for p in wrong if p["severity"] == "error"])
+
+    def test_what_stops_a_contour_along_a_wall(self):
+        """The wall the sketch was drawn along is not 'another place of the part'."""
+        boss, other = prism(5, 12, ("rect", 20, 20, 60, 50)), prism(5, 12, ("rect", 62, 25, 80, 45))
+        for more, off, where, else_where in (([], 0.08, True, False), ([other], 0.08, True, True),
+                                             ([other], 0.02, False, True)):
+            _, _, (path,), found = self.run_job(
+                [prism(0, 6, ("rect", 0, 0, 90, 60)), boss, *more], [flat_tool(6)],
+                [("S", sketch(("rect", 20 + off, 20.01, 59.99, 49.99)))],
+                ("profile", [self.REF], {"side": "outside", "tabs": self.NO_TABS}))
+            self.assertTrue(path["moves"])
+            (severity, text), = self.told(found, "blocked")
+            self.assertEqual(severity, "warning")
+            self.assertEqual("he sketch 'S' runs up to 0.08 mm inside the wall" in text, where, text)
+            self.assertEqual("other places of the part are in the way" in text, else_where, text)
+            self.assertEqual([p["text"] for p in found if p["severity"] == "error"], [])
+
+    def test_ellipse_that_is_nearly_a_circle(self):
+        """Its fit is one arc all around: a circle, which is the same again after saving."""
+        for a, b in ((10.0, 10.0), (10.0, 9.995), (10.0, 9.99), (10.0, 9.98), (1.3, 1.289), (173.0, 172.99),
+                     (10.0, 6.0)):
+            sk = cad.Sketch("XY")
+            ends = [cad.Vertex(*p) for p in ((40 - a, 25), (40 + a, 25), (40, 25 - b), (40, 25 + b))]
+            sk.vertices += ends
+            sk.ellipses.append(cad.Ellipse(*ends))
+            snapshot = json.loads(json.dumps(paths.sketch_snapshot({"name": "E", "sketch": sk}),
+                                             default=cad._json_default))
+            self.assertEqual(paths.snapshot_damage(snapshot), "", (a, b))
+            (loop,) = snapshot["loops"]
+            self.assertAlmostEqual(loop["area"], math.pi*a*b, delta=0.02*a*b)
+            points = np.array(loop["pts"]) - (40, 25)
+            self.assertLess(np.abs(np.hypot(points[:, 0]/a, points[:, 1]/b) - 1.0).max()*a, 0.02)
+            if (a, b) == (10.0, 9.99):
+                self.assertEqual([seg["kind"] for seg in loop["segs"]], ["circle"])
+                _, _, (path,), found = self.run_job(self.plate(), [flat_tool(6)], [("S", sk)],
+                                                    ("pocket", [self.REF], {"bottom": "value", "depth": 3.0}))
+                self.assertTrue(path["moves"])
+                self.assertEqual([p["text"] for p in found if p["severity"] == "error"], [])
+
+    def test_round_groove_as_wide_as_the_tool(self):
+        """The film the polygons of its walls leave under the tool is no cut into the solid part."""
+        def ring(a, b):                     # (z 8 .. 12)
+            return cut(self.plate(), prism(8, 13, ("circle", 45, 30, b), ("circle", 45, 30, a)))
+        for inner in (10.0, 20.0):
+            for d in (6.0, 3.0):
+                for side, r in (("outside", inner), ("inside", inner + d)):
+                    for narrow in (0.0, 0.03, 0.2):
+                        part = ring(inner + narrow, inner + d) if side == "inside" else ring(inner, inner + d - narrow)
+                        job, g, (path,), found = self.run_job(
+                            part, [flat_tool(d)], [("S", sketch(("circle", 45, 30, r)))],
+                            ("profile", [self.REF], {"side": side, "bottom": "value", "depth": 4.0, "tabs": self.NO_TABS}))
+                        self.assertTrue(path["moves"])
+                        self.assertEqual([p["text"] for p in found if p["severity"] == "error"], [])
+                        codes = {p["code"] for p in found}
+                        self.assertNotIn("blocked", codes)
+                        self.assertEqual("solid" in codes, narrow > 0.0, (inner, d, side, narrow))
+                        self.assertEqual(bool(path.get("allowed")), narrow > 0.0)
+                        wrong = gcode.check(job, [shifted(path, 0.1)], g)
+                        self.assertIn("gouge", [p["code"] for p in wrong if p["severity"] == "error"])
+
+        # with stock to leave, which every wall of the part asks for, the groove is still cut, and it is told
+        _, _, (path,), found = self.run_job(
+            ring(20.0, 26.1), [flat_tool(6)], [("S", sketch(("circle", 45, 30, 20.0)))],
+            ("profile", [self.REF], {"side": "outside", "bottom": "value", "depth": 4.0, "stock_to_leave": 0.1,
+                                     "tabs": self.NO_TABS}))
+        self.assertTrue(path["moves"])
+        self.assertEqual([p["text"] for p in found if p["severity"] == "error"], [])
+        self.assertEqual(len(self.told(found, "solid")), 1)
+
+    def test_line_a_little_into_a_wall(self):
+        """The tool runs in an opening of the part and cuts a little into its wall: no error with a depth."""
+        part = cut(self.plate(), prism(-1, 13, ("circle", 30, 30, 9)))
+        for bite in (0.03, 0.05, 0.053, 0.057, 0.063, 0.08):
+            job, g, (path,), found = self.run_job(
+                part, [flat_tool(6)], [("S", sketch(("circle", 30, 30, 6 + bite)))],
+                ("profile", [self.REF], {"side": "on", "bottom": "value", "depth": 6.0, "tabs": self.NO_TABS}))
+            self.assertEqual([p["text"] for p in found if p["severity"] == "error"], [], bite)
+            if abs(bite - 0.05) > 0.002:
+                self.assertEqual(bool(self.told(found, "solid")), bite > 0.05, bite)
+            wrong = gcode.check(job, [shifted(path, 0.2)], g)
+            self.assertIn("gouge", [p["code"] for p in wrong if p["severity"] == "error"])
+
+    def test_wall_that_belongs_to_something_else_still_blocks(self):
+        part = [prism(0, 6, ("rect", 0, 0, 90, 60)), prism(5, 12, ("rect", 20, 20, 60, 50)),
+                prism(5, 12, ("rect", 62, 25, 80, 45))]
+        _, _, (path,), found = self.run_job(part, [flat_tool(6)], [("S", sketch(("rect", 20.03, 20.03, 59.97, 49.97)))],
+                                            ("profile", [self.REF], {"side": "outside", "tabs": self.NO_TABS}))
+        self.assertTrue(path["moves"])
+        self.assertEqual([t[0] for t in self.told(found, "blocked")], ["warning"])
+        self.assertEqual([p["text"] for p in found if p["severity"] == "error"], [])
+
+    def test_too_many_passes(self):
+        for kind, values in (("pocket", {"bottom": "value", "depth": 1e9}), ("pocket", {"bottom": "value", "depth": 1e300}),
+                             ("profile", {"side": "on", "bottom": "value", "depth": 1e9, "tabs": self.NO_TABS}),
+                             ("profile", {"side": "outside", "extra": 1e7, "tabs": self.NO_TABS}),
+                             ("drill", {"tool": "drill5", "bottom": "value", "depth": 1e9, "cycle": "peck"})):
+            job = make_job([self.plate()], [flat_tool(6), drill_tool(5)], sketches=[("S", sketch(("circle", 30, 30, 8)))])
+            g, start = paths.PartGeometry(job), time.time()
+            path = paths.generate(job, operation(job, kind, [self.REF], **values), g)
+            self.assertLess(time.time() - start, 5.0)
+            self.assertEqual(path["moves"], [])
+            told = [m[2] for m in path["messages"] if m[0] == "error" and "passes" in m[2]]
+            self.assertTrue(told and len(told[0]) < 200, path["messages"])
+            for wrong in (math.inf, math.nan):
+                if values.get("bottom") == "value":
+                    path = paths.generate(job, dict(job["operations"][0], depth=wrong), g)
+                    self.assertEqual((path["moves"], [m[2] for m in path["messages"] if m[0] == "error"]),
+                                     ([], ["The depth is not a number: enter it again."]))
+        self.assertEqual(len(paths._levels(20.0, 0.0, 0.01)), 2000)
 
 
 class CutTabs(Base):

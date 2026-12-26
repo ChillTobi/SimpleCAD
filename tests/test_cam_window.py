@@ -32,9 +32,9 @@ import manifold3d as m3  # noqa: E402
 import numpy as np  # noqa: E402
 import SimpleCAD as cad  # noqa: E402
 from PyQt5.QtCore import QEvent, QPoint, QPointF, Qt  # noqa: E402
-from PyQt5.QtGui import QTextCursor, QWheelEvent  # noqa: E402
+from PyQt5.QtGui import QKeyEvent, QTextCursor, QWheelEvent  # noqa: E402
 from PyQt5.QtTest import QTest  # noqa: E402
-from PyQt5.QtWidgets import QApplication, QFileDialog, QMessageBox  # noqa: E402
+from PyQt5.QtWidgets import QApplication, QFileDialog, QLineEdit, QMenu, QMessageBox  # noqa: E402
 
 cam = cad.load_addon("simplecad_cam")
 import simplecad_cam_gcode as gcode  # noqa: E402
@@ -257,7 +257,10 @@ class JobDataCase(unittest.TestCase):
         # a profile that lost its picks would go around the part: it is taken out of the program
         self.assertEqual([(op["geometry"], op["enabled"]) for op in job["operations"][:-1]], [([], False)] * len(bad))
         self.assertEqual((job["operations"][-1]["geometry"], job["operations"][-1]["enabled"]), ([good], True))
-        self.assertEqual(job["sketches"], [])
+        # nothing of these sketches is kept but their names, so that Update can read them again
+        self.assertEqual([(s["name"], s["loops"], s["points"], s["damaged"]) for s in job["sketches"]],
+                         [(name, [], [], "it cannot be read") for name in ("s", "n")])
+        self.assertEqual(sum("press Update to read it again" in note for note in job["_notes"]), 2)
         self.assertEqual(sum("pick them again" in note for note in job["_notes"]), len(bad) + 1)
         json.dumps(cam.job_to_data(job), allow_nan=False)
 
@@ -637,8 +640,9 @@ class WindowCase(unittest.TestCase):
         if z is not None:
             entry = dialog._scene[0]
             body = dialog.job["components"][0]["bodies"][0]
-            face = next(k for k in range(len(body["faces"])) if body["faces"][k]["planar"] and
-                        cam.face_signature(body, k)[5] > 0.99 and abs(cam.face_signature(body, k)[2] - z) < 1e-3)
+            faces = [(k, cam.face_signature(body, k)) for k in range(len(body["faces"])) if body["faces"][k]["planar"]]
+            face = min((math.dist(sign[:2], (x, y)), k) for k, sign in faces
+                       if sign[5] > 0.99 and abs(sign[2] - z) < 1e-3)[1]
             record.update(entry=entry, face=face, point=np.array([x, y, z]))
         dialog._on_scene_picked(record)
 
@@ -1264,7 +1268,7 @@ class WindowCase(unittest.TestCase):
         op, dialog = self.sketch_pocket(), self.dialog
         solid = plate()
         def update(new):
-            cam.job_operation(dialog.job, op["uid"]).pop("moved", None)
+            cam.forget_moved(cam.job_operation(dialog.job, op["uid"]), everything=True)      # (as after an export)
             self.objects[0].update({key: value for key, value in project_object(new, "Plate").items()
                                     if key not in ("tree_item", "visible")})
             dialog._update_sources()
@@ -1284,7 +1288,8 @@ class WindowCase(unittest.TestCase):
                 continue
             self.assertIn("Check the place of Pocket 1 (part under the sketch: " + text, status)
             self.assertEqual(len(moved), 1)
-            self.assertIn(f"The part does not lie below the sketch as it did before Update ({text}", moved[0])
+            self.assertIn("The part does not lie below the sketch as it did when this operation was last exported or its "
+                          f"geometry was picked ({text}", moved[0])
         # moved together with its sketch it is only the sketch that is named
         update(solid)
         next(o for o in self.objects if o["name"] == "P")["sketch"].circles[0].center.x += 15
@@ -1333,7 +1338,7 @@ class WindowCase(unittest.TestCase):
         one["name"], two["name"] = "two", "one"
         dialog._update_sources()
         text = dialog.status.text()
-        self.assertIn("Check the sketch contour of Pocket 1 (sketch one now 56.00 mm aside, 10.4 × 10.4 → 14 × 14 mm)", text)
+        self.assertIn("Check the sketch contour of Pocket 1 (sketch one now 56.00 mm aside, 9.995 × 9.998 → 14 × 14 mm)", text)
         self.assertIn("Pocket 2 (sketch two now 56.00 mm aside", text)
         self.assertEqual(moved(), [("warning", 0), ("warning", 1)])
         # the reminder survives saving and is no change by itself
@@ -1342,7 +1347,8 @@ class WindowCase(unittest.TestCase):
         self.assertEqual([op["moved"] for op in again["operations"]], [op["moved"] for op in dialog.job["operations"]])
         self.boxes.answers["Export G-code"] = QMessageBox.No
         self.assertEqual(self.export(), [])
-        self.assertIn("The contour of the sketch 'one' is not what it was before Update", self.boxes.said[-1][2])
+        self.assertIn("The contour of the sketch 'one' is not what it was when this operation was last exported or its "
+                      "geometry was picked (56.00 mm aside", self.boxes.said[-1][2])
         self.assertEqual(len(moved()), 2)
         dialog._undo()                                                 # as before the update
         self.assertEqual(moved(), [])
@@ -1367,6 +1373,479 @@ class WindowCase(unittest.TestCase):
         dialog._select("stock"); dialog._add_operation("drill"); dialog._add_sketch(entry, None)
         self.assertEqual([sorted(op.get("moved") or ()) for op in dialog.job["operations"]],
                          [["contour of the sketch 'S'"]]*2 + [[]])
+
+    # -- what was confirmed last
+    def outline_entry(self, name, *polygons):
+        """A sketch of closed polygons."""
+        entry = self.sketch_entry(name)
+        self.redraw(entry, *polygons)
+        return entry
+
+    @staticmethod
+    def redraw(entry, *polygons):
+        sketch = cad.Sketch("XY", entry["name"])
+        for points in polygons:
+            corners = [cad.Vertex(*point) for point in points]
+            sketch.vertices += corners
+            sketch.segments += [cad.Segment(a, b) for a, b in zip(corners, corners[1:] + corners[:1])]
+        entry["sketch"] = sketch
+
+    def own_pocket(self, entry, depth=3.0):
+        dialog = self.dialog
+        dialog._select("stock"); dialog._add_operation("pocket"); dialog._add_sketch(entry, None)
+        dialog._on_operation_edited("bottom", "value"); dialog._on_operation_edited("depth", depth)
+        return dialog._operation()["uid"]
+
+    def saved_and_read(self):
+        """The job as it comes back from the project file."""
+        dialog = self.dialog
+        dialog.job = cam.job_from_data(json.loads(json.dumps(cam.job_to_data(dialog.job), default=cad._json_default)))
+        self.window._cam_job = dialog.job
+        dialog._refresh_all()
+
+    def test_a_contour_of_another_shape_is_told(self):
+        """Mirrored it has the same box and area, but something else is cut."""
+        self.import_plate()
+        shape = [(4, 14), (22, 14), (22, 22), (12, 22), (12, 40), (4, 40)]
+        entry = self.outline_entry("L", shape)
+        self.own_pocket(entry)
+        self.dialog._update_sources()
+        self.assertEqual(self.moved(), [])
+        self.redraw(entry, [(x, y + 0.3) for x, y in shape])           # a small correction needs no question
+        self.dialog._update_sources()
+        self.assertEqual(self.moved(), [])
+        self.redraw(entry, [(26 - x, y) for x, y in shape][::-1])
+        self.dialog._update_sources()
+        self.assertEqual(len(self.moved()), 1)
+        self.assertIn("another shape, 288 mm² differ, up to 10.00 mm", self.moved()[0])
+        self.assertIn("another shape", self.dialog.status.text())
+        self.redraw(entry, shape)                                      # drawn back: nothing to ask
+        self.dialog._update_sources()
+        self.assertEqual(self.moved(), [])
+        # an island on the other side as well
+        ring = [(4, 4), (34, 4), (34, 44), (4, 44)]
+        self.redraw(entry, ring, [(8, 8), (14, 8), (14, 14), (8, 14)])
+        self.dialog._update_sources()
+        cam.forget_moved(self.dialog.job["operations"][0], everything=True)
+        self.redraw(entry, ring, [(24, 8), (30, 8), (30, 14), (24, 14)])
+        self.dialog._update_sources()
+        self.assertIn("16.00 mm aside", self.moved()[0])
+
+    def test_many_small_moves_count_together(self):
+        """What is asked is what has changed since the user has seen it, not since the last Update."""
+        self.import_plate()
+        dialog, entry = self.dialog, self.sketch_entry("P", (12, 25, 7))
+        self.own_pocket(entry)
+        for step in range(1, 5):
+            entry["sketch"].circles[0].center.x += 0.3
+            dialog._update_sources()
+            if step == 2:
+                self.saved_and_read()
+            self.assertEqual(["1.20 mm aside" in text or "0.90 mm aside" in text or "0.60 mm aside" in text
+                              for text in self.moved()], [True] * (step > 1), step)
+        self.assertIn("(1.20 mm aside)", self.moved()[0])
+        dialog._update_sources()                                       # again, with nothing changed
+        self.assertIn("(1.20 mm aside)", self.moved()[0])
+        entry["name"] = "Q"
+        self.window._cam_follow_rename(entry, "P", "Q")
+        self.assertIn("The contour of the sketch 'Q' is not", self.moved()[0])
+        entry["sketch"].circles[0].center.x -= 1.2
+        dialog._update_sources()
+        self.assertEqual((self.moved(), [key for key in ("moved", "confirmed") if key in dialog.job["operations"][0]]),
+                         ([], []))
+        # the same for the part under the sketch
+        solid = plate()
+        def update(new):
+            self.objects[0].update({key: value for key, value in project_object(new, "Plate").items()
+                                    if key not in ("tree_item", "visible")})
+            dialog._update_sources()
+        for shift in (0.3, 0.6, 0.9):
+            update(solid.translate([shift, 0, 0]))
+            self.saved_and_read()
+        self.assertIn("(0.90 mm aside)", self.moved()[0])
+        update(solid.translate([0.9, 0, 1.0]))
+        self.assertIn("(0.90 mm aside, its top 1.00 mm higher)", self.moved()[0])
+        dialog._on_stock_edited("setup.turn", 90)                      # looked at from another side of the table
+        dialog._update_sources()
+        self.assertIn("(0.90 mm aside, its top 1.00 mm higher)", self.moved()[0])
+        dialog._on_stock_edited("setup.turn", 0)
+        update(solid)
+        self.assertEqual(self.moved(), [])
+        # a program was written: from now on that is what was seen
+        update(solid.translate([2, 0, 0]))
+        self.boxes.answers["Export G-code"] = QMessageBox.Yes
+        self.assertTrue(self.export())
+        self.assertEqual(self.moved(), [])
+        update(solid.translate([2.3, 0, 0]))
+        self.assertNotIn("aside", " ".join(self.moved()))
+        update(solid)
+        self.assertIn("(2.00 mm aside)", self.moved()[0])
+
+    def test_a_picked_face_is_compared_with_the_picked_one(self):
+        """Up and down with the part is a question about the depth, not about exchanged names."""
+        self.import_plate()
+        dialog = self.dialog
+        dialog._add_operation("pocket"); self.look(30, 25, 6.0); dialog._set_pick(None)
+        base = m3.Manifold.cube([80, 50, 12])
+        def update(floor):
+            solid = plate() + m3.Manifold.cube([50, 30, 6 + floor]).translate([15, 10, 0]) if floor > 0 else plate()
+            self.objects[0].update({key: value for key, value in project_object(solid, "Plate").items()
+                                    if key not in ("tree_item", "visible")})
+            dialog._update_sources()
+        self.assertGreater(base.volume(), plate().volume())
+        op = dialog.job["operations"][0]
+        old = op["geometry"][0]["signature"]
+        for floor in (0.5, 1.0, 1.5):
+            update(floor)
+        if op["geometry"][0]["signature"] != old:
+            self.assertEqual(len(self.moved()), 1)
+            self.assertIn("it is 1.50 mm higher now", self.moved()[0])
+            self.assertNotIn("exchanged", self.moved()[0])
+        update(0)
+        self.assertEqual(self.moved(), [])
+
+    def test_several_picked_faces_keep_their_own_state(self):
+        """An Update can give a picked face the number another one had, whatever order they were picked in."""
+        def solid(higher=0.0, more=False, without=()):
+            part = m3.Manifold.cube([120, 50, 12 + higher])
+            for x in (30, 60, 90):
+                if x not in without:
+                    part -= m3.Manifold.cube([20, 20, 40]).translate([x, 15, 6 + higher])
+            return part - m3.Manifold.cube([10, 10, 40]).translate([105, 3, 9 + higher]) if more else part
+        dialog = self.dialog
+        source = project_object(solid(), "Row")
+        self.objects.append(source)
+        with mock.patch.object(dialog, "_choose", lambda title, text, labels: [len(labels) - 1]):
+            dialog._import_project_parts()
+        def update(*args, **kwargs):
+            source.update({key: value for key, value in project_object(solid(*args, **kwargs), "Row").items()
+                           if key not in ("tree_item", "visible")})
+            dialog._update_sources()
+            return cam.job_operation(dialog.job, uid).get("moved")
+        for order in ((40, 70, 100), (100, 70, 40), (70, 100, 40)):
+            dialog._select("stock"); dialog._add_operation("pocket")
+            for x in order:
+                self.look(x, 25, 6.0)
+            dialog._set_pick(None)
+            uid = dialog._operation()["uid"]
+            numbers = lambda: [ref["face"] for ref in cam.job_operation(dialog.job, uid)["geometry"]]
+            before = numbers()
+            self.assertEqual(len(before), 3)
+            self.assertEqual(update(0.5, True), {"picked face": "0.50 mm higher"}, order)
+            self.assertTrue(set(before) & set(numbers()) and before != numbers())
+            self.assertEqual(dialog.status.text().count(cam.job_operation(dialog.job, uid)["name"] + " "), 1)
+            entries = cam.job_operation(dialog.job, uid)["confirmed"]
+            self.assertEqual([round(entry["signature"][0]) for entry in entries], list(order))
+            self.assertEqual([entry["face"] for entry in entries], numbers())
+            self.saved_and_read()
+            self.assertEqual(update(1.0, False), {"picked face": "1.00 mm higher"})
+            self.assertIsNone(update(), order)
+            self.assertNotIn("confirmed", cam.job_operation(dialog.job, uid))
+            # one of them is gone for a while and keeps its old number, which now belongs to another one
+            update(0.5, True, without=(90,))
+            self.assertEqual(update(0.5, True), {"picked face": "0.50 mm higher"}, order)
+            self.assertIsNone(update(), order)
+            dialog.job["operations"].clear()
+
+    def test_marks_of_an_older_version_stay(self):
+        op = self.sketch_pocket()
+        data = json.loads(json.dumps(cam.job_to_data(self.dialog.job), default=cad._json_default))
+        data["operations"][0]["moved"] = {"contour of the sketch 'P'": "3.00 mm aside"}
+        data["operations"][0]["confirmed"] = [{"source": "sketch", "name": "P"}, 5, {"source": "part", "up": "+Z"}]
+        self.dialog.job = self.window._cam_job = cam.job_from_data(data)
+        self.dialog._refresh_all()
+        self.dialog._update_sources()
+        self.assertEqual(len(self.moved()), 1)
+        next(o for o in self.objects if o["name"] == "P")["sketch"].circles[0].center.x += 2
+        self.dialog._update_sources()
+        self.assertIn("(3.00 mm aside; 2.00 mm aside)", self.moved()[0])
+        self.assertEqual(op["uid"], self.dialog.job["operations"][0]["uid"])
+
+    def test_parts_that_come_and_go(self):
+        """The depth of a sketch counts from the top of the visible parts."""
+        op, dialog = self.sketch_pocket(), self.dialog
+        self.objects.append(project_object(m3.Manifold.cube([10, 10, 20]).translate([90, 0, 0]), "Tower"))
+        with mock.patch.object(dialog, "_choose", lambda title, text, labels: [len(labels) - 1]):
+            dialog._import_project_parts()
+        self.assertEqual([c["name"] for c in dialog.job["components"]], ["Plate", "Tower"])
+        self.assertIn("its top 8.00 mm higher", self.moved()[0])
+        self.assertIn("Check the place of Pocket 1", dialog.status.text())
+        def show(index, on):
+            group = next(dialog.tree.topLevelItem(i) for i in range(dialog.tree.topLevelItemCount())
+                         if dialog.tree.topLevelItem(i).data(0, Qt.UserRole) == "parts")
+            group.child(index).setCheckState(0, Qt.Checked if on else Qt.Unchecked)
+            self.app.processEvents()
+        show(1, False)
+        self.assertEqual((self.moved(), dialog.job["components"][1]["visible"]), ([], False))
+        show(1, True)
+        self.assertEqual(len(self.moved()), 1)
+        show(0, False); show(1, False); show(1, True)                  # (nothing visible in between)
+        self.assertIn("its top 8.00 mm higher", self.moved()[0])
+        show(1, False); show(0, True)
+        self.assertEqual(self.moved(), [])
+        dialog._show_all()
+        self.assertEqual(len(self.moved()), 1)
+        dialog._undo()
+        self.assertEqual(self.moved(), [])
+        dialog._redo()
+        self.boxes.answers["Export G-code"] = QMessageBox.Yes
+        self.assertTrue(self.export())
+        self.assertEqual(self.moved(), [])
+        self.boxes.answers["Remove"] = QMessageBox.Yes
+        dialog._select("part:1"); dialog._remove_selected()
+        self.assertIn("its top 8.00 mm lower", self.moved()[0])
+        self.assertIn("Check the place of Pocket 1", dialog.status.text())
+        # a part of the same height beside it changes nothing for the operation
+        cam.forget_moved(cam.job_operation(dialog.job, op["uid"]), everything=True)
+        self.objects.append(project_object(m3.Manifold.cube([10, 10, 12]).translate([90, 0, 0]), "Block"))
+        with mock.patch.object(dialog, "_choose", lambda title, text, labels: [len(labels) - 1]):
+            dialog._import_project_parts()
+        self.assertEqual(self.moved(), [])
+
+    def show_part(self, index, on):
+        tree = self.dialog.tree
+        group = next(tree.topLevelItem(i) for i in range(tree.topLevelItemCount())
+                     if tree.topLevelItem(i).data(0, Qt.UserRole) == "parts")
+        group.child(index).setCheckState(0, Qt.Checked if on else Qt.Unchecked)
+        self.app.processEvents()
+
+    def import_block(self, height, name):
+        self.objects.append(project_object(m3.Manifold.cube([80, 50, height]), name))
+        with mock.patch.object(self.dialog, "_choose", lambda title, text, labels: [len(labels) - 1]):
+            self.dialog._import_project_parts()
+
+    def test_part_replaced_while_nothing_is_visible(self):
+        """What was seen last is kept until a part is visible again."""
+        self.boxes.answers["Remove"] = QMessageBox.Yes
+        dialog = self.dialog
+        def pocket():
+            dialog.job["operations"].clear()
+            entry = self.sketch_entry("P", (40, 25, 6)) if not any(o["name"] == "P" for o in self.objects) else \
+                next(o for o in self.objects if o["name"] == "P")
+            return self.own_pocket(entry)
+        # the only part removed, another one imported
+        for height, expected in ((20, "its top 8.00 mm higher"), (12, None)):
+            for between in (lambda: None, self.saved_and_read):
+                dialog.job["components"].clear(); dialog._refresh_all()
+                self.import_block(12, "First")
+                pocket()
+                dialog._select("part:0"); dialog._remove_selected()
+                self.assertEqual((dialog.job["components"], self.moved()), ([], []))
+                between()
+                self.import_block(height, "Second")
+                self.assertEqual(len(self.moved()), int(expected is not None))
+                if expected:
+                    self.assertIn(expected, self.moved()[0])
+                    self.assertIn("Check the place of Pocket 1", dialog.status.text())
+        # one hidden, then the other shown
+        dialog.job["components"].clear(); dialog._refresh_all()
+        self.import_block(12, "A"); self.import_block(20, "B")
+        self.show_part(1, False)
+        uid = pocket()
+        self.show_part(0, False)
+        self.assertEqual(self.moved(), [])
+        self.show_part(1, True)
+        self.assertIn("its top 8.00 mm higher", self.moved()[0])
+        self.show_part(1, False); self.show_part(0, True)
+        self.assertEqual(self.moved(), [])
+        # updated while it is hidden
+        def update(height):
+            source = next(o for o in self.objects if o["name"] == "A")
+            source.update({key: value for key, value in
+                           project_object(m3.Manifold.cube([80, 50, height]), "A").items()
+                           if key not in ("tree_item", "visible")})
+            dialog._update_sources()
+        self.show_part(0, False); update(20); self.show_part(0, True)
+        self.assertIn("its top 8.00 mm higher", self.moved()[0])
+        self.show_part(0, False); update(12); self.show_part(0, True)
+        self.assertEqual(self.moved(), [])
+        self.assertNotIn("confirmed", cam.job_operation(dialog.job, uid))
+        # changed while another side is on top: compared again when this one comes back
+        dialog._on_stock_edited("setup.up", "-Z"); update(20); dialog._on_stock_edited("setup.up", "+Z")
+        self.assertIn("its top 8.00 mm higher", self.moved()[0])
+        self.assertIn("Check the place of Pocket 1", dialog.status.text())
+        dialog._on_stock_edited("setup.up", "-Z"); update(12); dialog._on_stock_edited("setup.up", "+Z")
+        self.assertEqual(self.moved(), [])
+
+    # -- files
+    def mesh_file(self, name, solid):
+        mesh = solid.to_mesh()
+        P, T = np.asarray(mesh.vert_properties, float)[:, :3], np.asarray(mesh.tri_verts)
+        path = os.path.join(self.folder, name)
+        with open(path, "w", encoding="utf-8") as stream:
+            if name.endswith(".stl"):
+                stream.write("solid a\n" + "".join(
+                    "facet normal 0 0 0\nouter loop\n" + "".join("vertex %.6f %.6f %.6f\n" % tuple(P[k]) for k in t) +
+                    "endloop\nendfacet\n" for t in T) + "endsolid a\n")
+            else:
+                stream.write("".join("v %.6f %.6f %.6f\n" % tuple(p) for p in P) +
+                             "".join("f %d %d %d\n" % tuple(t + 1) for t in T))
+        return path
+
+    def test_mesh_files_keep_their_coordinates(self):
+        """New imports lie where the file says; in jobs saved before that they stay centred."""
+        dialog, solid = self.dialog, plate().translate([100, 200, 5])
+        box = lambda index: np.round(cam.job_part_box(dict(dialog.job, components=[dialog.job["components"][index]])), 3)
+        for index, name in enumerate(("one.stl", "two.obj")):
+            path = self.mesh_file(name, solid)
+            with mock.patch.object(QFileDialog, "getOpenFileNames", lambda *a, **k: ([path], "")):
+                dialog._import_files()
+            self.assertEqual(box(index).tolist(), [[100, 200, 5], [180, 250, 17]])
+            dialog._select(f"part:{index}")
+            self.assertIn("keeps the coordinates of its file", dialog.lbl_part_place.text())
+            self.mesh_file(name, solid.translate([1, 0, 0]))
+            os.utime(path, (1, 1))
+            dialog._update_selected()
+            self.assertEqual(box(index).tolist(), [[101, 200, 5], [181, 250, 17]])
+        # a job of before: the same component without the note about the file
+        old = cad.assembly_add_file_components({"components": []}, path)[0]
+        self.assertNotIn("file_coordinates", old)
+        dialog.job["components"][1].update(bodies=old["bodies"])
+        del dialog.job["components"][1]["file_coordinates"]
+        self.saved_and_read()
+        self.assertEqual(box(1).tolist(), [[-40, -25, -6], [40, 25, 6]])
+        self.assertTrue(dialog.job["components"][0]["file_coordinates"])
+        os.utime(path, (2, 2))
+        dialog._update_sources()
+        self.assertEqual(dialog._status[id(dialog.job["components"][1])], "ok")
+        self.assertEqual(box(1).tolist(), [[-40, -25, -6], [40, 25, 6]])
+        self.assertEqual(box(0).tolist(), [[101, 200, 5], [181, 250, 17]])
+        dialog._select("part:1")
+        self.assertIn("lies at the zero point of the project", dialog.lbl_part_place.text())
+        self.import_plate()
+        dialog._select("part:2")
+        self.assertIn("keeps the coordinates it has in the project", dialog.lbl_part_place.text())
+
+    def test_damaged_sketch_of_a_file(self):
+        """It cannot pass as up to date, and nothing is milled with it until it is read again."""
+        self.sketch_pocket()
+        good = json.loads(json.dumps(cam.job_to_data(self.dialog.job), default=cad._json_default))
+        self.assertNotIn("_notes", cam.job_from_data(good))
+        def scaled(sketch): sketch["frame"][1] = [1.5, 0.0, 0.0]
+        def skewed(sketch): sketch["frame"][2] = [0.6, 0.8, 0.0]
+        def moved(sketch): sketch["loops"][0]["segs"][0]["c"] = [30.0, 25.0]
+        def grown(sketch): sketch["loops"][0]["segs"][0]["r"] = 9.0
+        def island(sketch): sketch["loops"][0]["depth"] = 1
+        def around(sketch): sketch["loops"][0]["parent"] = 0
+        def unsigned(sketch): del sketch["signature"]
+        def flat(sketch): sketch["frame"][2] = [None, 0.0, 0.0]        # these two cannot be read at all
+        def text(sketch): sketch["loops"] = "x"
+        for number, harm in enumerate((scaled, skewed, moved, grown, island, around, unsigned, flat, text)):
+            data = copy.deepcopy(good)
+            harm(data["sketches"][0])
+            dialog = self.dialog
+            dialog.job = self.window._cam_job = cam.job_from_data(data)
+            self.assertEqual((len(dialog.job["sketches"]), len(dialog.job["operations"])), (1, 1))
+            self.assertIn("damaged", " ".join(dialog.job["_notes"]))
+            dialog._refresh_status(); dialog._refresh_all()
+            self.assertEqual(dialog._sketch_state, {"P": "damaged"}, harm)
+            dialog._select(f"op:{dialog.job['operations'][0]['uid']}")
+            self.boxes.answers["Export G-code"] = QMessageBox.Yes
+            self.assertEqual([name for name in self.export() if "damaged" in name], [])
+            self.assertIn("The copy of the sketch 'P' in this job is damaged", self.boxes.said[-1][2])
+            self.assertEqual(self.boxes.said[-1][0], "critical")
+            self.saved_and_read()
+            dialog._refresh_status()
+            self.assertEqual(dialog._sketch_state, {"P": "damaged"})
+            dialog._update_sources()
+            self.assertEqual((dialog._sketch_state, dialog.job["sketches"][0].get("damaged")), ({"P": "ok"}, None))
+            self.assertIn("its copy in the job was damaged", self.moved()[0])
+            self.boxes.said.clear()
+            self.export()
+            self.assertEqual([kind for kind, *_ in self.boxes.said if kind == "critical"], [], harm)
+        # the project does not have the sketch any more: the job stays, and the texts say what is left to do
+        for harm in (scaled, text):
+            data = copy.deepcopy(good)
+            harm(data["sketches"][0])
+            dialog.job = self.window._cam_job = cam.job_from_data(data)
+            before = self.window.state["objects"]
+            self.window.state["objects"] = [entry for entry in before if entry["type"] != "sketch"]
+            dialog._refresh_status(); dialog._refresh_all()
+            dialog._update_sources()
+            self.assertIn("no longer in the project, and its copy is damaged: take it out of the operation",
+                          dialog.status.text())
+            self.boxes.said.clear()
+            self.assertEqual([name for name in self.export() if "damaged" in name], [])
+            self.assertEqual(self.boxes.said[-1][0], "critical")
+            self.assertIn("take it out of the operation and choose another one", self.boxes.said[-1][2])
+            self.window.state["objects"] = before
+        # without a name it is not known which one it was
+        data = copy.deepcopy(good)
+        data["sketches"][0]["name"] = None
+        job = cam.job_from_data(data)
+        self.assertEqual((job["sketches"], len(job["operations"])), ([], 1))
+        self.assertIn("could not be read", " ".join(job["_notes"]))
+
+    # -- small things
+    def test_the_status_after_a_sketch_was_read_again(self):
+        self.import_plate()
+        dialog, entry = self.dialog, self.sketch_entry("S", (12, 25, 5), (68, 25, 5))
+        dialog._add_operation("pocket"); dialog._add_sketch(entry, 0)
+        for circle in entry["sketch"].circles:
+            circle.center.y += 4.0
+        dialog._select("stock"); dialog._add_operation("pocket"); dialog._add_sketch(entry, 1)
+        self.assertIn("Picked: Sketch S, contour 2", dialog.status.text())
+        self.assertIn("The sketch was read again. Check the contour of Pocket 1 (sketch S now 4.00 mm aside)",
+                      dialog.status.text())
+
+    def test_outer_contour_with_islands(self):
+        self.import_plate()
+        dialog, entry = self.dialog, self.sketch_entry("S", (40, 25, 15), (34, 25, 3), (46, 25, 3), (72, 25, 4))
+        def texts():
+            menu = QMenu()
+            dialog._fill_sketch_menu(menu)
+            sub = next(action.menu() for action in menu.actions() if action.text() == "S")
+            return [action.text() for action in sub.actions() if action.text().startswith("Contour")]
+        dialog._add_operation("pocket")
+        self.assertEqual([text.partition("mm")[2] for text in texts()],
+                         ["   (its 2 islands are milled away)", "", "", ""])
+        dialog._add_sketch(entry, 0)
+        self.assertIn("contour 1 — its 2 islands are milled away, All contours keeps them", dialog.status.text())
+        dialog._add_sketch(entry, 0)
+        self.assertNotIn("island", dialog.status.text())
+        for loop in (1, 3, None):
+            dialog._add_sketch(entry, loop)
+            self.assertNotIn("island", dialog.status.text())
+        dialog._select("stock"); dialog._add_operation("profile")
+        self.assertNotIn("island", " ".join(texts()))
+
+    def test_export_key_in_a_number_field(self):
+        """On Linux Ctrl+E goes to the end of the line in a text field: the field must not keep it."""
+        self.import_plate()
+        dialog = self.dialog
+        dialog._add_operation("face")
+        field = dialog.forms["face"].fields["depth"][1]
+        seen, guard = [], cam._WheelGuard.eventFilter
+        def spy(this, obj, event):
+            result = guard(this, obj, event)
+            if event.type() == QEvent.ShortcutOverride:
+                seen.append((obj, result, event.isAccepted()))
+            return result
+        with mock.patch.object(cam._WheelGuard, "eventFilter", spy):
+            for widget in [field, *dialog.findChildren(QLineEdit)]:
+                for key, kept in ((Qt.Key_E, True), (Qt.Key_A, False)):  # (every other key is left alone)
+                    seen.clear()
+                    QApplication.sendEvent(widget, QKeyEvent(QEvent.ShortcutOverride, key, Qt.ControlModifier))
+                    self.assertTrue(seen)
+                    self.assertEqual(seen[0][:2], (widget, kept))
+                    self.assertFalse(kept and seen[0][2])
+
+    def test_pauses_name_the_milled_surface(self):
+        self.import_plate()
+        dialog = self.dialog
+        dialog._add_operation("face")
+        dialog._add_operation("drill"); self.look(6, 6); dialog._set_pick(None)
+        dialog.job["output"]["split"] = "pause"
+        dialog._changed()
+        self.assertEqual(self.export(), ["plate.nc"])
+        text = self.boxes.said[-1][2]
+        self.assertIn("The program stops (M0) at every change of the tool", text)
+        self.assertRegex(text, r"At these stops, the surface you can touch is not where it was; set Z to this value "
+                               r"there:\n• at the stop for T\d+  .*: that surface is Z -1.00, not 0")
+        dialog.job["operations"].reverse()                             # drilled first: the first tool faces last
+        dialog._changed()
+        self.export()
+        self.assertNotIn("Careful with Z", self.boxes.said[-1][2])
 
     def test_close_with_unsaved_changes(self):
         self.import_plate()

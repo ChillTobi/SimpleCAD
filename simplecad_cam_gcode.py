@@ -38,6 +38,9 @@ LINE_LENGTH = 70                  # characters of a line, comments included
 SPIN_CHORD = 0.001                # chord error of an arc that has to be written as lines
 COMPARE_TOL = 0.002               # program against toolpath
 GOUGE_TOL = 0.05                  # cut into the part that is still accepted
+AT_EDGE = 0.02                    # what is drawn this close to an outline is drawn on it, see _unmeant
+OPEN_REACH = 3.0                  # a wedge beside the place where a pocket is open, not a wall
+WALL_FAR = 0.31                   # a little more than WALL_SEEN of the paths
 RAPID_GAP = 0.05                  # a rapid move stays at least this far above the material
 PLUNGE_LIMIT = 0.5                # straight down with a tool that does not cut at its centre
 TABLE_LIMIT = 0.5                 # below the stock without a warning
@@ -536,10 +539,11 @@ def _faced(path, surface):
 
 
 def programs(job, toolpaths, geometry, date=""):
-    """the programs of a job: [{"title", "tool", "text", "toolpaths", "lines", "surface", "faced"}], one
+    """the programs of a job: [{"title", "tool", "text", "toolpaths", "lines", "surface", "faced", "stops"}], one
     per run of the same tool or a single one with pauses (job["output"]["split"]). "lines" has for every
     line of the text (number in "toolpaths", number of the move) or None; "surface" is the top of the
-    material when the program starts, in work coordinates, "faced" whether that is a milled surface."""
+    material when the program starts, in work coordinates, "faced" whether that is a milled surface; "stops"
+    has {"tool", "surface", "faced"} for every pause in which another tool is put in."""
     box = (geometry.stock_low, geometry.stock_high)
     origin = stock_origin(job, *box)
     todo = [t for t in _active(job, toolpaths) if t.get("moves")]
@@ -558,8 +562,11 @@ def programs(job, toolpaths, geometry, date=""):
             title = "All tools"
         out.append({"title": title if len(runs) == 1 else f"{number} - {title}", "tool": run[0]["tool"],
                     "text": text, "toolpaths": run, "lines": marks,
-                    "surface": float(surface - origin[2]), "faced": bool(surface < box[1][2] - 0.0005)})
-        for path in run:
+                    "surface": float(surface - origin[2]), "faced": bool(surface < box[1][2] - 0.0005), "stops": []})
+        for k, path in enumerate(run):
+            if k and not _same_tool(run[k - 1]["tool"], path["tool"]):
+                out[-1]["stops"].append({"tool": path["tool"], "surface": float(surface - origin[2]),
+                                         "faced": bool(surface < box[1][2] - 0.0005)})
             surface = _faced(path, surface)
     return out
 
@@ -1194,16 +1201,19 @@ def simulate(job, toolpaths, geometry, cell=None, progress=None, cancelled=None)
         before = heights.copy()
         cut.run(path, m, r, _pass_depth(steps.get(path.get("op")), path["tool"]))
         tabs.look(number, before, heights)
-        side, own = _on_line(job, path), _allowed(job, path)
+        own = _allowed(job, path)
         if part.gone is not None:
             result.gone[path.get("op")] = part.gone.copy()
-        found = part.gouges(heights, before, own)
+        found, severity = part.gouges(heights, before, own), "error"
+        if found is not None and _lined(job, path) is not None:       # beyond the lines it cuts on?
+            beyond = part.gouges(heights, before, _lined(job, path))
+            found, severity = (found, "warning") if beyond is None else (beyond, "error")
         if own is not None:
             part.take(heights, before, own)
         if found is not None:
             depth, count, point = found
             result.problems.append(_problem(
-                "warning" if side else "error", "gouge",
+                severity, "gouge",
                 f"{path.get('name') or 'Operation'}: cuts {depth:.2f} mm into the part", path.get("op"), None, point))
     result.problems += tabs.problems(heights)
     if progress is not None:
@@ -1229,13 +1239,15 @@ def _operation(job, path):
     return next((o for o in job.get("operations") or [] if o.get("uid") == path.get("op")), None) or {}
 
 
-def _on_line(job, path):
-    """a contour of the part cut on its line goes into the part by definition (with a sketch and a depth of the
-    user it is known exactly how far: see _allowed)"""
+def _lined(job, path):
+    """a contour of the part that is cut on its line goes into the part by definition: _Allowed with the way
+    of the tool along these contours ("lines" of the toolpath) and with what the user allows, None when the
+    toolpath has no such contour. A cut in there is a warning, anywhere else it is an error"""
     op = _operation(job, path)
-    refs = op.get("geometry") or ()
-    exact = op.get("bottom") == "value" and refs and all(ref.get("kind") == "sketch" for ref in refs)
-    return op.get("kind") == "profile" and op.get("side") == "on" and not exact
+    if op.get("kind") != "profile" or op.get("side") != "on" or not path.get("lines"):
+        return None
+    own = _allowed(job, path)
+    return _Allowed(list(path["lines"]) + (list(path["allowed"]) if own is not None else []))
 
 
 # ── cuts the user allows in the solid part ────────────────────────────────────
@@ -1328,15 +1340,16 @@ class _Cleared:
 
 
 def _neighbours(cutting, geometry):
-    """A Profile the user lets cut into the solid part takes away a slot beside its contour. Warns when
-    that goes into what stands beside a contour of another operation ("keeps", see paths.generate) or
-    beside one of its own, where the toolpath has not kept off."""
+    """What the user lets an operation cut into the solid part - the slot beside the contour of a Profile, a
+    Pocket or a hole of a sketch - can take away what stands beside a contour of another operation ("keeps",
+    see paths.generate) or, with a Profile, beside one of its own where the toolpath has not kept off: warns."""
     import manifold3d as m3
-    out = []
+    out, pairs = [], set()
     for path, own in cutting:
-        if own is None or path.get("kind") != "profile":
+        kind = path.get("kind")
+        if own is None or kind not in ("profile", "pocket", "drill"):
             continue
-        told = any(message[1] == "neighbour" for message in path.get("messages") or ())
+        told = kind != "profile" or any(message[1] == "neighbour" for message in path.get("messages") or ())
         others = [(other, item) for other, _ in cutting if other is not path or not told
                   for item in other.get("keeps") or ()]
         if not others:
@@ -1345,18 +1358,81 @@ def _neighbours(cutting, geometry):
         cut = _Cleared([(own, _Moves(path), path["tool"])]).section(top)
         cut = cut ^ geometry.section_above(min(own.levels) + 1e-3)
         for other, item in others:
-            loops = [np.ascontiguousarray(np.asarray(p, float).reshape(-1, 2)) for p in item["region"] if len(p) >= 3]
-            hit = (cut ^ m3.CrossSection(loops)).offset(-0.02, m3.JoinType.Miter, 2.0, 16)
+            strip = _section(item["region"])
+            hit = (cut ^ strip).offset(-0.02, m3.JoinType.Miter, 2.0, 16)
             if hit.area() < 0.05:                   # (along a wall both have there is a film of rounding)
                 continue
+            if kind != "profile":                   # (two that run into each other are told once)
+                pair = frozenset((path.get("op"), other.get("op")))
+                if pair in pairs:
+                    continue
+                hit = _unmeant(hit, kind, own, item, strip, geometry, top)
+                if hit.area() < 0.05:
+                    continue
+                pairs.add(pair)
             x0, y0, x1, y1 = max(hit.decompose(), key=lambda piece: piece.area()).bounds()
             x, y = (x0 + x1)/2, (y0 + y1)/2
+            what, advice = {
+                "profile": ("the slot beside its contour goes",
+                            "Take a smaller tool, or draw the contours farther apart."),
+                "pocket": ("the pocket goes",
+                           "If that is not meant, draw the outline of the pocket farther away from it, or make "
+                           "it smaller."),
+                "drill": ("the hole goes", "If that is not meant, move the hole or take a smaller drill.")}[kind]
             out.append(_problem(
-                "warning", "neighbour", f"{path.get('name') or 'Operation'}: the slot beside its contour goes into what "
+                "warning", "neighbour", f"{path.get('name') or 'Operation'}: {what} into what "
                 f"{'it' if other is path else repr(other.get('name') or 'Operation')} leaves standing beside "
-                f"{item['label']}, near x {x:.1f} y {y:.1f}. "
-                "Take a smaller tool, or draw the contours farther apart.", path.get("op"), None, (x, y, top)))
+                f"{item['label']}, near x {x:.1f} y {y:.1f}. {advice}", path.get("op"), None, (x, y, top)))
     return out
+
+
+def _unmeant(hit, kind, own, item, strip, geometry, top):
+    """The part of `hit` (what a drawn pocket or hole takes of the strip beside a contour of another operation)
+    that is no step, no hole in a floor and no open side. Every opening, and every place of an outline, is
+    judged by itself."""
+    import manifold3d as m3
+    region = own.section(top)
+    grown = region.offset(AT_EDGE)
+    # what stands inside of a contour may be lowered all around, as long as something of it is left: the cut has
+    # to end above the floor beside it, and above the bottom of the part when that floor lies below it
+    above = min(own.levels) >= max(_float(item.get("bottom"), math.inf), float(geometry.low[2])) + GOUGE_TOL
+    def inside(shape):
+        return not shape.is_empty() and (shape - grown).area() < 0.01*shape.area()
+    if item.get("side") == "outside":
+        # a pocket that comes to the outline of the part is open there; a wall it leaves beside the outline is not
+        body = _filled(strip)
+        rim = (region ^ body).offset(AT_EDGE) - body
+        if item.get("drawn", True):                 # (a drawn outline: where the part ends there)
+            rim = rim - geometry.section_above(min(own.levels) + 1e-3).offset(-AT_EDGE)
+        if kind == "pocket" and not rim.is_empty():
+            hit = hit - rim.offset(OPEN_REACH, m3.JoinType.Round, 2.0, 32)
+        return m3.CrossSection() if above and inside(strip) else hit
+    outline, out = _filled(geometry.section_above(float(geometry.low[2]) - 1.0)), m3.CrossSection()
+    for opening in _section(item["contour"]).decompose():
+        whole = _filled(opening)
+        around = strip - whole                      # its wall, and beyond it what belongs to others
+        mine = opening ^ outline
+        within = not mine.is_empty() and (mine - grown).offset(-AT_EDGE).area() < 0.01     # (a step in the wider one)
+        if not within and not inside(around ^ opening.offset(WALL_FAR)):
+            out = out + (hit ^ around ^ whole.offset(WALL_FAR))
+        for island in (whole - opening).decompose():
+            if not (above and inside(strip ^ island)):
+                out = out + (hit ^ island)
+    return out
+
+
+def _section(region):
+    """CrossSection of a region of a toolpath"""
+    import manifold3d as m3
+    return m3.CrossSection([np.ascontiguousarray(np.asarray(p, float).reshape(-1, 2)) for p in region if len(p) >= 3])
+
+
+def _filled(section):
+    """a CrossSection without its holes"""
+    import manifold3d as m3
+    loops = [np.ascontiguousarray(p) for p in section.to_polygons()]
+    return m3.CrossSection([p for p in loops
+                            if (p[:, 0]*np.roll(p[:, 1], -1) - np.roll(p[:, 0], -1)*p[:, 1]).sum() > 0])
 
 
 class _Eased:
@@ -1901,7 +1977,7 @@ def _depths(points, a, b, slack, radius):
     return result
 
 
-def _gouges(job, path, m, geometry, sections, cancelled=None):
+def _gouges(path, m, geometry, sections, cancelled=None):
     """exact test of one toolpath against the part: the problem of its deepest cut into the part, or None"""
     tool, radius = path["tool"], _float(path["tool"].get("diameter"))/2
     kind, own, a, b = m.pieces(0.005)
@@ -1964,7 +2040,7 @@ def _gouges(job, path, m, geometry, sections, cancelled=None):
                 worst = (float(deep[k]), piece[use[k]], points[use[k]])
     if worst[1] is None:
         return None
-    return _problem("warning" if _on_line(job, path) else "error", "gouge",
+    return _problem("error", "gouge",
                     f"{path.get('name') or 'Operation'}: cuts {worst[0]:.2f} mm into the part",
                     path.get("op"), m.index[own[worst[1]]], worst[2])
 
@@ -2077,13 +2153,18 @@ def check(job, toolpaths, geometry, progress=None, cancelled=None, keys=None):
     for number, path in enumerate(cutting):
         say(70 + int(30*number/len(cutting)), f"Checking {path.get('name') or 'operation'} against the part")
         m, own = _Moves(path), _allowed(job, path)
-        part = geometry if own is None else _Eased(geometry, own)
-        found = _gouges(job, path, m, part, sections if own is None else sections.eased(part), cancelled)
-        if found is not None and earlier:           # is that place gone already?
-            gone = simulation.gone.get(path.get("op"))
-            part = _Eased(geometry, own, _Cleared(earlier),
-                          None if gone is None else (gone, simulation.x, simulation.y))
-            found = _gouges(job, path, m, part, sections.eased(part), cancelled)
+        def gouge(allowed):
+            part = geometry if allowed is None else _Eased(geometry, allowed)
+            found = _gouges(path, m, part, sections if allowed is None else sections.eased(part), cancelled)
+            if found is not None and earlier:       # is that place gone already?
+                gone = simulation.gone.get(path.get("op"))
+                part = _Eased(geometry, allowed, _Cleared(earlier),
+                              None if gone is None else (gone, simulation.x, simulation.y))
+                found = _gouges(path, m, part, sections.eased(part), cancelled)
+            return found
+        found = gouge(own)
+        if found is not None and _lined(job, path) is not None:       # beyond the lines it cuts on?
+            found = gouge(_lined(job, path)) or dict(found, severity="warning")
         if found is not None:
             exact.append(found)
         if own is not None:

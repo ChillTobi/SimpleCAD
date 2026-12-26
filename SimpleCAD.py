@@ -39478,8 +39478,9 @@ def assembly_is_project_file(path):
         return False
     return head.lstrip().startswith("{") and PROJECT_FORMAT in head
 
-def assembly_read_file(path, progress=None):
-    """(vertices, triangles, faces) of a STEP / STL / OBJ mesh file, bounding box centred at the origin."""
+def assembly_read_file(path, progress=None, centred=True):
+    """(vertices, triangles, faces) of a STEP / STL / OBJ mesh file, bounding box centred at the origin
+    (centred=False: with the coordinates of the file)."""
     lower = path.lower()
     faces = []
     if lower.endswith(".stl"):
@@ -39490,12 +39491,13 @@ def assembly_read_file(path, progress=None):
         vertices, triangles = _read_wavefront_obj(path)
     else:
         raise ValueError("Choose a .step, .stp, .stl or .obj file")
-    vertices, triangles = _center_mesh(vertices, triangles)
+    vertices, triangles = (_center_mesh if centred else _validate_mesh)(vertices, triangles)
     return vertices, triangles, _mesh_face_records(faces, triangles)
 
-def assembly_add_file_components(assembly, path, window=None, progress=None):
+def assembly_add_file_components(assembly, path, window=None, progress=None, centred=True):
     """Components for one file: a mesh file gives one, a SimpleCAD project file (.obj) one per
-    parent solid (read through `window`, which rebuilds the project's solids)."""
+    parent solid (read through `window`, which rebuilds the project's solids). centred=False: a mesh
+    keeps the coordinates of its file, also after Update ("file_coordinates" of the component)."""
     stamp = assembly_file_stamp(path)
     if path.lower().endswith(".obj") and assembly_is_project_file(path):
         if window is None:
@@ -39514,11 +39516,12 @@ def assembly_add_file_components(assembly, path, window=None, progress=None):
                     component[key] = list(first[key])
             added.append(component)
         return added
-    vertices, triangles, faces = assembly_read_file(path, progress)
+    vertices, triangles, faces = assembly_read_file(path, progress, centred)
     stem = os.path.splitext(os.path.basename(path))[0] or "Imported"
     return [assembly_add_component(assembly, stem, "file",
                                    [assembly_body(stem, vertices, triangles, faces)],
-                                   path=path, file_stamp=stamp)]
+                                   path=path, file_stamp=stamp,
+                                   **({} if centred else {"file_coordinates": True}))]
 
 def assembly_add_file_component(assembly, path, progress=None):
     return assembly_add_file_components(assembly, path, None, progress)[0]
@@ -39649,7 +39652,7 @@ def _assembly_refresh_source(component, objects, window=None):
                      "file_piece": list(new_spec["key"])})
         return [(s, make) for s in specs if s is not spec]
     else:
-        vertices, triangles, faces = assembly_read_file(path)
+        vertices, triangles, faces = assembly_read_file(path, None, not component.get("file_coordinates"))
         stem = os.path.splitext(os.path.basename(path))[0] or "Imported"
         component["bodies"] = [assembly_body(stem, vertices, triangles, faces)]
     component["file_stamp"] = assembly_file_stamp(path)
@@ -57494,6 +57497,12 @@ class MainWindow(QMainWindow):
             for reference in _dicts(operation.get("geometry")):
                 if reference.get("kind") == "sketch" and reference.get("name") == old:
                     reference["name"] = new
+            for entry in _dicts(operation.get("confirmed")):     # (what it is compared with after Update)
+                if entry.get("name") == old:
+                    entry["name"] = new
+            moved, mark = operation.get("moved"), "contour of the sketch '{}'"
+            if isinstance(moved, dict) and mark.format(old) in moved:
+                moved[mark.format(new)] = moved.pop(mark.format(old))
 
     @staticmethod
     def _cam_rename_part(job, old, new):
@@ -57517,6 +57526,9 @@ class MainWindow(QMainWindow):
                 for reference in _dicts(operation.get("geometry")):
                     if reference.get("kind") == "face" and reference.get("component") == shown:
                         reference["component"] = name
+                for entry in _dicts(operation.get("confirmed")):
+                    if entry.get("component") == shown:
+                        entry["component"] = name
 
     def _cam_follow_restore(self, before):
         """After undo / redo of the project: `before` is the text of the open job's entry before the

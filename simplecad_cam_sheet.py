@@ -14,11 +14,12 @@ import re
 
 import numpy as np
 from PyQt5.QtCore import QBuffer, QIODevice, QMarginsF, QPointF, QRectF, Qt
-from PyQt5.QtGui import (QColor, QFont, QFontMetricsF, QImage, QPageSize, QPainter, QPainterPath, QPdfWriter, QPen,
+from PyQt5.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QImage, QPageSize, QPainter, QPainterPath, QPdfWriter, QPen,
                          QPolygonF)
 
 import simplecad_cam_gcode as gcode
 import simplecad_cam_laser as laser
+import simplecad_cam_clamps as clamps
 
 DPI = 300
 MM = DPI / 25.4                          # dots in a millimetre of the page
@@ -27,6 +28,7 @@ MARGIN, FOOT = 12.0, 14.0
 INK, GREY, LINE = QColor("#111111"), QColor("#5a5f66"), QColor("#b9bec5")
 PALE, ALERT = QColor("#eef1f4"), QColor("#b03a00")
 STOCK, PART, SWEPT = QColor("#eadfc8"), (QColor("#6f91b3"), QColor("#dbe8f4")), QColor("#ff8c1a")
+CLAMPED = QColor("#6a3fb5")
 SIDES = {"+Z": "as drawn (+Z up)", "-Z": "turned over: the −Z side is up", "+X": "the +X side is up",
          "-X": "the −X side is up", "+Y": "the +Y side is up", "-Y": "the −Y side is up"}
 PICTURE = 1300                           # dots of the longer side of the view from above
@@ -185,7 +187,8 @@ class _Page:
         y = PAGE[1] - MARGIN - 7
         self.line(MARGIN, y, PAGE[0] - MARGIN, y)
         self.text(MARGIN, y + 1.2, PAGE[0] - 2 * MARGIN - 20,
-                  "This sheet belongs to the G-code named on it and to no other. The program does not know your clamps, the "
+                  "This sheet belongs to the G-code named on it and to no other. The program " + (
+                      "knows no other clamps than those above, and not the " if self.clamps else "does not know your clamps, the ") +
                   "real size of your stock or where you set the zero point.", 6.5, False, GREY)
         self.text(PAGE[0] - MARGIN - 20, y + 1.2, 20, f"Page {self.number}", 7, False, GREY, Qt.AlignRight)
 
@@ -351,6 +354,12 @@ def _views(page, sheet, left, width):
     low, high = geometry.stock_low[:2].copy(), geometry.stock_high[:2].copy()
     if reach is not None:
         low, high = np.minimum(low, reach[0]), np.maximum(high, reach[1])
+    held = [(clamp, clamps.outline(clamp, geometry.stock_low, geometry.stock_high), clamps.solid(clamp, geometry.stock_low, geometry.stock_high))
+            for clamp in clamps.known(sheet["job"])]
+    stock, room = (geometry.stock_low[:2], geometry.stock_high[:2]), 0.35 * float((high - low).max())
+    for _clamp, _corners, box in held:             # (as much of each as leaves room for the stock)
+        low = np.minimum(low, np.maximum(box[0][:2], stock[0] - room))
+        high = np.maximum(high, np.minimum(box[1][:2], stock[1] + room))
     size = high - low
     shown = bool(((origin[:2] >= low - 0.5 * size.max()) & (origin[:2] <= high + 0.5 * size.max())).all())
     if shown:                                      # (one far away would leave no room for the stock)
@@ -371,6 +380,14 @@ def _views(page, sheet, left, width):
     p.setOpacity(0.38)
     p.drawImage(area, _swept_image(swept, low, high))
     p.setOpacity(1.0)
+    p.save()
+    p.setClipRect(area)
+    for clamp, corners, _box in held:
+        points = [at(*corner) for corner in corners]
+        p.setPen(QPen(CLAMPED, 0.35 * MM))
+        p.setBrush(QBrush(CLAMPED, Qt.BDiagPattern))
+        p.drawPolygon(QPolygonF([QPointF(x * MM, y * MM) for x, y in points]))
+    p.restore()
     a, b = at(geometry.stock_low[0], geometry.stock_high[1]), at(geometry.stock_high[0], geometry.stock_low[1])
     p.setPen(QPen(INK, 0.35 * MM))
     p.setBrush(Qt.NoBrush)
@@ -394,7 +411,8 @@ def _views(page, sheet, left, width):
     lowest = min([row["lowest"] + origin[2] for row in sheet["rows"]] + [geometry.stock_low[2]])
     retract = gcode._heights(sheet["job"], float(geometry.stock_high[2]))[1]
     near = bool(lowest - stock[2] <= origin[2] <= retract + stock[2])           # (a set point may be anywhere)
-    span = (min([lowest] + [origin[2]] * near) - 0.01, max([retract] + [origin[2]] * near) + 0.01)
+    tops = [min(box[1][2], geometry.stock_high[2] + max(stock[2], 25.0)) for _clamp, _corners, box in held]
+    span = (min([lowest] + [origin[2]] * near) - 0.01, max([retract] + [origin[2]] * near + tops) + 0.01)
     upright = min(max(scale, 13.0 / stock[2]), 26.0 / (span[1] - span[0]))
     same = abs(upright - scale) < 1e-9
     page.text(left, y1 - 3.5, width, "From the front" + ("" if same else " (heights not to scale)"), 7, True, GREY)
@@ -408,6 +426,13 @@ def _views(page, sheet, left, width):
     p.setPen(QPen(INK, 0.35 * MM))
     p.setBrush(Qt.NoBrush)
     p.drawRect(front)
+    p.save()
+    p.setClipRect(QRectF(area.left(), up(span[1]) * MM, area.width(), (up(geometry.stock_low[2]) - up(span[1])) * MM))
+    p.setPen(QPen(CLAMPED, 0.3 * MM))
+    p.setBrush(QBrush(CLAMPED, Qt.BDiagPattern))
+    for _clamp, _corners, box in held:
+        p.drawRect(QRectF(QPointF(at(box[0][0], 0)[0] * MM, up(box[1][2]) * MM), QPointF(at(box[1][0], 0)[0] * MM, up(geometry.stock_low[2]) * MM)))
+    p.restore()
     x_low, x_high = min(a[0], x0) - 1.0, max(b[0], x0 + (high[0] - low[0]) * scale) + 1.0
     page.line(x_low, up(geometry.stock_low[2]), x_high, up(geometry.stock_low[2]), INK, 0.5)       # the table
     if _milled(sheet):
@@ -422,6 +447,8 @@ def _views(page, sheet, left, width):
     burnt, milled = _burnt(sheet), _milled(sheet)
     keys = [(SWEPT, "orange: the laser burns here")] if not milled else [(SWEPT, "orange: the tools pass here, down from the dashed line " +
              f"{retract - geometry.stock_high[2]:g} mm above the stock: no clamp or screw" + ", or the laser burns" * bool(burnt))]
+    if held:
+        keys.append((CLAMPED, "violet: the clamps entered in the job; the list below says where they stand"))
     if lowest < geometry.stock_low[2] - 1e-3:
         keys.append((ALERT, f"the tools cut {geometry.stock_low[2] - lowest:.2f} mm into the board below the stock"))
     if not shown or not near:
@@ -545,6 +572,15 @@ def _z_notes(sheet):
 
 def _checks(sheet):
     """the list to tick off"""
+    out = _check_list(sheet)
+    held = clamps.places(sheet["job"])
+    if held:                                       # (after the lines about the stock)
+        out.insert(next((n for n, text in enumerate(out) if "clamp" in text), 0) + 1,
+                   "Clamps stand where the check has counted on them, in mm from the left front corner of the stock. " + "; ".join(held))
+    return out
+
+
+def _check_list(sheet):
     job, geometry = sheet["job"], sheet["geometry"]
     stock, milled = geometry.stock_high - geometry.stock_low, _milled(sheet)
     beam = ["Laser glasses for its colour on, nobody else looks into the beam; cover the machine if it has none",
@@ -636,6 +672,7 @@ def sheet_pdf(sheet):
         raise OSError("the page cannot be drawn")
     try:
         page = _Page(writer, painter, head)
+        page.clamps = bool(clamps.known(sheet["job"]))
         _draw(page, sheet)
     finally:
         painter.end()

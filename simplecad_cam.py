@@ -60,7 +60,7 @@ import simplecad_cam_clamps as clamps
 import simplecad_cam_sim as sim
 
 ADDON_TITLE = "CAM"
-ADDON_VERSION = "1.2"          # add-on release, shown in SimpleCAD's Help → About
+ADDON_VERSION = "1.3"          # add-on release, shown in SimpleCAD's Help → About
 JOB_VERSION = 5                # 2: chamfers, engravings and cone tools, 3: G-code of another program, 4: laser, 5: clamps; saved is
                                # the lowest version that knows what is in the job
 

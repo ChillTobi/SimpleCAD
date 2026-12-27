@@ -744,29 +744,32 @@ class ConeWindowCase(base.WindowCase):
 
     def test_toolbar_follows_the_screen(self):
         """larger buttons on a screen with more dots, smaller ones when the window has no room for all"""
-        scale, sizes = cad.ui_scale, []
+        simulation, scale = cad.load_addon("simplecad_simulation"), cad.ui_scale
         try:
-            for factor in (1.0, 1.5):
-                cad.ui_scale = lambda: factor
-                dialog = cam.CamDialog(cad.MainWindow())
-                dialog.show()
-                narrow = dialog.minimumSizeHint().width()
-                for width in (4000, 1700, 1366, narrow):
-                    dialog.resize(width, 860)
-                    self.app.processEvents()
-                    bar = dialog._toolbar
-                    for button, full in dialog._toolbar_buttons:
-                        self.assertTrue(button.isVisible(), (factor, width, button.toolTip()))
-                        self.assertLessEqual(button.mapTo(bar, cam.QPoint(button.width(), 0)).x(), bar.width())
-                        self.assertLess(button.iconSize().height(), button.height())
-                        if width in (4000, narrow):
-                            self.assertEqual(button.size() == full, width == 4000, (factor, width))
-                    if width == 4000:
-                        sizes.append(button.height())
-                dialog.close()
+            for window in (cam.CamDialog, simulation.ThermalDialog):
+                sizes = []
+                for factor in (1.0, 1.5):
+                    cad.ui_scale = lambda: factor
+                    dialog = window(cad.MainWindow())
+                    dialog.show()
+                    narrow = max(dialog.minimumSizeHint().width(), 900)
+                    for width in (4000, 1700, 1366, narrow):
+                        dialog.resize(width, 860)
+                        self.app.processEvents()
+                        bar = dialog._toolbar
+                        for button, full in cad.toolbar_buttons(bar):
+                            self.assertTrue(button.isVisible(), (window, factor, width, button.toolTip()))
+                            self.assertLessEqual(button.mapTo(bar, cam.QPoint(button.width(), 0)).x(), bar.width(),
+                                                 (window, factor, width, button.toolTip()))
+                            self.assertLess(button.iconSize().height(), button.height())
+                            if width == 4000 or width == narrow and window is cam.CamDialog:
+                                self.assertEqual(button.size() == full, width == 4000, (window, factor, width))
+                        if width == 4000:
+                            sizes.append(button.height())
+                    dialog.close()
+                self.assertGreater(sizes[1], 1.3 * sizes[0])
         finally:
             cad.ui_scale = scale
-        self.assertGreater(sizes[1], 1.3 * sizes[0])
 
     def test_nothing_in_the_job_panel_is_cut_off(self):
         """every page, in a small and in large fonts: whole entries, no scrolling sideways"""

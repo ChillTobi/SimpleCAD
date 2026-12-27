@@ -18030,8 +18030,7 @@ class ThermalDialog(QDialog):
         self.act_close.setShortcutContext(Qt.WindowShortcut)
         self.addAction(self.act_close)
 
-        toolbar = QToolBar(self)
-        toolbar.setMovable(False)
+        toolbar = QToolBar("Simulation tools", self)
         toolbar.setIconSize(QSize(cad.ui_px(32), cad.ui_px(32)))
         toolbar.setToolButtonStyle(Qt.ToolButtonIconOnly)
         toolbar.setStyleSheet("QToolButton:checked{background:#315f94;border:1px solid #548ac2;"
@@ -19242,8 +19241,9 @@ class ThermalDialog(QDialog):
             if button.defaultAction() in (self.act_import, self.act_heat, self.act_condition,
                                           self.act_contact, self.act_flow, self.act_export):
                 button.setPopupMode(QToolButton.InstantPopup)
-        root.addWidget(toolbar)
-        root.addWidget(split, 1)
+        self._toolbar = toolbar
+        self._workspace = cad.ToolbarWorkspace(self, self._window, "simulation", toolbar, split)
+        root.addWidget(self._workspace, 1)
         root.addLayout(bottom)
         for checkbox in self.findChildren(QCheckBox):       # as the object explorer
             cad._style_checkbox_like_explorer(checkbox)

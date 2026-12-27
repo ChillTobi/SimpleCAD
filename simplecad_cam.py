@@ -2518,7 +2518,6 @@ class CamView3D(cad.AssemblyView3D):
 
 # ── small helpers (as in the Simulation add-on, so CAM runs without it) ───────
 HINT_COLOR, WARNING_COLOR, ERROR_COLOR, OK_COLOR = "#aab2bd", "#ffb454", "#ff6b6b", "#7fd88f"
-TOOLBAR_SMALLEST = 22      # px, height of a toolbar button in a very narrow window
 FIELD_WIDTH = 180          # px at 96 dpi, one width for all fields of the property pages (see _field_width)
 
 
@@ -3612,8 +3611,7 @@ class CamDialog(QDialog):
         self.act_close.setShortcutContext(Qt.WindowShortcut)
         self.addAction(self.act_close)
 
-        toolbar = QToolBar(self)
-        toolbar.setMovable(False)
+        toolbar = QToolBar("CAM tools", self)
         toolbar.setIconSize(QSize(cad.ui_px(32), cad.ui_px(32)))
         toolbar.setToolButtonStyle(Qt.ToolButtonIconOnly)
         toolbar.setStyleSheet(cad.scale_qss(
@@ -3790,35 +3788,11 @@ class CamDialog(QDialog):
                 button.setMenu(self.stock_menu)
                 button.setPopupMode(QToolButton.MenuButtonPopup)
         self._toolbar = toolbar
-        self._toolbar_buttons = [(button, button.size()) for button in toolbar.findChildren(QToolButton)
-                                 if button.property("_enlarged_icon")]
-        root.addWidget(toolbar)
-        root.addWidget(split, 1)
+        self._workspace = cad.ToolbarWorkspace(self, self._window, "cam", toolbar, split)
+        root.addWidget(self._workspace, 1)
         root.addLayout(bottom)
         for checkbox in self.findChildren(QCheckBox):       # as the object explorer
             cad._style_checkbox_like_explorer(checkbox)
-
-    def _fit_toolbar(self):
-        """The buttons in the size of the other windows; smaller ones when the window is too narrow for all of them,
-        so that none of them is hidden behind the arrow at the end of the toolbar."""
-        room = self._toolbar.contentsRect().width() - cad.ui_px(4)
-        now = sum(button.width() for button, _full in self._toolbar_buttons)
-        rest = self._toolbar.sizeHint().width() - now         # separators and gaps
-        share = (room - rest) / sum(full.width() for _button, full in self._toolbar_buttons)
-        smallest = TOOLBAR_SMALLEST
-        for button, full in self._toolbar_buttons:
-            size = max(min(full.height(), int(share * full.height())), min(smallest, full.height()))
-            if size != button.height():
-                button.setFixedSize(max(size, int(full.width() * size / full.height())), size)
-                button.setIconSize(QSize(size - 4, size - 4))
-                button.parentWidget().layout().activate()
-        self._toolbar.layout().invalidate()
-        self._toolbar.layout().activate()       # (at once, else the last buttons flicker)
-
-    def resizeEvent(self, e):
-        super().resizeEvent(e)
-        self.layout().activate()                # (the toolbar has its new width now)
-        self._fit_toolbar()
 
     def _fit_job_panel(self, split):
         """The panel on the left is never narrower than what is in it, whatever the font and the style. It starts wide

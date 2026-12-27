@@ -179,7 +179,14 @@ python build.py --platform linux --venv</code></pre>
 <h2>User interface</h2>
 <ul>
   <li><b>Menu bar</b>: File, Edit, View, Help.</li>
-  <li><b>Toolbars</b>: the 1st row has Undo / Redo. The 2nd row has the modelling tools (New Sketch, Surface, Cut Surface, Extrude, Ring Extrusion, Angle Extrusion, Bridge, Chamfer, Fillet, Gear, Thread, Measure, Technical Drawing, Assembly, Simulation, CAM). In sketch mode the 2nd row switches to the sketch tools.</li>
+  <li><b>Toolbars</b>: the 1st row has Undo / Redo. The 2nd row has four toolbars. In sketch mode it switches to the sketch tools.
+    <ul>
+      <li><b>Modelling tools</b>: New Sketch, Surface, Cut Surface, Extrude, Ring Extrusion, Draft, Bridge, Chamfer, Fillet, Measurement</li>
+      <li><b>Machine elements</b>: Gear, Thread, pump, fan / propeller, turbine, wing, bearing, spring, fastener, magnet</li>
+      <li><b>View</b>: the views from each side, Origin axes</li>
+      <li><b>Additional tools</b>: Technical Drawing, Assembly, Simulation, CAM</li>
+    </ul></li>
+  <li id="ui-toolbars"><b>Move a toolbar</b>: drag the dotted handle at its left end to another place in the row, to the other row, to the bottom edge, or off the window. To dock a floating toolbar, drop it at the top or bottom edge. This works in the main window, the sketcher, and the Technical Drawing, Assembly, Simulation and CAM windows. SimpleCAD remembers the places. In a narrow window the buttons get smaller, so that all of them stay visible (not the sketch tools: these can be scrolled). <b>View</b> in the menu bar switches the toolbars of the main window on and off.</li>
   <li><b>Objects explorer</b> (left dock): the object tree with visibility checkboxes.</li>
   <li><b>Properties panel</b>: information about the selected object, plus colour, transparency, material and position.</li>
   <li><b>Right-hand panels</b>: these depend on the tool, e.g. Sketch Status, the extrude settings, or Measurement.</li>
@@ -751,7 +758,7 @@ python build.py --platform linux --venv</code></pre>
 <p>Open it with the <b>Simulation</b> toolbar button (right of Assembly) or <b>File / Edit → Simulation</b>. The same window also runs <a href="#structural">Structural studies</a> (Solver: Structural). Units in the window are <b>mm, W and °C</b>; the solvers work internally in SI units.</p>
 
 <h3 id="th-window">Window layout</h3>
-<p>The Thermal window is a separate window like the Assembly window. It is divided into three areas. The two side panels can be collapsed with the arrow in their title.</p>
+<p>The Thermal window is a separate window like the Assembly window. It is divided into three areas. The two side panels can be collapsed with the arrow in their title. The toolbar can be <a href="#ui-toolbars">moved</a>; in a narrow window its buttons get smaller, so all of them stay visible.</p>
 <div class="table-wrap"><table>
 <tr><th>Area</th><th>Content</th></tr>
 <tr><td><b>Study</b> (left)</td><td>The study explorer (parts, heat sources, fans / vents, face conditions, contacts, probes; ☑ = visible) and below it the properties of the selected item.</td></tr>
@@ -1444,7 +1451,7 @@ python build.py --platform linux --venv</code></pre>
 <div class="note"><b>A milling machine can injure you, and a wrong move breaks tools and workpieces.</b> The add-on checks the program against the part, the stock and the machine <i>as you entered them</i>. It does not know your clamps, the real size of your stock or where you set the zero point. Read <a href="#cam-safety">Before you press Start</a> and make a dry run above the stock with every new program.</div>
 
 <h3 id="cam-window">Window layout</h3>
-<p>The CAM window is a separate window like the Assembly window. The toolpaths are shown only here, not in the main window. Buttons and texts follow the scaling of the screen, as in the other windows; in a window too narrow for the whole toolbar its buttons get smaller, so all of them stay visible.</p>
+<p>The CAM window is a separate window like the Assembly window. The toolpaths are shown only here, not in the main window. Buttons and texts follow the scaling of the screen, as in the other windows; in a window too narrow for the whole toolbar its buttons get smaller, so all of them stay visible. The toolbar can be <a href="#ui-toolbars">moved</a>.</p>
 <div class="table-wrap"><table>
 <tr><th>Area</th><th>Content</th></tr>
 <tr><td><b>Job</b> (left)</td><td>The explorer of the job: part, stock, work origin, machine, and the operations in the order in which they run (<i>Up</i> and <i>Down</i> change it). The check box of an operation takes it out of the program. Each operation shows its state: not calculated, outdated, error, or its time. Below are the properties of the selected item.</td></tr>

@@ -137,6 +137,14 @@ class LibraryCase(unittest.TestCase):
                         self.assertLessEqual(turn, 0.05 + 1e-9)
                         self.assertLessEqual(turn, max(0.01 * tool["diameter"], 0.008) + 1e-9)
                         continue
+                    if tool["kind"] == "thread":   # the first pass of a thread: how far the neck bends (carbide, 2000 N/mm²)
+                        deep = cam.threads.PASS_DEPTH[material]
+                        wide = tool["tip_width"] + 1.155 * deep
+                        push = max(force, 2000.0) * wide * data["feed"] / data["speed"] / tool["flutes"]
+                        bent = push * tool["reach"] ** 3 / (3 * 6e5 * math.pi / 64 * tool["neck"] ** 4)
+                        self.assertLess(bent, 0.02)
+                        self.assertEqual(cam.advised_stepdown(tool, material), 0.0)
+                        continue
                     step = cam.advised_stepdown(tool, material)
                     self.assertGreater(step, 0.0)
                     self.assertLessEqual(step, max(0.1 * tool["diameter"], 0.05))

@@ -82,6 +82,17 @@ def stepped(job, given, step=0.05):
 
 
 class CheckCase(unittest.TestCase):
+    def test_the_shank_of_a_thread_mill(self):
+        """above its neck it is thicker than its teeth"""
+        tool = {"uid": "t", "number": 1, "kind": "thread", "diameter": 6.0, "neck": 4.0, "flute_length": 1.5, "reach": 8.0, "shank": 12.0,
+                "length": 60.0}
+        held = clamp(x=20.0, y=20.0, width=20.0, depth=20.0, height=30.0)           # its top is higher than the start of the shank
+        low, high = clamps.solid(held, LOW, HIGH)
+        for gap, wrong in ((5.0, True), (7.5, False)):
+            x, y = float(low[0]) - gap, float(low[1] + high[1]) / 2
+            one = path((x, y, 40.0), ("line", x, y, 4.0, "plunge"), ("rapid", x, y, 40.0), tool=tool, kind="thread")
+            self.assertEqual(bool(errors(check(job(held), one))), wrong, gap)
+
     def test_against_a_tool_moved_in_small_steps(self):
         dice, seen = random.Random(5), {True: 0, False: 0}
         for number in range(400):

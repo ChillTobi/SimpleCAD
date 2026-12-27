@@ -8,8 +8,8 @@ upright. There you
 * import a part of the open project (it keeps its source: "outdated" after a change, Update reads
   it again) or a STEP / STL / OBJ file,
 * set the stock, the side of the part that looks to the spindle, the work origin (G54 …) and the clamps,
-* add operations: Face, Profile (with holding tabs), Pocket (with islands), Drill, Chamfer (also to
-  deburr) and Engrave (along lines, or letters as a V-carve), on faces, holes, edges and sketches,
+* add operations: Face, Profile (with holding tabs), Pocket (with islands), Drill, Thread (with a
+  thread mill), Chamfer (also to deburr) and Engrave (along lines, or letters as a V-carve), on faces, holes, edges and sketches,
 * cut and engrave sheets with a diode laser, on a machine of its own or beside the spindle,
 * choose tools and the machine from a library of your own (a job keeps a copy of what it uses),
 * calculate the toolpaths, look at them move by move, play the job and watch the stock being cut, and
@@ -19,11 +19,12 @@ upright. There you
 The toolpaths come from simplecad_cam_paths.py, those of cone tools from simplecad_cam_cone.py, G-code
 and checks from simplecad_cam_gcode.py, the stock at any time of the job from simplecad_cam_sim.py, the setup
 sheet from simplecad_cam_sheet.py, all of the laser from simplecad_cam_laser.py, clamps and screws from
-simplecad_cam_clamps.py.
+simplecad_cam_clamps.py, thread mills from simplecad_cam_thread.py.
 Toolpaths are never saved: a job is calculated again after it was opened.
 
 Units: mm, mm/min, rpm, everywhere.
 """
+import collections
 import copy
 import ctypes
 import datetime
@@ -58,15 +59,16 @@ import simplecad_cam_sheet as setup_sheet
 import simplecad_cam_laser as laser
 import simplecad_cam_clamps as clamps
 import simplecad_cam_sim as sim
+import simplecad_cam_thread as threads
 
 ADDON_TITLE = "CAM"
-ADDON_VERSION = "1.3"          # add-on release, shown in SimpleCAD's Help → About
-JOB_VERSION = 5                # 2: chamfers, engravings and cone tools, 3: G-code of another program, 4: laser, 5: clamps; saved is
+ADDON_VERSION = "1.4"          # add-on release, shown in SimpleCAD's Help → About
+JOB_VERSION = 6                # 2: chamfers, engravings and cone tools, 3: G-code of another program, 4: laser, 5: clamps, 6: threads; saved is
                                # the lowest version that knows what is in the job
 
 MATERIALS = ("Aluminium", "Steel", "Brass", "Hardwood", "Softwood", "Plywood", "MDF", "Acrylic",
              "POM", "FR-4", "Cardboard")
-KIND_TITLES = {"face": "Face", "profile": "Profile", "pocket": "Pocket", "drill": "Drill",
+KIND_TITLES = {"face": "Face", "profile": "Profile", "pocket": "Pocket", "drill": "Drill", "thread": "Thread",
                "chamfer": "Chamfer", "engrave": "Engrave", "lasercut": "Laser cut", "laserengrave": "Laser engrave"}
 OPERATION_KINDS = tuple(KIND_TITLES)
 # a job with the G-code of another program (job["program"], see program_job) has operations of this kind and no others: one
@@ -76,9 +78,9 @@ NEW_KINDS = ("chamfer", "engrave")                 # not known to version 1 of a
 LASER_KINDS = laser.KINDS
 # what an operation can be made on, and the kind of tool in plain words
 OPERATION_REFS = {"face": (), "profile": ("face", "hole", "sketch", "outline"), "pocket": ("face", "hole", "sketch"),
-                  "drill": ("hole", "sketch"), "chamfer": ("face", "hole", "sketch", "outline", "edges"),
+                  "drill": ("hole", "sketch"), "thread": ("hole", "boss"), "chamfer": ("face", "hole", "sketch", "outline", "edges"),
                   "engrave": ("sketch",), "lasercut": ("face", "hole", "sketch", "outline"), "laserengrave": ("sketch",)}
-TOOL_KINDS = {"flat": "End mill, flat", "drill": "Drill", "vbit": "V-bit, chamfer mill, engraver", "laser": "Diode laser"}
+TOOL_KINDS = {"flat": "End mill, flat", "drill": "Drill", "vbit": "V-bit, chamfer mill, engraver", "thread": "Thread mill", "laser": "Diode laser"}
 UP_SIDES = ("+Z", "-Z", "+X", "-X", "+Y", "-Y")
 WORK_OFFSETS = ("G54", "G55", "G56", "G57", "G58", "G59")
 # never changed in place, so snapshots share them and compare them by identity
@@ -91,6 +93,9 @@ _SKETCH_SHARED = ("frame", "loops", "points", "chains")
 #         "length" (stick-out from the holder), "tip_angle" (drill, vbit: the full one), "tip_width"
 #         (vbit: the flat at the tip), "centre_cutting", "ramp_angle" (flat, vbit),
 #         "data": {material: {"vc": m/min, "fz": mm per tooth}}}
+#        "thread": "flute_length" is the height of the teeth, "pitch" that of a mill with several (0: a single tooth), "tip_width"
+#        the flat of a tooth, "tip_angle" that of the thread, "neck" the diameter above the teeth, "reach" the length of teeth
+#        and neck, "shank" the diameter above that
 #        "laser": "diameter" is the width of the beam in its focus, "power" its optical power in W
 # machine = {"uid", "name", "travel" [x, y, z] mm, "max_speed", "min_speed" rpm, "max_feed",
 #            "max_plunge", "rapid", "rapid_z" mm/min, "acceleration" mm/s², "spinup" s,
@@ -125,6 +130,14 @@ _DRILL_SIZES = {1.0: (12, 18), 1.5: (18, 24), 2.0: (24, 30), 2.5: (30, 36), 3.0:
 _CONE_SIZES = ((60.0, 6.0, 0.1, 2, 20.0, True), (90.0, 6.0, 0.1, 2, 20.0, True), (90.0, 12.0, 0.2, 2, 28.0, True),
                (90.0, 6.0, 1.0, 4, 24.0, False), (90.0, 10.0, 2.0, 4, 30.0, False),
                (30.0, 3.0, 0.1, 1, 16.0, True), (20.0, 3.0, 0.2, 1, 16.0, True))
+# (diameter, neck, height of the tooth, its flat, reach, shank) of the thread mills with one tooth: about for M3, M4, M5, M6, M8
+# and from M10 on
+_THREAD_SIZES = ((2.35, 1.6, 0.6, 0.05, 8.0, 4.0), (3.1, 2.1, 0.8, 0.07, 10.0, 4.0), (3.9, 2.7, 1.0, 0.08, 13.0, 6.0),
+                 (4.7, 3.2, 1.2, 0.1, 16.0, 6.0), (6.0, 4.2, 1.5, 0.12, 20.0, 6.0), (8.0, 5.0, 2.2, 0.15, 25.0, 8.0))
+_THREAD_DATA = {"Aluminium": (90, 0.004, 0.025), "Steel": (45, 0.0025, 0.015), "Brass": (90, 0.004, 0.025),
+                "Hardwood": (150, 0.006, 0.040), "Softwood": (150, 0.006, 0.040), "Plywood": (150, 0.006, 0.040),
+                "MDF": (150, 0.006, 0.040), "Acrylic": (100, 0.006, 0.040), "POM": (120, 0.007, 0.050),
+                "FR-4": (80, 0.004, 0.025), "Cardboard": (150, 0.006, 0.040)}
 # {material: (cutting speed m/min, tooth load as a part of the diameter, never more than mm)} of the cone tools
 _CONE_DATA = {"Aluminium": (120, 0.0025, 0.020), "Steel": (45, 0.0015, 0.010), "Brass": (120, 0.0025, 0.020),
               "Hardwood": (300, 0.006, 0.050), "Softwood": (350, 0.008, 0.060), "Plywood": (300, 0.006, 0.050),
@@ -135,7 +148,7 @@ _CONE_DATA = {"Aluminium": (120, 0.0025, 0.020), "Steel": (45, 0.0015, 0.010), "
 STEPDOWN_ADVICE = {"Aluminium": (0.08, 0.6), "Steel": (0.03, 0.3), "Brass": (0.06, 0.4), "FR-4": (0.25, 2.0)}
 # the same of the cone tools: this times the tangent of half the angle (the automatic one: 1.5)
 CONE_ADVICE = {"Aluminium": 0.3, "Steel": 0.1, "Brass": 0.3, "FR-4": 0.6}
-TIP_ANGLES = {"drill": (30.0, 180.0), "vbit": (10.0, 170.0)}       # degrees, the full angle
+TIP_ANGLES = {"drill": (30.0, 180.0), "vbit": (10.0, 170.0), "thread": (55.0, 60.0)}       # degrees, the full angle
 
 
 def new_uid():
@@ -169,7 +182,7 @@ def _text(value, default="", longest=200):
 
 def default_cutting_data(kind, diameter):
     """{material: {"vc", "fz"}} for a carbide end mill ("flat"), a cone tool ("vbit") or an HSS drill."""
-    table, least = {"drill": (_DRILL_DATA, 0.004), "vbit": (_CONE_DATA, 0.002)}.get(kind, (_MILL_DATA, 0.004))
+    table, least = {"drill": (_DRILL_DATA, 0.004), "vbit": (_CONE_DATA, 0.002), "thread": (_THREAD_DATA, 0.002)}.get(kind, (_MILL_DATA, 0.004))
     return {material: {"vc": vc, "fz": round(min(largest, max(least, ratio * diameter)), 4)}
             for material, (vc, ratio, largest) in table.items()}
 
@@ -182,7 +195,7 @@ def automatic_name(kind, diameter, flutes=None, angle=90.0, tip_width=0.0):
     if kind == "vbit":
         word = "Chamfer mill" if tip_width >= 0.5 else "Engraving cutter" if angle < 45.0 else "V-bit"
         return f"{word} {angle:g}°, {diameter:g} mm{end}"
-    return f"{'Drill' if kind == 'drill' else 'End mill'} {diameter:g} mm{end}"
+    return f"{ {'drill': 'Drill', 'thread': 'Thread mill'}.get(kind, 'End mill')} {diameter:g} mm{end}"
 
 
 def tool_label(tool):
@@ -190,7 +203,19 @@ def tool_label(tool):
     if tool["kind"] == "laser":
         return f"T{tool['number']}  {tool['name']}  ({tool['power']:g} W, beam {tool['diameter']:g} mm)"
     cone = f", {tool['tip_angle']:g}°, tip {tool['tip_width']:g} mm" if tool["kind"] == "vbit" else ""
+    if tool["kind"] == "thread":
+        cone = f", pitch {tool['pitch']:g} mm" if tool["pitch"] else f", pitch up to {math.floor(20 * threads.largest_pitch(tool)) / 20:g} mm"
+        cone += ", 55°" if tool["tip_angle"] < 57.5 else ""
     return f"T{tool['number']}  {tool['name']}  (Ø {tool['diameter']:g} mm{cone})"
+
+
+def thread_shape(diameter):
+    """Usual shape of a thread mill with one tooth: the next one of _THREAD_SIZES, scaled"""
+    near = min(_THREAD_SIZES, key=lambda size: abs(size[0] - diameter))
+    neck, tooth, flat, reach = (round(value * diameter / near[0], 2) for value in near[1:5])
+    tooth, reach = max(tooth, 0.05), max(reach, 0.05)
+    shank = next((size for size in (4.0, 6.0, 8.0, 10.0, 12.0, 16.0, 20.0) if size >= diameter - 1e-6), diameter)
+    return {"neck": neck, "flute_length": tooth, "tip_width": flat, "reach": reach, "shank": shank, "length": reach + 12.0}
 
 
 def cone_flutes(tool):
@@ -214,7 +239,23 @@ def change_tool(tool, key, value):
         tool["tip_angle"] = 90.0 if value == "vbit" else 118.0
     if key == "kind" and value == "laser":
         tool.update({"diameter": 0.1, "power": 5.0, "data": {}} if kind != "laser" else {})
+    if key == "kind" and value != kind and "thread" in (kind, value):
+        if value == "thread":
+            tool.update(thread_shape(diameter), tip_angle=60.0, pitch=0.0, flutes=3, centre_cutting=False, ramp_angle=3.0)
+        else:
+            for name in ("neck", "reach", "shank", "pitch"):
+                del tool[name]
+            tool.update(flute_length=3.0 * diameter, tip_angle=90.0 if value == "vbit" else 118.0, tip_width=0.1, centre_cutting=True)
+    if kind == "thread" == tool["kind"] and key == "diameter":
+        old, new = thread_shape(diameter), thread_shape(value)
+        tool.update({name: new[name] for name in old if abs(tool[name] - old[name]) < 1e-6})
+    if kind == "thread" == tool["kind"] and key == "pitch" and value > 0.0:
+        tool["flute_length"] = max(round(tool["flute_length"] / value), 1) * value
     tool[key] = value
+    if tool["kind"] == "thread":                   # (never teeth that are no teeth)
+        tool["neck"] = max(min(tool["neck"], round(tool["diameter"] - 0.05, 4)), 0.01)
+        tool["reach"] = max(tool["reach"], tool["flute_length"])
+        tool["tip_width"] = min(tool["tip_width"], tool["flute_length"])
     if key not in ("kind", "diameter", "flutes", "tip_angle", "tip_width"):
         return
     # (never a value that tool_settings() would not take: the tool would be another one after the next start)
@@ -250,7 +291,8 @@ def known_tools(items):
         if not isinstance(item, dict) or isinstance(item.get("kind"), str) and item["kind"] not in TOOL_KINDS:
             continue
         tool = tool_settings(item)
-        shape = {"vbit": ("diameter", "tip_angle", "tip_width"), "laser": ("diameter", "power")}.get(tool["kind"], ())
+        shape = {"vbit": ("diameter", "tip_angle", "tip_width"), "laser": ("diameter", "power"),
+                 "thread": ("diameter", "neck", "flute_length", "tip_width", "tip_angle", "pitch", "reach", "shank")}.get(tool["kind"], ())
         if all(_number(item, key, -1.0) == tool[key] for key in shape):
             out.append(tool)
     return out
@@ -262,6 +304,8 @@ def tool_settings(data):
     kind = _choice(data, "kind", tuple(TOOL_KINDS))
     diameter = _number(data, "diameter", 6.0, 0.05, 200.0)
     cone = kind == "vbit"
+    if kind == "thread":
+        data = {**thread_shape(diameter), "tip_angle": 60.0, "flutes": 3, "centre_cutting": False, **data}
     angle = _number(data, "tip_angle", 90.0 if cone else 118.0, *TIP_ANGLES.get(kind, TIP_ANGLES["drill"]))
     tip_width = min(_number(data, "tip_width", 0.1, 0.0, 180.0), round(0.9 * diameter, 4))
     flute_length, length = 3.0 * diameter, 5.0 * diameter
@@ -281,6 +325,11 @@ def tool_settings(data):
     if kind == "laser":
         tool["power"] = _number(data, "power", 5.0, 0.1, 500.0)
         return tool
+    if kind == "thread":
+        tool.update(pitch=_number(data, "pitch", 0.0, 0.0, 20.0), neck=_number(data, "neck", 0.7 * diameter, 0.01, diameter - 0.01),
+                    reach=_number(data, "reach", 3.0 * diameter, tool["flute_length"], 1000.0),
+                    shank=_number(data, "shank", diameter, 0.05, 200.0), centre_cutting=False)
+        tool["tip_width"] = min(tool["tip_width"], tool["flute_length"])
     stored = data.get("data")
     if not isinstance(stored, dict):
         stored = default_cutting_data(kind, diameter)
@@ -340,7 +389,15 @@ def default_tools():
             "name": f"Drill {diameter:g} mm", "diameter": diameter, "flutes": 2,
             "flute_length": flute, "length": length, "centre_cutting": True}))
     tools += default_cones(len(tools) + 1)
-    return tools + default_lasers(len(tools) + 1)
+    tools += default_lasers(len(tools) + 1)
+    return tools + default_thread_mills(len(tools) + 1)
+
+
+def default_thread_mills(number):
+    """Thread mills with a single tooth: each cuts all pitches up to its largest."""
+    return [tool_settings({"uid": f"thread-{diameter:g}", "number": number + index, "kind": "thread", "diameter": diameter, "neck": neck,
+                           "flute_length": tooth, "tip_width": flat, "reach": reach, "shank": shank, "length": reach + 12.0})
+            for index, (diameter, neck, tooth, flat, reach, shank) in enumerate(_THREAD_SIZES)]
 
 
 def default_lasers(number):
@@ -407,7 +464,7 @@ def _unique(items):
 def split_cones(tools):
     """(all others, cone tools and lasers). Files keep these in a list of their own: version 1 of the add-on takes a
     kind of tool it does not know for an end mill, and would mill with it as with one."""
-    new = ("vbit", "laser")
+    new = ("vbit", "laser", "thread")
     return [tool for tool in tools if tool["kind"] not in new], [tool for tool in tools if tool["kind"] in new]
 
 
@@ -426,6 +483,8 @@ def read_library_file(path):
         out["before_cones"] = True                 # (load_library adds the built-in ones, once)
     if _number(data, "version", 1) < 3:
         out["before_lasers"] = True
+    if _number(data, "version", 1) < 4:
+        out["before_threads"] = True
     for key in ("machine", "laser"):               # the ones new jobs and new laser operations start with
         if isinstance(data.get(key), str):
             out[key] = data[key]
@@ -442,7 +501,7 @@ def write_library_file(path, library):
         tools, cones = split_cones(library["tools"])
         # (an older version would take a machine that has only a laser for a router)
         beams = [machine for machine in library["machines"] if machine["kind"] == "laser"]
-        data = {"format": LIBRARY_FORMAT, "version": 3, "tools": tools, "cone_tools": cones,
+        data = {"format": LIBRARY_FORMAT, "version": 4, "tools": tools, "cone_tools": cones,
                 "machines": [machine for machine in library["machines"] if machine["kind"] != "laser"],
                 "laser_machines": beams}
         data.update({key: library[key] for key in ("machine", "laser") if library.get(key)})
@@ -469,6 +528,9 @@ def load_library(path=None):
                 LIBRARY["tools"] = _unique(LIBRARY["tools"] + default_lasers(last + 1))
                 if loaded["machines"]:
                     LIBRARY["machines"] = _unique(loaded["machines"] + [machine_settings(LASER_MACHINE)])
+            if loaded.get("before_threads"):
+                last = max([tool["number"] for tool in LIBRARY["tools"]], default=0)
+                LIBRARY["tools"] = _unique(LIBRARY["tools"] + default_thread_mills(last + 1))
             LIBRARY.update({key: loaded[key] for key in ("machine", "laser") if key in loaded})
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError) as ex:
         _LIBRARY_STATE["error"] = f"Could not read the tool library {path}: {ex}"
@@ -512,7 +574,7 @@ def advised_stepdown(tool, material):
     """Depth of one pass (mm) for this tool in hard materials on a light router; 0 = the automatic
     one of half a diameter is all right."""
     advice = STEPDOWN_ADVICE.get(material)
-    if advice is None or tool is None or tool.get("kind") in ("drill", "laser"):
+    if advice is None or tool is None or tool.get("kind") in ("drill", "laser", "thread"):
         return 0.0
     if tool["kind"] == "vbit":
         step = min(CONE_ADVICE[material] * paths.cone_slope(tool), paths.automatic_stepdown(tool))
@@ -550,6 +612,12 @@ OPERATION_FIELDS = {
     "drill": {**_COMMON_FIELDS, "cycle": ("plain", ("plain", "peck", "chip")),
               "peck": (0.0, 0.0, 1000.0), "dwell": (0.0, 0.0, 60.0),
               "breakthrough": (0.5, 0.0, 100.0), **_BOTTOM_FIELDS},
+    # size: of the thread modelled in the part, a standard one or major and pitch; length: 0 = all of the hole or the modelled
+    # thread; passes: 0 = automatic; allowance: mm the pitch diameter gets more (hole) or less (boss), None = automatic
+    "thread": {**{key: _COMMON_FIELDS[key] for key in ("speed", "feed", "plunge")}, "size": ("auto", threads.SIZE_KEYS),
+               "major": (8.0, 0.5, 500.0), "pitch": (1.25, 0.1, 20.0), "hand": ("auto", ("auto", "right", "left")),
+               "length": (0.0, 0.0, 10000.0), "passes": (0, 0, 50), "direction": ("climb", ("climb", "conventional")),
+               "allowance": (None, 0.0, 5.0)},
     # width: on edges that are sharp in the part; tip_below: 0 = automatic
     "chamfer": {**_COMMON_FIELDS, "width": (0.5, 0.01, 50.0), "tip_below": (0.0, 0.0, 100.0),
                 "direction": ("climb", ("climb", "conventional"))},
@@ -640,10 +708,11 @@ def _ref_from_data(data):
                 return None
             return {"kind": "face", "component": str(data["component"]), "body": int(data["body"]),
                     "face": int(data["face"]), "signature": signature}
-        if kind == "hole":
+        if kind in ("hole", "boss"):
             x, y, d, top, bottom = finite([data["c"][0], data["c"][1], data["d"], data["top"], data["bottom"]])
-            hole = {"kind": "hole", "c": [x, y], "d": d, "top": top, "bottom": bottom,
-                    "through": bool(data.get("through", False))}
+            hole = {"kind": kind, "c": [x, y], "d": d, "top": top, "bottom": bottom}
+            if kind == "hole":
+                hole["through"] = bool(data.get("through", False))
             if data.get("setup") is not None:
                 up, turn = data["setup"]
                 if up not in UP_SIDES or turn not in (0, 90, 180, 270):
@@ -725,6 +794,8 @@ def operation_from_data(data):
             op[key] = None
         else:
             op[key] = _number(data, key, field[0] or 0.0, field[1], field[2])
+    if kind == "thread":
+        op["passes"], op["spring"] = int(op["passes"]), bool(data.get("spring", False))
     if kind in LASER_KINDS:
         op["passes"], op["air"] = int(op["passes"]), bool(data.get("air", False))
     moved = data.get("moved")
@@ -983,7 +1054,8 @@ def job_to_data(job):
         any(op["kind"] in LASER_KINDS for op in job["operations"])
     if job["machine"]["kind"] == "laser":
         data["laser_machine"] = data.pop("machine")
-    data["version"] = 5 if job["setup"]["clamps"] else 4 if beam else 3 if job.get("program") else \
+    thread = any(item["kind"] == "thread" for item in (*cones, *job["operations"]))
+    data["version"] = 6 if thread else 5 if job["setup"]["clamps"] else 4 if beam else 3 if job.get("program") else \
         2 if cones or any(op["kind"] in NEW_KINDS for op in job["operations"]) else 1
     return data
 
@@ -1074,7 +1146,7 @@ def turn_setup(job, up, turn):
     lost = 0
     for op in job["operations"]:
         for ref in op["geometry"]:
-            if ref["kind"] != "hole":
+            if ref["kind"] not in ("hole", "boss"):
                 continue
             own = ref.pop("setup", None) or before
             carry = new @ np.asarray(paths.setup_axes(*own), float).T
@@ -1801,7 +1873,7 @@ def advice_issues(job):
         if other["uid"] != tool["uid"]:
             out.append(issue("warning", "tool-number", f"'{other['name']}' and '{tool['name']}' both have "
                              f"the number T{tool['number']}: do not mix them up.", op["uid"]))
-        if op["kind"] in LASER_KINDS:
+        if op["kind"] in (*LASER_KINDS, "thread"):
             continue
         advice = advised_stepdown(tool, job["material"]) if op["kind"] != "drill" else 0.0
         step = op["stepdown"] or paths.automatic_stepdown(tool)
@@ -2477,10 +2549,13 @@ class CamView3D(cad.AssemblyView3D):
         rings = [(low, tip_radius), (low + cone, radius), (flute, radius)]
         if tool["length"] > tool["flute_length"]:
             rings.append((low + tool["length"], radius))
+        cutting = 2
+        if tool["kind"] == "thread":
+            rings, cutting = thread_rings(tool, low)
         angles = np.linspace(0.0, 2.0 * math.pi, 33)
         circle = np.c_[np.cos(angles), np.sin(angles)]
         for index, ((z0, r0), (z1, r1)) in enumerate(zip(rings, rings[1:])):
-            base = np.array((0.62, 0.68, 0.75) if index == 2 else (1.0, 0.82, 0.35))
+            base = np.array((0.62, 0.68, 0.75) if index >= cutting else (1.0, 0.82, 0.35))
             gl.glBegin(gl.GL_QUAD_STRIP)
             for (c, s) in circle:
                 shade = 0.62 + 0.38 * max(0.0, 0.8 * c - 0.6 * s)
@@ -2586,6 +2661,22 @@ def _fit_forms(forms):
     width = max([_field_width()] + [_combo_width(combo) for form in forms for combo in form.short_lists()])
     for form in forms:
         form.set_field_width(width)
+
+
+def thread_rings(tool, low=0.0):
+    """([(height, radius)] of a thread mill from below, number of the first ring above its teeth)"""
+    count, radius, neck = threads.rows(tool), 0.5 * tool["diameter"], 0.5 * tool["neck"]
+    high, half = tool["flute_length"] / count, 0.5 * (tool["tip_width"] or 0.125 * tool["pitch"])
+    base = max(neck, radius - max(0.5 * high - half, 0.0) / math.tan(math.radians(0.5 * tool["tip_angle"])))
+    foot = min(0.5 * high, half + (radius - base) * math.tan(math.radians(0.5 * tool["tip_angle"])))
+    rings = []
+    for row in range(count):
+        middle = low + (row + 0.5) * high
+        rings += [(middle - foot, base), (middle - half, radius), (middle + half, radius), (middle + foot, base)]
+    cutting = len(rings) - 1
+    rings += [(low + tool["flute_length"], neck), (low + tool["reach"], neck), (low + tool["reach"], 0.5 * tool["shank"]),
+              (low + max(tool["length"], tool["reach"]), 0.5 * tool["shank"])]
+    return rings, cutting
 
 
 def _icon(name):
@@ -3107,6 +3198,7 @@ class LibraryDialog(QDialog):
             buttons = [("New end mill", lambda: self._new("tools", "flat")),
                        ("New drill", lambda: self._new("tools", "drill")),
                        ("New V-bit", lambda: self._new("tools", "vbit")),
+                       ("New thread mill", lambda: self._new("tools", "thread")),
                        ("New laser", lambda: self._new("tools", "laser"))]
         else:
             buttons = [("New machine", lambda: self._new("machines"))]
@@ -3135,6 +3227,13 @@ class LibraryDialog(QDialog):
                     tip="Of the light that comes out. The power on the box is often that of the electricity, three or four times "
                         "as much")
         form.integer("flutes", "Flutes:", 1, 20)
+        form.number("pitch", "Pitch of the teeth:", 0.0, 20.0, " mm", 0.25, special="single tooth",
+                    tip="A mill with several teeth above each other cuts threads of its own pitch only; one with a single tooth cuts "
+                        "all pitches up to its largest")
+        form.number("neck", "Neck:", 0.01, 200.0, " mm", 0.1, tip="Diameter just above the teeth")
+        form.number("reach", "Reach:", 0.05, 1000.0, " mm", 1.0,
+                    tip="Length of teeth and neck together: a thread can not go deeper than this when the shank is thicker than the hole")
+        form.number("shank", "Shank:", 0.05, 200.0, " mm", 1.0, tip="Diameter above the neck")
         form.number("flute_length", "Flute length:", 0.05, 1000.0, " mm", 1.0,
                     tip="Length that cuts: a wall can not be deeper than this")
         form.number("length", "Stick-out:", 0.05, 1000.0, " mm", 1.0,
@@ -3143,7 +3242,7 @@ class LibraryDialog(QDialog):
                     tip="The full angle of the cone: a V-bit of 90° makes a chamfer of 45°")
         form.number("tip_width", "Width of the tip:", 0.0, 180.0, " mm", 0.05,
                     tip="The flat at the very tip. Measure it, or cut a line: a tip that is wider than entered makes "
-                        "every line that much wider")
+                        "every line that much wider. Of a thread mill: the flat of its tooth")
         form.number("ramp_angle", "Ramp angle:", 0.1, 45.0, " °", 0.5, 1,
                     tip="Slope on which the tool goes down into the material")
         form.check("centre_cutting", "Cuts over the centre (may go straight down)")
@@ -3257,9 +3356,12 @@ class LibraryDialog(QDialog):
             return
         form.load(dict(item, beam=item["diameter"]))
         beam = item["kind"] == "laser"
-        drill, cone = item["kind"] == "drill", item["kind"] == "vbit"
-        form.show_rows({"tip_angle": drill or cone, "ramp_angle": not drill and not beam,
-                        "centre_cutting": not drill and not beam, "tip_width": cone, "beam": beam, "power": beam, "laser": beam,
+        drill, cone, thread = (item["kind"] == kind for kind in ("drill", "vbit", "thread"))
+        form._rows["flute_length"][0].setText("Height of the teeth:" if thread else "Flute length:")
+        form._rows["tip_angle"][0].setText("Angle of the thread:" if thread else "Tip angle:")
+        form.show_rows({"tip_angle": drill or cone or thread, "ramp_angle": not (drill or beam or thread),
+                        "centre_cutting": not (drill or beam or thread), "tip_width": cone or thread,
+                        **{key: thread for key in ("pitch", "neck", "reach", "shank")}, "beam": beam, "power": beam, "laser": beam,
                         **{key: not beam for key in ("diameter", "flutes", "flute_length", "length", "data", "table", "suggest",
                                                      "advice")}})
         self._show_data(item)
@@ -3322,7 +3424,7 @@ class LibraryDialog(QDialog):
 
     def _new(self, key, kind="flat"):
         if key == "tools":
-            diameter = 0.1 if kind == "laser" else 3.0
+            diameter = {"laser": 0.1, "thread": 6.0}.get(kind, 3.0)
             item = tool_settings({"kind": kind, "diameter": diameter, "number": self._free_number()})
         else:
             item = machine_settings({"name": "New machine"})
@@ -3418,10 +3520,11 @@ RAMP_COLOR, RAPID_COLOR, OLD_COLOR = (1.0, 0.45, 0.15), (1.0, 0.95, 0.35), (0.62
 PICK_COLOR = (1.0, 0.62, 0.15)
 PART_COLOR = (0.46, 0.50, 0.57)          # the parts' own colours are mixed with this grey
 OPERATION_ICONS = {"face": "face", "profile": "profile", "pocket": "machine.png", "drill": "drilling.png",
+                   "thread": "thread.png",
                    "chamfer": "chamfer", "engrave": "engrave", "lasercut": "laser_cut", "laserengrave": "laser_engrave"}
 # warnings that must not go by unread: they stand first in the question before the export
 READ_FIRST = ("clamp", "solid", "moved", "neighbour", "tabs", "mirrored", "thin", "letters", "blocked", "through", "lower",
-              "outline", "beside", "air", "open", "source", "metal", "fumes", "clear", "flat", "order", "on", "focus", "offset")
+              "outline", "beside", "air", "open", "source", "core", "other-thread", "metal", "fumes", "clear", "flat", "order", "on", "focus", "offset")
 AUTO_PROGRAM_PIECES = 60000              # up to here the G-code follows the origin at once
 # the playback
 PICK_HINTS = {"faces": "Click faces and the walls of holes; a second click takes one out, Esc ends",
@@ -3614,6 +3717,7 @@ class CamDialog(QDialog):
                 "profile": "Profile — cut around the part, a face, a sketch or in a hole, with holding tabs",
                 "pocket": "Pocket — clear a pocket down to its floor, islands stay",
                 "drill": "Drill — holes, also with chip breaking or full retract",
+                "thread": "Thread — mill a thread into a hole or on a round boss, with a thread mill",
                 "chamfer": "Chamfer — bevel or deburr the upper edges with a V-bit or a chamfer mill",
                 "engrave": "Engrave — the lines of a sketch, or its text as V-carve",
                 "lasercut": "Laser cut — cut a sheet through with a diode laser: the part, a face, holes or a sketch",
@@ -4113,16 +4217,21 @@ class CamDialog(QDialog):
             form.geometry.itemSelectionChanged.connect(self._refresh_geometry_view)
             form.wide(form.geometry)
             if kind not in ("engrave", "laserengrave"):      # (its lines come from sketches only)
-                form.pick = QPushButton("Pick faces / holes" if kind != "drill" else "Pick holes")
+                form.pick = QPushButton({"drill": "Pick holes", "thread": "Pick holes / bosses"}.get(kind, "Pick faces / holes"))
                 form.pick.setCheckable(True)
                 form.pick.setToolTip("Click them in the view; a second click takes one out again" + (
                     ". A face stands for all of its upper edges" if kind == "chamfer" else ""))
                 form.pick.clicked.connect(lambda on: self._set_pick("faces" if on else None))
-            form.sketch_menu = QMenu(form)
-            form.sketch_menu.aboutToShow.connect(lambda f=form: self._fill_sketch_menu(f.sketch_menu))
-            sketch = QPushButton("From a sketch")
-            sketch.setMenu(form.sketch_menu)
-            items = [sketch] if form.pick is None else [form.pick, sketch]
+            items = [] if form.pick is None else [form.pick]
+            if kind == "thread":
+                items += [_button("All threads", self._add_threads, "Every thread that is modelled in the part"),
+                          _button("All of this size", lambda: self._add_holes(True), "All holes or bosses as large as the selected one")]
+            else:
+                form.sketch_menu = QMenu(form)
+                form.sketch_menu.aboutToShow.connect(lambda f=form: self._fill_sketch_menu(f.sketch_menu))
+                sketch = QPushButton("From a sketch")
+                sketch.setMenu(form.sketch_menu)
+                items.append(sketch)
             if kind == "chamfer":
                 items.append(_button("All edges", lambda: self._use_whole("edges"),
                                      "Every upper edge of the part the tool can reach: outline, holes and pockets"))
@@ -4144,7 +4253,22 @@ class CamDialog(QDialog):
             holder = QWidget()
             holder.setLayout(grid)
             form.wide(holder)
-        if kind == "chamfer":
+        if kind == "thread":
+            form.section("Thread")
+            form.choice("size", "Size:", (("As in the part", threads.AUTO), *((key, key) for key in threads.SIZES), ("Other", threads.CUSTOM)),
+                        "As in the part: size, pitch and hand of the thread that is modelled there. A plain hole or boss needs a size")
+            form.number("major", "Diameter:", 0.5, 500.0, " mm", 1.0, tip="The nominal one: 8 mm of an M8")
+            form.number("pitch", "Pitch:", 0.1, 20.0, " mm", 0.25)
+            form.choice("hand", "Hand:", (("As in the part", "auto"), ("Right", "right"), ("Left", "left")),
+                        "A plain hole or boss gets a right-hand thread")
+            form.number("length", "Length:", 0.0, 10000.0, " mm", 1.0, special="all of it",
+                        tip="From the top; 0 = as long as the modelled thread, or the whole hole or boss")
+            form.number("allowance", "Extra room:", 0.0, 5.0, " mm", 0.02, special=_AUTO, none=True,
+                        tip="How much wider the thread of a hole gets, or how much thinner that of a boss (on the pitch diameter). "
+                            "Automatic: the middle of the usual tolerance (6H, 6g), less what a thick tool gives by itself. Is the "
+                            "screw too tight, enter some more")
+            self._thread_note = form.wide(_hint())
+        elif kind == "chamfer":
             form.section("Chamfer")
             form.number("width", "Width:", 0.01, 50.0, " mm", 0.1,
                         tip="Seen from above, on edges that are sharp in the part. A chamfer the part has is cut as it "
@@ -4171,10 +4295,17 @@ class CamDialog(QDialog):
                     tip="0 = from the tool's cutting data for the material, within the machine's limits")
         if kind != "drill":
             form.number("feed", "Feed:", 0.0, 100000.0, " mm/min", 50.0, 0, special=_AUTO,
-                        tip="0 = from the tool's cutting data for the material")
+                        tip="0 = from the tool's cutting data for the material" + (
+                            ". Of the middle of the tool: in a hole its teeth are much faster" if kind == "thread" else ""))
         form.number("plunge", "Feed down:", 0.0, 100000.0, " mm/min", 25.0, 0, special=_AUTO,
                     tip="0 = from the tool's cutting data for the material")
         self.__dict__.setdefault("_notes_labels", {})[kind] = form.wide(_hint())
+        if kind == "thread":
+            form.section("How to cut")
+            form.integer("passes", "Passes:", 0, 50, "0 = as many as the material and the depth of the thread need", special=_AUTO)
+            form.check("spring", "Last pass twice", "The tool gives way a little: the second time it takes the rest")
+            form.choice("direction", "Direction:", (("Climb", "climb"), ("Conventional", "conventional")))
+            return self._finish_page(form)
         if kind not in NEW_KINDS:                  # (theirs follows from the edges and the engraved face)
             form.section("Depth")
             form.choice("top", "Starts at:", (("Automatic", "auto"), ("Top of the stock", "stock"),
@@ -5178,9 +5309,10 @@ class CamDialog(QDialog):
                 combo.addItem(tool_label(tool))
                 combo.setItemData(combo.count() - 1, tool["uid"], Qt.UserRole)
                 cone = f"{tool['tip_angle']:g}°, tip {tool['tip_width']:g} mm wide, " if tool["kind"] == "vbit" else ""
+                deep = tool["reach"] if tool["kind"] == "thread" else tool["flute_length"]
                 combo.setItemData(combo.count() - 1, tool_label(tool) if tool["kind"] == "laser" else
                                   f"Ø {tool['diameter']:g} mm, {cone}{tool['flutes']} flutes, "
-                                  f"cuts {tool['flute_length']:g} mm deep", Qt.ToolTipRole)
+                                  f"cuts {deep:g} mm deep", Qt.ToolTipRole)
             # (the closed list is as wide as the panel, the open one always shows whole names)
             combo.view().setMinimumWidth(max(_field_width(), combo.view().sizeHintForColumn(0) + 30))
             now = job_tool(self.job, op["tool"])
@@ -5212,6 +5344,8 @@ class CamDialog(QDialog):
         if kind == "engrave":
             visible = {"level": op["surface"] == "value", "depth": op["mode"] == "line",
                        "max_depth": op["mode"] == "carve"}
+        if kind == "thread":
+            visible = {"major": op["size"] == threads.CUSTOM, "pitch": op["size"] == threads.CUSTOM}
         if kind == "drill":
             sketch = any(ref["kind"] == "sketch" for ref in op["geometry"])
             visible.update(peck=op["cycle"] != "plain", bottom=sketch, depth=sketch and op["bottom"] == "value")
@@ -5227,7 +5361,9 @@ class CamDialog(QDialog):
             return
         notes = ""
         words = {key: _AUTO for key in ("speed", "feed", "plunge", "stepdown", "peck", "tip_below")}
-        if tool is not None:
+        if op["kind"] == "thread":
+            notes = self._show_thread_values(op, tool, words)
+        elif tool is not None:
             width = None                           # (a cone: what its toolpath really cuts with, once it is known)
             if self._operation_state(op)[0] == "ok":
                 width = self._results[op["uid"]].get("width")
@@ -5254,6 +5390,41 @@ class CamDialog(QDialog):
             self._cone_notes[op["kind"]].setText(cone_text(op, tool))
         self._notes_labels[op["kind"]].setText(notes)
         self._notes_labels[op["kind"]].setVisible(bool(notes))
+
+    def _show_thread_values(self, op, tool, words):
+        """Fills in words what "automatic" stands for; returns a note"""
+        words.update(passes=_AUTO, allowance=_AUTO)
+        done = self._results.get(op["uid"]) if self._operation_state(op)[0] == "ok" else None
+        made = (done or {}).get("thread") or []
+        text = ""
+        if made:
+            first, sizes = made[0], collections.Counter((t["label"], t["hand"]) for t in made)
+            text = ", ".join(f"{count} × {label}{' left-hand' if hand < 0 else ''}" for (label, hand), count in sizes.items())
+            text += f". The first: cuts {first['depth']:.2f} mm into the {'hole' if first['internal'] else 'boss'} of {first['d']:.4g} mm."
+            words.update(passes=f"auto  {first['cuts']}", allowance=f"auto  {first['room']:.2f} mm")
+        else:
+            wanted = self._thread_sizes(op)
+            size = wanted[0][0] if wanted else threads.wanted_size(op, None)
+            if size is not None:
+                text = f"{size['label']}: drill the hole with {threads.core_drill(size):g} mm, a boss has {size['major']:g} mm."
+            elif op["geometry"]:
+                ref = op["geometry"][0]
+                idea = threads.guess(ref["d"], ref["kind"] == "hole")
+                text = f"The first {ref['kind']} has no thread in the part: choose the size" + (
+                    f". {ref['d']:.4g} mm fits {idea}." if idea else ".")
+        self._thread_note.setText(text)
+        self._thread_note.setVisible(bool(text))
+        if tool is None or tool["kind"] != "thread":
+            return ""
+        try:
+            data = paths.cutting_data(dict(op, speed=0.0, feed=0.0, plunge=0.0), tool, self.job["material"], self.job["machine"], None,
+                                      (done or {}).get("pace") or 1.0)
+        except (paths.CamError, KeyError, TypeError, ValueError, ZeroDivisionError) as ex:
+            return str(ex)
+        words["speed"] = f"auto  {data['speed']:.0f} rpm"
+        if done:                                   # (the middle of the tool is slower than its teeth: known with the toolpath)
+            words.update({key: f"auto  {data[key]:.0f} mm/min" for key in ("feed", "plunge")})
+        return ""
 
     def _show_laser_values(self, op, tool):
         words, notes = dict.fromkeys(("power", "feed", "passes", "step"), _AUTO), ""
@@ -5333,13 +5504,16 @@ class CamDialog(QDialog):
         else:
             op[key] = value
             fitted = self._fit_engraver(op) if key == "mode" else ""
-            if fitted:
+            sized = key in ("size", "major", "pitch") and op["kind"] == "thread"
+            if sized:
+                fitted = self._fit_thread(op)
+            if fitted or sized:
                 self._set_status(fitted)
         self._changed()
         self._refresh_operation_items()
         if op is not self._operation():
             return
-        if key in ("tool", "bottom", "side", "power", "feed", "passes", "cycle", "tabs.count", "mode", "surface") or op["kind"] == READ_KIND:
+        if key in ("tool", "bottom", "side", "power", "feed", "passes", "cycle", "tabs.count", "mode", "surface", "size", "major", "pitch") or op["kind"] == READ_KIND:
             self._show_page()
         else:
             self._show_automatic(op)
@@ -5666,11 +5840,11 @@ class CamDialog(QDialog):
         """After Update: the picked holes get the depth they have now, for the list and the marks in
         the view. Returns how many are gone."""
         holes = [ref for op in self.job["operations"] for ref in op["geometry"]
-                 if ref["kind"] == "hole" and not ref.get("setup")]     # (see turn_setup)
+                 if ref["kind"] in ("hole", "boss") and not ref.get("setup")]     # (see turn_setup)
         geometry, lost = self._part_geometry() if holes else None, 0
         for ref in holes if geometry is not None else ():
             try:
-                ref.update(_ref_from_data(geometry.resolve(ref)))
+                ref.update(_ref_from_data(geometry.resolve(ref) if ref["kind"] == "hole" else threads.resolve_boss(geometry, ref)))
             except paths.CamError:
                 lost += 1
         return lost
@@ -5799,6 +5973,14 @@ class CamDialog(QDialog):
             op["stepdown"] = advised_stepdown(tool, self.job["material"])
         current = self._operation()
         place = self.job["operations"].index(current) + 1 if current is not None else len(self.job["operations"])
+        found = ""
+        if kind == "thread":
+            geometry = self._part_geometry()
+            if not op["geometry"] and geometry is not None:
+                op["geometry"], found = self._modelled_threads(geometry)
+            note = self._fit_thread(op)
+            tool = job_tool(self.job, op["tool"])
+            found = f"Added {op['name']}{found}{' — ' + note if note else ''}" if op["geometry"] else ""
         self.job["operations"].insert(place, op)
         self._picked = []
         self._set_pick(None)
@@ -5815,10 +5997,13 @@ class CamDialog(QDialog):
         elif kind == "chamfer" and op["geometry"] == [{"kind": "edges"}]:
             self._set_pick("faces")
             self._set_status("All upper edges get the chamfer; click faces or holes to take only theirs")
-        elif not op["geometry"] and kind in ("pocket", "drill"):
+        elif not op["geometry"] and kind in ("pocket", "drill", "thread"):
             self._set_pick("faces")
-            self._set_status("Click the floor of a pocket or the wall of a hole in the view" if kind == "pocket"
-                             else "Click the holes in the view, or take All holes")
+            self._set_status({"pocket": "Click the floor of a pocket or the wall of a hole in the view",
+                              "thread": "Click the holes or round bosses that get a thread"}.get(
+                                  kind, "Click the holes in the view, or take All holes"))
+        elif found:
+            self._set_status(found)
         else:
             self._set_status(f"Added {op['name']} — Generate (F5) calculates its toolpath")
 
@@ -5878,7 +6063,7 @@ class CamDialog(QDialog):
             return False
         if a["kind"] == "face":
             return all(a[key] == b[key] for key in ("component", "body", "face"))
-        if a["kind"] == "hole":
+        if a["kind"] in ("hole", "boss"):
             return a.get("setup") == b.get("setup") and \
                 math.hypot(a["c"][0] - b["c"][0], a["c"][1] - b["c"][1]) < 0.01 and \
                 abs(a["d"] - b["d"]) < 0.01 and abs(a["top"] - b["top"]) < 0.01
@@ -5901,11 +6086,15 @@ class CamDialog(QDialog):
             return f"Sketch {ref['name']}, " + (which.get(ref["loop"]) or f"contour {ref['loop'] + 1}") + state
         zero = self._origin_point()
         zero = np.zeros(3) if zero is None else zero
+        if ref["kind"] == "boss":
+            across = f" across the spindle (needs {ref['setup'][0]} on top)" if ref.get("setup") else \
+                f" at X {ref['c'][0] - zero[0]:.2f} Y {ref['c'][1] - zero[1]:.2f}, {ref['top'] - ref['bottom']:.4g} mm high"
+            return f"{self._thread_label(ref)}Boss Ø {ref['d']:.4g}{across}"
         if ref["kind"] == "hole" and ref.get("setup"):
             return f"Hole Ø {ref['d']:.4g} across the spindle (needs {ref['setup'][0]} on top)"
         if ref["kind"] == "hole":
             depth = "through" if ref["through"] else f"{ref['top'] - ref['bottom']:.4g} mm deep"
-            return f"Hole Ø {ref['d']:.4g} at X {ref['c'][0] - zero[0]:.2f} Y {ref['c'][1] - zero[1]:.2f}, {depth}"
+            return f"{self._thread_label(ref)}Hole Ø {ref['d']:.4g} at X {ref['c'][0] - zero[0]:.2f} Y {ref['c'][1] - zero[1]:.2f}, {depth}"
         height = float(job_axes(self.job)[2] @ np.array(ref["signature"][:3])) - zero[2]
         return f"Face of {ref['component']} at Z {height:.2f}, {ref['signature'][6]:.4g} mm²"
 
@@ -5969,6 +6158,101 @@ class CamDialog(QDialog):
         op["tool"] = self._use_tool(best["uid"])["uid"]
         return f" — tool: {best['name']}"
 
+    # -- threads --
+    def _known_geometry(self):
+        """The prepared part, or None when it is not known at this moment"""
+        return self._geometry if self._geometry is not None and self._geometry_key == job_geometry_key(self.job) else None
+
+    def _thread_label(self, ref):
+        """"M8 × 1.25, " in front of a hole or boss of a Thread operation whose thread is modelled in the part"""
+        op, geometry = self._operation(), self._known_geometry()
+        if op is None or op["kind"] != "thread" or geometry is None or ref.get("setup"):
+            return ""
+        thread = threads.of_ref(geometry, ref)
+        return "" if thread is None else threads.matching_size(thread["major"], thread["pitch"])["label"] + \
+            " left-hand" * (thread["hand"] == "left") + ", "
+
+    def _thread_sizes(self, op):
+        """[(size, in a hole?, diameter, depth)] of the picks whose size is known"""
+        geometry, out = self._known_geometry(), []
+        for ref in op["geometry"]:
+            if ref["kind"] not in ("hole", "boss") or ref.get("setup"):
+                continue
+            thread = None if geometry is None else threads.of_ref(geometry, ref)
+            size = threads.wanted_size(op, thread)
+            if size is not None:
+                low = ref["bottom"] if thread is None else max(ref["bottom"], thread["low"])
+                deep = min(ref["top"] - low, op["length"] or math.inf)
+                out.append((size, ref["kind"] == "hole", ref["d"], deep))
+        return out
+
+    def _fit_thread(self, op):
+        """Another thread mill when the one of the operation cannot cut its threads; returns a text for the status."""
+        wanted = self._thread_sizes(op)
+        if not wanted:
+            return ""
+        now = job_tool(self.job, op["tool"])
+        if now is not None and threads.best_tool([now], wanted[:1]) is not None and op in self.job["operations"]:
+            return ""
+        best = threads.best_tool(self._tool_choices("thread"), wanted)
+        if best is None:
+            size, internal, d, _deep = wanted[0]
+            wrong = threads.wrong_core(size, d) if internal else "" if abs(d - size["major"]) <= max(0.25 * size["pitch"], 0.1) else \
+                f"that does not fit {size['label']}"
+            if wrong:
+                return f"The first {'hole' if internal else 'boss'} has {d:.4g} mm: {wrong}"
+            return f"No thread mill of the library can cut {size['label']}: add yours under Tools"
+        if best["uid"] == op["tool"]:
+            return ""
+        op["tool"] = self._use_tool(best["uid"])["uid"]
+        return f"tool: {best['name']}"
+
+    def _modelled_threads(self, geometry):
+        """([references of the modelled threads of the size there are most of], text for the status)"""
+        found = {}
+        for ref in threads.thread_holes(geometry) + threads.bosses(geometry):
+            thread = threads.of_ref(geometry, ref)
+            if thread is not None:
+                key = threads.matching_size(thread["major"], thread["pitch"])["label"], ref["kind"]
+                found.setdefault(key, []).append(_ref_from_data(ref))
+        used = [ref for op in self.job["operations"] if op["kind"] == "thread" for ref in op["geometry"]]
+        found = {key: [ref for ref in refs if not any(self._same_ref(ref, other) for other in used)] for key, refs in found.items()}
+        found = {key: refs for key, refs in found.items() if refs}
+        if not found:
+            return [], ""
+        (label, kind), refs = max(found.items(), key=lambda item: len(item[1]))
+        word = kind if len(refs) == 1 else {"hole": "holes", "boss": "bosses"}[kind]
+        others = ", ".join(sorted({other[0] for other in found if other != (label, kind)}))
+        rest = f"; {others} need an operation of their own" if others else ""
+        return refs, f" — {len(refs)} {word} with {label}{rest}"
+
+    def _add_threads(self):
+        op = self._operation()
+        geometry = self._part_geometry() if op is not None and self._worker is None else None
+        if geometry is None:
+            return
+        refs = [_ref_from_data(hole) for hole in threads.thread_holes(geometry)] + \
+            [_ref_from_data(boss) for boss in threads.bosses(geometry)]
+        refs = [ref for ref in refs if threads.of_ref(geometry, ref) is not None]
+        new = [ref for ref in refs if not any(self._same_ref(ref, other) for other in op["geometry"])]
+        op["geometry"] += new
+        note = self._fit_thread(op)
+        self._geometry_changed()
+        self._set_status((f"Added {len(new)} thread(s)" if new else "All threads of the part are in the list already" if refs else
+                          "No thread is modelled in the part: pick holes or bosses and choose a size") + (f" — {note}" if note else ""))
+
+    def _boss_at(self, geometry, hit):
+        """The round boss whose wall or top was hit, or None"""
+        point, found = hit["point"], []
+        for boss in threads.bosses(geometry) if point is not None else ():
+            thread = threads.thread_at(geometry, boss["c"], False, boss["bottom"], boss["top"])
+            far = math.hypot(point[0] - boss["c"][0], point[1] - boss["c"][1])
+            inner = 0.5 * (boss["d"] if thread is None else thread["minor"]) * 0.97 - 0.05
+            if far <= 0.515 * boss["d"] + 0.05 and boss["bottom"] - 0.01 <= point[2] <= boss["top"] + 0.01 and \
+                    (far >= inner or point[2] > boss["top"] - 0.01):
+                found.append(boss)
+        return _ref_from_data(min(found, key=lambda boss: boss["d"])) if found else None
+
     def _fit_engraver(self, op):
         """A tool that cannot make what the engraving shall do now is changed; returns a text for the status."""
         tool, choices = job_tool(self.job, op["tool"]), self._tool_choices(op)
@@ -5997,7 +6281,9 @@ class CamDialog(QDialog):
         for index, other in enumerate(target):
             if self._same_ref(other, ref):
                 del target[index]
-                self._set_status(f"Taken out: {self._ref_text(ref)}{note}")
+                op = self._operation()
+                fitted = self._fit_thread(op) if op is not None and op["kind"] == "thread" else ""
+                self._set_status(f"Taken out: {self._ref_text(ref)}{' — ' * bool(fitted)}{fitted}{note}")
                 break
         else:
             op = self._operation()
@@ -6006,6 +6292,9 @@ class CamDialog(QDialog):
                 target[:] = [other for other in target if other["kind"] != whole]
             target.append(ref)
             fitted = self._fit_drill(op) if op is not None and op["kind"] == "drill" and len(target) == 1 else ""
+            if op is not None and op["kind"] == "thread" and len(target) == 1:
+                fitted = self._fit_thread(op)
+                fitted = f" — {fitted}" if fitted else ""
             self._set_status(f"Picked: {self._ref_text(ref)}{fitted}{note}")
         self._geometry_changed()
 
@@ -6019,9 +6308,10 @@ class CamDialog(QDialog):
             return
         op["geometry"] = [ref for row, ref in enumerate(op["geometry"]) if row not in rows]
         self.forms[op["kind"]].geometry.clearSelection()
+        fitted = self._fit_thread(op) if op["kind"] == "thread" else ""
         self._geometry_changed()
         empty = op["kind"] == "chamfer" and not op["geometry"]
-        self._set_status(f"Taken out of the list: {len(rows)}" + (
+        self._set_status(f"Taken out of the list: {len(rows)}" + (" — " + fitted if fitted else "") + (
             " — nothing is picked now: click faces or holes, or press All edges" if empty else ""))
 
     def _use_whole(self, kind):
@@ -6043,11 +6333,16 @@ class CamDialog(QDialog):
         if geometry is None:
             return
         holes = [_ref_from_data(dict(hole, kind="hole")) for hole in geometry.holes()]
+        if op["kind"] == "thread":
+            holes = [_ref_from_data(hole) for hole in threads.thread_holes(geometry)]
+            holes += [_ref_from_data(boss) for boss in threads.bosses(geometry)]
         if same_size:
             rows = [index.row() for index in self.forms[op["kind"]].geometry.selectedIndexes()]
             picked = [ref for ref in ([op["geometry"][row] for row in rows if row < len(op["geometry"])] or
-                                      op["geometry"][::-1]) if ref["kind"] == "hole"]
-            if not picked and op["kind"] == "chamfer":      # (the size of a cone says nothing about a hole)
+                                      op["geometry"][::-1]) if ref["kind"] in ("hole", "boss")]
+            if picked:
+                holes = [hole for hole in holes if hole["kind"] == picked[0]["kind"]]
+            if not picked and op["kind"] in ("chamfer", "thread"):      # (the size of the tool says nothing about a hole)
                 self._set_status("Mark a hole in the list or click one in the view first: all holes as large as it are "
                                  "added")
                 return
@@ -6169,7 +6464,7 @@ class CamDialog(QDialog):
                 entry = entries.get((ref["component"], ref["body"]))
                 if entry is not None and 0 <= ref["face"] < len(entry["faces"]):
                     faces.append((entry, ref["face"], color))
-            elif ref["kind"] == "hole":
+            elif ref["kind"] in ("hole", "boss"):
                 angle = np.linspace(0.0, 2.0 * math.pi, 49)
                 ring = np.c_[ref["c"][0] + 0.5 * ref["d"] * np.cos(angle),
                              ref["c"][1] + 0.5 * ref["d"] * np.sin(angle)]
@@ -6253,11 +6548,14 @@ class CamDialog(QDialog):
         reach = float("inf")
         if point is not None:
             reach = float((np.asarray(point) - origin) @ direction) / max(float(direction @ direction), 1e-30)
-        best = None
-        for hole in geometry.holes():
+        best, op = None, self._operation()
+        several = op is not None and op["kind"] == "thread"           # (two threads in one hole: that of the wall counts)
+        for hole in threads.thread_holes(geometry) if several else geometry.holes():
             radius, centre = 0.5 * hole["d"], np.asarray(hole["c"], float)
-            on_wall = point is not None and \
-                abs(math.hypot(point[0] - centre[0], point[1] - centre[1]) - radius) < 0.03 * radius + 0.05 \
+            thread = threads.of_ref(geometry, dict(hole, kind="hole"))
+            deep = 0.0 if thread is None else 0.5 * thread["major"] - radius        # (the wall of a modelled thread)
+            on_wall = point is not None and -0.03 * radius - 0.05 < \
+                math.hypot(point[0] - centre[0], point[1] - centre[1]) - radius < 0.03 * radius + 0.05 + deep \
                 and hole["bottom"] - 0.01 <= point[2] <= hole["top"] + 0.01
             inside = False
             for z in (hole["top"], hole["bottom"]):
@@ -6267,7 +6565,7 @@ class CamDialog(QDialog):
                     if 0.0 < t < reach + 1e-9 and math.hypot(*(where[:2] - centre)) < radius:
                         inside = True
             if on_wall or inside:
-                distance = -hole["top"], radius
+                distance = several and not on_wall, -hole["top"], radius
                 if best is None or distance < best[0]:
                     best = (distance, hole)
         return None if best is None else _ref_from_data(dict(best[1], kind="hole"))
@@ -6289,6 +6587,13 @@ class CamDialog(QDialog):
             component = next(c for c in self.job["components"] if c["name"] == name)
             if component["bodies"][body]["faces"][face]["planar"]:
                 level = float(job_axes(self.job)[2] @ face_signature(component["bodies"][body], face)[3:6])
+        if kind == "thread":
+            ref = self._hole_at(geometry, hit) or self._boss_at(geometry, hit)
+            if ref is None:
+                self._set_status("That is no round hole or boss along the spindle")
+            else:
+                self._toggle_ref(ref)
+            return
         if kind != "drill" and level > 0.999:
             self._toggle_ref(_ref_from_data(geometry.face_ref(name, body, face)))
             return

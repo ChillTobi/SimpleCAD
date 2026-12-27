@@ -1444,8 +1444,8 @@ class PartGeometry:
         total = (s1 + s2 + s3)[hit]
         return np.sort((s2[hit] * a[hit, 2] + s3[hit] * b[hit, 2] + s1[hit] * c[hit, 2]) / total)
 
-    def _cylinders(self, max_facet=math.radians(37), sag=MAX_SAG):
-        """Full bores along the spindle: [(x, y, r, low, high)]."""
+    def _cylinders(self, max_facet=math.radians(37), sag=MAX_SAG, outside=False):
+        """Full bores along the spindle, or the round bosses: [(x, y, r, low, high)]."""
         V, T, N, A = self.V, self.T, self._normal, self._area
         wall = np.flatnonzero((np.abs(N[:, 2]) < 0.01) & (A > 1e-10)) if len(T) else np.zeros(0, int)
         if not len(wall):
@@ -1482,13 +1482,15 @@ class PartGeometry:
             if gap > max_facet or r * (1.0 - math.cos(gap / 2.0)) > sag:
                 continue                                       # part of a cylinder, or a polygon
             out_of_axis = V[T[ids]].mean(1)[:, :2] - c
-            if float((N[ids, :2] * out_of_axis).sum(1) @ A[ids]) < 0:
+            if (float((N[ids, :2] * out_of_axis).sum(1) @ A[ids]) > 0) == outside:
                 out.append((c[0], c[1], r, float(P[:, 2].min()), float(P[:, 2].max())))
         return out
 
     def _find_holes(self, tol=0.01):
         groups, crossings = [], {}
-        for x, y, r, low, high in sorted(self._cylinders(), key=lambda b: (-b[4], -b[2])):
+        import simplecad_cam_thread                # (it needs this module itself)
+        bores = simplecad_cam_thread.with_core_holes(self, self._cylinders())
+        for x, y, r, low, high in sorted(bores, key=lambda b: (-b[4], -b[2])):
             for group in groups:
                 x0, y0, _, end, _ = group[-1]
                 if math.dist((x0, y0), (x, y)) > max(tol, 0.002 * r):
@@ -1906,11 +1908,12 @@ def cutting_width(op, tool):
     return _value(tool, "diameter")
 
 
-def cutting_data(op, tool, material, machine, width=None):
+def cutting_data(op, tool, material, machine, width=None, pace=1.0):
     """{"speed": rpm, "feed", "plunge", "ramp": mm/min, "notes": [text]} of an operation: its own
     values where they are set, else from the cutting speed and tooth load of the tool in this
     material, never more than the machine can do. 0 where there is nothing to go by.
-    width: what a cone tool really cuts with, when its toolpath is known."""
+    width: what a cone tool really cuts with, when its toolpath is known. pace: of a thread mill: how much faster (or
+    slower) its middle goes than its teeth; a feed of the user is that of the middle, as in the G-code."""
     notes = []
     tool, machine = tool or {}, machine or {}
     data = (tool.get("data") or {}).get(material) or {}
@@ -1945,7 +1948,7 @@ def cutting_data(op, tool, material, machine, width=None):
                              f"{'drill' if drill else 'tool'} should have {speed:.0f} rpm in {material}: it gets too "
                              f"hot and wears out quickly. Use a smaller {'drill or mill the hole' if drill else 'tool'}")
             speed = slowest
-    load = _value(data, "fz") * flutes * speed
+    load = _value(data, "fz") * flutes * speed * pace
     feed = max(0.0, _value(op, "feed")) or load
     feed = capped(feed, "max_plunge" if drill else "max_feed", "Feed", "mm/min")
     plunge = max(0.0, _value(op, "plunge")) or (feed if drill else 0.3 * feed)
@@ -1958,6 +1961,11 @@ def cutting_data(op, tool, material, machine, width=None):
     angle = math.radians(min(max(_value(tool, "ramp_angle", 3.0), 0.0), 45.0))
     if plunge > 0.0 and angle > 0.0:
         ramp = min(ramp, plunge / math.sin(angle))
+    if tool.get("kind") == "thread":           # (straight down it goes in an empty hole only)
+        ramp = feed
+        plunge = max(0.0, _value(op, "plunge"))    # (as it comes out it is not told that the machine is slower)
+        plunge = capped(plunge, "max_plunge", "Plunge feed", "mm/min") if plunge else \
+            min(feed / pace, _value(machine, "max_plunge") or math.inf)
     if cone:
         ramp = min(feed, plunge / math.cos(math.atan(cone_slope(tool))))
     return {"speed": float(speed), "feed": float(feed), "plunge": float(plunge), "ramp": float(ramp),
@@ -1966,11 +1974,12 @@ def cutting_data(op, tool, material, machine, width=None):
 
 # ── operations ────────────────────────────────────────────────────────────────
 _OPERATION_NAMES = {"face": "Face", "profile": "Profile", "pocket": "Pocket", "drill": "Drill",
-                    "chamfer": "Chamfer", "engrave": "Engrave", "lasercut": "Laser cut", "laserengrave": "Laser engrave"}
+                    "chamfer": "Chamfer", "engrave": "Engrave", "thread": "Thread", "lasercut": "Laser cut",
+                    "laserengrave": "Laser engrave"}
 LASER_KINDS = ("lasercut", "laserengrave")       # made by simplecad_cam_laser
 # the tools an operation can work with, the best one first
 OPERATION_TOOLS = {"face": ("flat",), "profile": ("flat",), "pocket": ("flat",), "drill": ("drill",),
-                   "chamfer": ("vbit",), "engrave": ("vbit", "flat"), "lasercut": ("laser",), "laserengrave": ("laser",)}
+                   "chamfer": ("vbit",), "engrave": ("vbit", "flat"), "thread": ("thread",), "lasercut": ("laser",), "laserengrave": ("laser",)}
 
 
 def tool_fits(op, tool):
@@ -2031,6 +2040,10 @@ def default_operation(kind, job, geometry=()):
     elif kind == "chamfer":
         op.update(width=0.5, tip_below=0.0, direction="climb")
         op["geometry"] = geometry or [{"kind": "edges"}]
+    elif kind == "thread":
+        del op["top"], op["stepdown"]
+        op.update(size="auto", major=8.0, pitch=1.25, hand="auto", length=0.0, passes=0, spring=job.get("material") in METALS,
+                  direction="climb", allowance=None)
     elif kind == "engrave":
         op.update(mode="line", surface="auto", level=0.0, depth=0.2, max_depth=0.0)
     elif kind in LASER_KINDS:
@@ -2056,6 +2069,18 @@ def _faces_before(job, op):
             break
         if other.get("kind") == "face" and other.get("enabled", True):
             out.append(other)
+    return out
+
+
+def drills_before(job, op):
+    """[(drill operation, its drill)]: the enabled ones before this one"""
+    out = []
+    for other in job.get("operations", ()):
+        if other is op or other.get("uid") == op.get("uid"):
+            break
+        tool = _job_tool(job, other.get("tool")) if other.get("kind") == "drill" and other.get("enabled", True) else None
+        if tool is not None and _value(tool, "diameter") > 0.0:
+            out.append((other, tool))
     return out
 
 
@@ -2114,6 +2139,8 @@ def operation_key(job, op):
     more = []
     if op.get("kind") in ("chamfer", "engrave"):
         more += [[operation_key(job, other)] for other, _ in pockets_before(job, op)]
+    if op.get("kind") == "thread":             # (it ends above the cone a drill leaves)
+        more += [[operation_key(job, other)] for other, _ in drills_before(job, op)]
     if op.get("kind") in ("engrave", *LASER_KINDS):
         more.append([[s["name"], s.get("chain_signature")] for s in job.get("sketches", ()) if s["name"] in names])
     return _digest([PATH_VERSION, geometry_key(job), *more,
@@ -2142,6 +2169,7 @@ class _Builder:
         self.retract, self.cancelled = float(retract), cancelled
         self.allowed, self.tabs, self.keeps = [], [], []       # see _allow, _tab_place, _keep
         self.width = None              # largest width a cone tool has cut with, see cutting_width
+        self.thread, self.pace = None, None          # see simplecad_cam_thread.generate_thread
         self.lines = []                # like allowed: what a contour cut on its line takes of the part
         self.moves, self.start, self.pos = [], None, None
 
@@ -4117,7 +4145,7 @@ def _generate_drill(job, op, g, tool, b, log, stepdown, progress):
 # ── toolpaths ─────────────────────────────────────────────────────────────────
 def _name_open_lines(job, op, log):
     """Says which lines of whole sketches this operation leaves alone because they belong to no closed contour."""
-    if op["kind"] == "drill" or op["kind"] == "engrave" and op.get("mode") != "carve":
+    if op["kind"] in ("drill", "thread") or op["kind"] == "engrave" and op.get("mode") != "carve":
         return                                 # (it takes circles and points only, or the lines as well)
     for ref in op.get("geometry") or ():
         sketch = next((s for s in job.get("sketches") or () if s["name"] == ref.get("name")), None)
@@ -4138,8 +4166,13 @@ def _generate_engrave(*args):
     simplecad_cam_cone.generate_engrave(*args)
 
 
+def _generate_thread(*args):
+    import simplecad_cam_thread                # (it needs this module itself)
+    simplecad_cam_thread.generate_thread(*args)
+
+
 _GENERATORS = {"face": _generate_face, "profile": _generate_profile, "pocket": _generate_pocket,
-               "drill": _generate_drill, "chamfer": _generate_chamfer, "engrave": _generate_engrave}
+               "drill": _generate_drill, "chamfer": _generate_chamfer, "engrave": _generate_engrave, "thread": _generate_thread}
 
 
 def generate(job, op, geometry, progress=None, cancelled=None):
@@ -4151,7 +4184,8 @@ def generate(job, op, geometry, progress=None, cancelled=None):
                    ("dwell", seconds)], "messages": [(severity, code, text)], "key": operation_key,
          "allowed": [{"region": [[(x, y), ...], ...], "bottom": z, "tip": {"c", "slope"} of a drill}],
          "tabs": [see _tab_place], "keeps": [see _keep], "lines": [{"region", "bottom"}],
-         "width": of a cone tool: the largest width it cuts with; the speed is reckoned from it}
+         "width": of a cone tool: the largest width it cuts with; the speed is reckoned from it,
+         "thread": [{"c", "d", "major", "pitch", ...}] the threads it cuts, "pace": see cutting_data}
 
     "allowed" is there only when a sketch with a depth of the user goes into the solid part: outlines
     (counter-clockwise, holes clockwise) and the height down to which the tool may cut there. "lines" is
@@ -4196,6 +4230,9 @@ def generate(job, op, geometry, progress=None, cancelled=None):
         if d < 0.01:
             raise CamError("The tool has no diameter.")
         if not tool_fits(op, tool):
+            if "thread" in (op["kind"], tool.get("kind")):
+                raise CamError("Threads need a thread mill: choose one." if op["kind"] == "thread" else
+                               "A thread mill only cuts threads: choose another tool.")
             raise CamError("A drill cannot mill sideways: choose an end mill."
                            if tool.get("kind") == "drill" and op["kind"] not in ("chamfer", "engrave") else {
                 "chamfer": "A chamfer needs a V-bit or a chamfer mill: choose one.",
@@ -4221,6 +4258,10 @@ def generate(job, op, geometry, progress=None, cancelled=None):
             data = cutting_data(op, tool, job.get("material"), job.get("machine"), b.width)
             toolpath.update(speed=data["speed"], width=float(b.width), feeds={
                 "cut": data["feed"], "ramp": data["ramp"], "plunge": data["plunge"], "lead": data["feed"]})
+        if b.pace is not None:
+            data = cutting_data(op, tool, job.get("material"), job.get("machine"), None, b.pace)
+            toolpath.update(pace=float(b.pace), feeds={
+                "cut": data["feed"], "ramp": data["ramp"], "plunge": data["plunge"], "lead": data["feed"]})
         for note in data["notes"]:
             log.add("warning", "limit", note + ".")
     except Cancelled:
@@ -4237,7 +4278,7 @@ def generate(job, op, geometry, progress=None, cancelled=None):
         b.moves = []
     if b.moves:
         toolpath["moves"], toolpath["start"] = b.moves, b.start
-        for key, items in (("allowed", b.allowed), ("tabs", b.tabs), ("keeps", b.keeps), ("lines", b.lines)):
+        for key, items in (("allowed", b.allowed), ("tabs", b.tabs), ("keeps", b.keeps), ("lines", b.lines), ("thread", b.thread)):
             if items:
                 toolpath[key] = items
     elif not any(item[0] == "error" for item in log.items):

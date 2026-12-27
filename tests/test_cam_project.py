@@ -831,7 +831,7 @@ class Build(unittest.TestCase):
         hidden = [command[index + 1] for index, word in enumerate(command) if word == "--hidden-import"]
         self.assertEqual(hidden, ["simplecad_cam", "simplecad_cam_paths", "simplecad_cam_cone",
                                   "simplecad_cam_gcode", "simplecad_cam_import", "simplecad_cam_laser",
-                                  "simplecad_cam_clamps", "simplecad_cam_sheet", "simplecad_cam_sim"])
+                                  "simplecad_cam_clamps", "simplecad_cam_sheet", "simplecad_cam_sim", "simplecad_cam_thread"])
         # (whatever one of them imports has to be named: PyInstaller does not see add-ons)
         modules = {path.stem for path in ROOT.glob("simplecad_cam*.py")}
         self.assertEqual(set(hidden), modules)

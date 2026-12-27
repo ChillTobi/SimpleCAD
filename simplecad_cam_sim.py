@@ -229,6 +229,7 @@ class Playback(Clock):
         self._say = progress if progress is not None else lambda percent, text: None
         self._say(0, "Preparing the playback")
         super().__init__(job, toolpaths, timeline)
+        self.toolpaths = [gcode._thread().seen(path) if path.get("kind") == "thread" else path for path in self.toolpaths]
         self.geometry = geometry
         self.low, self.high = np.asarray(geometry.stock_low, float), np.asarray(geometry.stock_high, float)
         used = [self.toolpaths[k] for k in np.unique(timeline["ops"]).tolist()]

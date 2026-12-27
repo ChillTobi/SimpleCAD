@@ -29,6 +29,13 @@ TqkzjekeZAE2wlnR7210HdcNrIcN2vtwtM4lBF3+p3pwqpOGagQyAx9DNcQ+Ri1TyU9pn5z2VGl9VCsR
 xjZs/rt12sFIqnpHHe55HjUEoTyakUeUlPnPuNpPAnzceI8/9elbwQJgjJC6KvMNmOb59g==
 """))
 
+# the same of the Technical Drawing window, its tools dragged to the bottom, while they were one toolbar
+OLD_DRAWING = zlib.decompress(base64.b64decode("""
+eJyFkOEKgkAQhMeuoKeIguhX9EqSeWlUXnhSUL967TJslu4gUM+F3Z31nM9bATQA1Icl+mX0YOb1SKaaZSsj+5NnixcF5Ei9WZZIYbDDETFVyVdvOKBA
+xvlKpTlbwaJhsMUixLkJOFOqM70FLJWR3skIfd0iJ0Gjajm5zd1tNHY5lZRVJ245Mc1QIekg76lO0P9cH9667rFWvK6hOeHTknPGfgmBVj0g/28HEBLK
+oeYDd7ItyBf35mle
+""")).hex()
+
 
 def hidden_buttons(toolbar):
     """what is behind the arrow at the end of a toolbar"""
@@ -281,6 +288,58 @@ class WindowToolbars(ToolbarCase):
         drop(bar, space.mapToGlobal(cad.QPoint(200, space.height() - 25)))
         self.assertFalse(bar.isFloating())
         self.assertEqual(space.toolBarArea(bar), Qt.BottomToolBarArea)
+
+    def drawing(self, state=None):
+        if state is not None:
+            self.window._settings["session"]["drawing_layout"] = state
+        window = cad.TechnicalDrawingDialog(self.window)
+        self.windows.append(window)
+        window.resize(1500, 850)
+        window.show()
+        self.settle()
+        return window
+
+    def test_sections_of_the_drawing_window(self):
+        window = self.drawing("")
+        file, tools, views, dimensions, grid = window.tool_bars
+        self.assertEqual(len(self.names(views)), len(window.view_actions))
+        self.assertEqual([button.toolTip().split()[0] for button, _full in cad.toolbar_buttons(dimensions)],
+                         ["Length", "Radius", "Diameter", "Angle", "More"])
+        self.assertTrue(grid.isAncestorOf(window.sp_grid) and grid.isAncestorOf(window.sp_snap))
+        self.assertEqual(self.names(grid), ["Snap to Grid"])
+        for width in (1900, 1300, 1050):
+            window.resize(width, 800)
+            self.settle()
+            row = window.tool_bars[1:]
+            self.assertEqual(len({bar.y() for bar in row}), 1, width)
+            self.assertLess(file.y(), tools.y())
+            self.assertEqual([bar.x() for bar in row], sorted(bar.x() for bar in row))
+            self.assertEqual([hidden_buttons(bar) for bar in window.tool_bars], [[]] * 5, width)
+
+    def test_a_section_of_the_drawing_is_moved(self):
+        window = self.drawing("")
+        row = window.tool_bars[1:]
+        order = lambda: [row.index(bar) for bar in sorted(row, key=lambda bar: bar.x())]
+        for moved, over, part, wanted in ((3, 0, 0.1, [3, 0, 1, 2]), (1, 2, 0.9, [3, 0, 2, 1]), (3, 1, 0.9, [0, 2, 1, 3])):
+            drag(row[moved], int(row[over].x() + part * row[over].width()))
+            self.assertEqual(order(), wanted)
+            self.assertEqual([hidden_buttons(bar) for bar in row], [[]] * 4)
+        window._workspace.addToolBar(Qt.BottomToolBarArea, window.tb_grid)
+        self.settle()
+        window.done(0)
+        cad.TechnicalDrawingDialog._workspace_state = None
+        again = self.drawing(self.window._settings["session"]["drawing_layout"])
+        self.assertEqual(again._workspace.toolBarArea(again.tb_grid), Qt.BottomToolBarArea)
+        self.assertEqual(again._workspace.toolBarArea(again.tb_place), Qt.TopToolBarArea)
+        self.assertLess(again.tb_dimensions.x(), again.tb_place.x())
+
+    def test_a_drawing_layout_of_an_older_version(self):
+        """kept while tools, views, dimensions and grid were one toolbar"""
+        window = self.drawing(OLD_DRAWING)
+        row = window.tool_bars[1:]
+        self.assertTrue(all(bar.isVisible() for bar in window.tool_bars))
+        self.assertEqual({window._workspace.toolBarArea(bar) for bar in row}, {Qt.BottomToolBarArea})
+        self.assertEqual([bar.x() for bar in row], sorted(bar.x() for bar in row))
 
     def test_motion_tools_fit_too(self):
         window = self.open("assembly")

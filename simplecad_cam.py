@@ -838,6 +838,8 @@ def job_from_data(data):
     job["material"] = _text(data.get("material"), job["material"])
     job["setup"] = _setup_from_data(data.get("setup"))
     lost = clamps.read(data["setup"].get("clamps"))[1] if isinstance(data.get("setup"), dict) else 0
+    if data.get("setup") is not None and not isinstance(data["setup"], dict):
+        notes.append("Stock, work origin and clamps of the job could not be read: set them again.")
     if lost:
         notes.append(f"{lost} clamp(s) of the job could not be read: enter them again, the check does not know them.")
     beam = data.get("laser_machine")               # (under a name of its own: older versions would mill with it)
@@ -1943,7 +1945,7 @@ def check_program(job, toolpaths, geometry, progress=None, cancelled=None):
         out.append(issue(severity, code, text if line is None else f"Line {line} {text}", op, move))
     if program.moves and not any(abs(move[2][2] - move[1][2]) > 1e-6 for move in program.moves):
         out.append(issue("warning", "laser", "The file never moves in Z: it is probably for a laser. It is shown as if a tool milled at "
-                         "this height, so what the check says about the material and the spindle does not count."))
+                         "this height, so what the check says about the material, the spindle and the clamps does not count."))
     if program.inches and program.named:
         out.append(issue("info", "inches", "The file is in inches. All that is shown here is converted to mm; the file itself is not "
                          "changed."))
@@ -3555,7 +3557,7 @@ class CamDialog(QDialog):
         self._op_times, self._time = {}, 0.0
         self._programs, self._programs_key = [], None
         self._issues, self._issues_key = None, None
-        self._hit_clamps = set()                # names of the clamps the check has found in the way
+        self._hit_clamps = set()                # uids of the clamps the check has found in the way
         self._timeline, self._timeline_key, self._shown = None, None, []
         self._shown_issues, self._line_maps, self._line_tables = [], {}, {}
         self._clock, self._clock_key, self._now = None, None, 0.0    # sim.Clock while something can be played
@@ -4596,7 +4598,7 @@ class CamDialog(QDialog):
         shown = [] if box is None else self.job["setup"]["clamps"]
         self.view.clamps = [
             (clamps.outline(clamp, *box), (solid[0][2], solid[1][2]),
-             (1.0, 0.36, 0.33) if clamp["name"] in self._hit_clamps else (0.45, 0.85, 1.0) if self._selected == f"clamp:{clamp['uid']}"
+             (1.0, 0.36, 0.33) if clamp["uid"] in self._hit_clamps else (0.45, 0.85, 1.0) if self._selected == f"clamp:{clamp['uid']}"
              else (0.72, 0.62, 0.95))
             for clamp in shown if clamp["enabled"] for solid in [clamps.solid(clamp, *box)]]
         origin = self._origin_point()
@@ -7148,8 +7150,7 @@ class CamDialog(QDialog):
         if self.job.get("_notes") and not self._results:
             return                                 # still telling what could not be read
         self._shown_issues = self._all_issues()
-        texts = [item["text"] for item in self._shown_issues if item["code"] == "clamp" and item["severity"] == "error"]
-        hit = {clamp["name"] for clamp in clamps.known(self.job) if any(re.search(re.escape(clamp["name"]) + r"\b", text) for text in texts)}
+        hit = {item["clamp"] for item in self._shown_issues if item.get("clamp") and item["severity"] == "error"}
         if hit != self._hit_clamps:
             self._hit_clamps = hit
             self._refresh_setup_view()

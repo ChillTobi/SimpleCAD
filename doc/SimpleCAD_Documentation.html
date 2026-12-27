@@ -1535,8 +1535,10 @@ python build.py --platform linux --venv</code></pre>
 <ul>
   <li><b>The check</b> (<kbd>F6</kbd>, and before every export) goes along all moves, also the rapid moves and the ways between the operations. A tool or holder that hits a clamp is an <b>error</b> and blocks the export; the clamp turns red, and a click on the message shows the place. Passing nearer than 2 mm beside it or 1 mm above it is a warning.</li>
   <li><b>Clearance</b>: is a clamp higher than the ways between the operations, the button <i>Set Clearance to …</i> raises them. Without that, even the way to the first cut can hit it.</li>
-  <li><b>Laser</b>: burning a clamp is an error. The laser head never goes up, and its shape is not known: a warning tells where the beam passes within 25 mm of a clamp that is higher than the stock.</li>
-  <li><b>G-code of another program</b> is checked against the clamps as well.</li>
+  <li><b>Laser</b>: burning a clamp is an error. The laser head never goes up, and its shape is not known: a warning tells where the beam passes within 25 mm of a clamp that is higher than the stock, and reminds you of the way to the first cut.</li>
+  <li><b>Laser beside the spindle</b>: only the one at work is looked at. Look yourself whether the laser module has room beside the clamps while you mill, and the spindle while the laser burns.</li>
+  <li><b>Thick shanks</b>: a tool counts as wide as its cutting diameter up to the holder. Small mills often have a shank of 3 or 6 mm above short flutes: keep clamps farther away from them.</li>
+  <li><b>G-code of another program</b> is checked against the clamps as well, without its ways at the top of the machine (<code>G53</code>, <code>G28</code>), whose height does not stand in the file. Files for a laser are not: they do not say that they burn.</li>
   <li>The check box takes a clamp out of the check, for example when you move it between two files. Clamps do not turn with the part. When the stock gets another size, look at their places again.</li>
   <li>The <a href="#cam-sheet">setup sheet</a> shows the clamps and says where they stand.</li>
 </ul>

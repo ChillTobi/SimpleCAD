@@ -62,7 +62,7 @@ def read(data):
             clamp = {key: float(item[key]) for key in LIMITS}
             if item["shape"] not in SHAPES or not all(low <= clamp[key] <= high for key, (low, high) in LIMITS.items()):
                 raise ValueError("not a clamp")
-            clamp.update(name=str(item.get("name") or "Clamp"), shape=item["shape"], enabled=bool(item.get("enabled", True)))
+            clamp.update(name=str(item.get("name") or "Clamp"), shape=item["shape"], enabled=item.get("enabled", True) is not False)
             if item.get("uid"):
                 clamp["uid"] = str(item["uid"])
             out.append(clamp)
@@ -176,60 +176,72 @@ def _end(path):
     return np.array(ends[-1] if ends else path["start"], float)
 
 
-def _ways(job, before, path, clearance, origin):
-    """The moves from the end of the operation before to the start of this one as [(a, b)]: up, across, down. The machine
-    comes from there also when the next tool has a file of its own."""
-    start = np.array(path["start"], float)
-    over = np.array([start[0], start[1], max(clearance, start[2])])
-    if before is None:
-        return [(over, start)]
-    end = _end(before)
-    up = np.array([end[0], end[1], max(clearance, end[2])])
-    stops, output = [up, over], job.get("output") or {}
-    if output.get("tool_change") and output.get("split") == "pause" and not gcode._same_tool(before["tool"], path["tool"]):
-        x, y = (float(c) + o for c, o in zip(output["tool_change"][:2], origin))
-        stops.insert(1, np.array([x, y, up[2]]))
-    return [(end, up), *zip(stops, stops[1:]), (over, start)]
+def _change_place(job, before, path, clearance, origin):
+    """(from, to) of the way to the place of the tool change, which the tool of the operation before makes; None without one"""
+    output = job.get("output") or {}
+    if before is None or not output.get("tool_change") or output.get("split") != "pause" or \
+            gcode._same_tool(before["tool"], path["tool"]):
+        return None
+    end, (x, y) = _end(before), (float(c) + o for c, o in zip(output["tool_change"][:2], origin))
+    height = max(clearance, end[2])
+    return np.array([end[0], end[1], height]), np.array([x, y, height])
 
 
 def check(job, toolpaths, geometry, between=True):
-    """The problems the clamps make, in the form of gcode.check. between: the ways between the operations are made here (a
-    file of another program has them in its moves)."""
+    """The problems the clamps make, in the form of gcode.check, with the uid of the "clamp". between: the ways between the
+    operations are made here (a file of another program has them in its moves)."""
     clamps = known(job)
     given = [path for path in gcode._active(job, toolpaths) if path.get("moves")]
     if not clamps or not given:
         return []
     low, high = np.asarray(geometry.stock_low, float), np.asarray(geometry.stock_high, float)
-    clearance = gcode._heights(job, high[2])[0]
-    retract = gcode._heights(job, high[2])[1]
+    clearance, retract = gcode._heights(job, high[2])
     boxes = [solid(clamp, low, high) for clamp in clamps]
     origin = gcode.stock_origin(job, low, high)
-    out, before, burnt = [], None, None
-    for path in given:
-        beam = gcode._laser(path) is not None
+    beams = [gcode._laser(path) for path in given]
+    out, burnt = [], None
+    for number, path in enumerate(given):
         moves = gcode._Moves(path)
         kind, own, a, b = moves.pieces(CHORD)
-        if beam:
+        if beams[number] is not None:
             out += _check_laser(path, burnt, clamps, boxes, high[2], moves, own, a, b)
             burnt = path
             continue
-        kind, own, a, b = _steps(kind, own, a, b)
-        ways = _ways(job, before, path, clearance, origin) if between else []
-        if ways:                                   # (own -1: on the way to the operation)
+        aloft = np.isin(moves.index[own], path.get("aloft") or ())      # (at the top of the machine, over everything)
+        kind, own, a, b = _steps(kind[~aloft], own[~aloft], a[~aloft], b[~aloft])
+        change = None
+        if between:                                # the tool of this operation comes over from where the machine stands
+            start = np.array(path["start"], float)
+            over, ways = np.array([start[0], start[1], max(clearance, start[2])]), []
+            if number and beams[number - 1] is None:         # (up from there: over where the tool before has just been)
+                change = _change_place(job, given[number - 1], path, clearance, origin)
+                stand = change[1] if change else _end(given[number - 1])
+                ways.append((np.array([stand[0], stand[1], max(clearance, stand[2])]), over))
+            elif number:                                     # the spindle stands beside the end of the beam
+                x, y = _end(given[number - 1])[:2] - beams[number - 1].offset_of(job.get("machine"))
+                ways.append((np.array([x, y, over[2]]), over))
+            ways.append((over, start))                       # (own -1: on the way to the operation)
             a, b = np.vstack([[way[0] for way in ways], a]), np.vstack([[way[1] for way in ways], b])
             kind = np.concatenate((np.full(len(ways), gcode.RAPID), kind))
             own = np.concatenate((np.full(len(ways), -1), own))
-        before = path
         for clamp, box in zip(clamps, boxes):
-            out += _meets(path, clamp, box, moves, kind, own, a, b, high[2], retract)
-    if between and any(gcode._laser(path) is None for path in given):
-        for clamp in clamps:                       # nobody knows where the machine stands before the first move
-            if high[2] + clamp["height"] > clearance - OVER:
-                out.append(gcode._problem(
-                    "warning", "clamp", f"{clamp['name']} is {clamp['height']:g} mm higher than the stock, the ways to and between the "
-                    f"operations run only {clearance - high[2]:g} mm above it: also the way from where the machine stands to the first "
-                    f"cut can hit it. Set Clearance to {math.ceil(clamp['height'] + 2.0):g} mm"))
+            if change:
+                out += _meets(given[number - 1], clamp, box, None, np.array([gcode.RAPID]), np.array([-1]), change[0][None], change[1][None],
+                              high[2], retract, between, "on the way to the tool change")
+            out += _meets(path, clamp, box, moves, kind, own, a, b, high[2], retract, between)
+    for clamp in clamps if between else ():         # nobody knows where the machine stands before the first move
+        if None in beams and high[2] + clamp["height"] > clearance - OVER:
+            out.append(_problem(clamp, "warning", f"{clamp['name']} is {clamp['height']:g} mm higher than the stock, the ways to and between the "
+                                f"operations run only {clearance - high[2]:g} mm above it: also the way from where the machine stands to the first "
+                                f"cut can hit it. Set Clearance to {math.ceil(clamp['height'] + 2.0):g} mm"))
+        if any(beam is not None for beam in beams) and clamp["height"] > 1e-6:
+            out.append(_problem(clamp, "warning", f"{clamp['name']} is {clamp['height']:g} mm higher than the stock, and the laser head never goes "
+                                "up: also the way from where it stands to the first cut can hit it. Start it from a place with a free way"))
     return out
+
+
+def _problem(clamp, severity, text, op=None, move=None, point=None):
+    return dict(gcode._problem(severity, "clamp", text, op, move, point), clamp=clamp.get("uid"))
 
 
 def _nearest(clamp, box, a, b):
@@ -238,7 +250,8 @@ def _nearest(clamp, box, a, b):
     return points[int(np.argmin(_distance(clamp, box, points[:, :2], points[:, :2])))]
 
 
-def _meets(path, clamp, box, moves, kind, own, a, b, top, retract):
+def _meets(path, clamp, box, moves, kind, own, a, b, top, retract, between, way_name="on the way to this operation"):
+    """own: numbers in moves, -1 for a way that is not in the toolpath. between: see check"""
     tool, op = path["tool"], path.get("op")
     size, stick = gcode._float(tool.get("diameter"))/2, gcode._float(tool.get("length"))
     holder = max(gcode.HOLDER_RADIUS, size)
@@ -263,10 +276,12 @@ def _meets(path, clamp, box, moves, kind, own, a, b, top, retract):
         first = int(np.argmax(hit))
         p, way, rapid = spot(first), own[first] < 0, kind[first] == gcode.RAPID
         what = "the holder of the tool hits" if held[first] else "the tool hits"
-        when = "on the way to this operation" if way else "in a rapid move" if rapid else "while it cuts"
-        deep = float(under[first])
+        when = way_name if way else "in a rapid move" if rapid else "while it cuts"
+        deep = float(under[first]) - (stick if held[first] else 0.0)
         level = np.hypot(*(b[first] - a[first])[:2]) > 1e-6
-        if way and level:
+        if not between:                            # (nothing of a file can be set here)
+            advice = "Move the clamp, or change it in the program the file comes from"
+        elif way and level:
             advice = f"Set Clearance to more than {box[1][2] - top:g} mm, or take a lower clamp"
         elif rapid and not way and level and min(a[first][2], b[first][2]) >= retract - 1e-6:
             advice = f"Set Retract to more than {box[1][2] - top:g} mm, or move the clamp"
@@ -276,23 +291,25 @@ def _meets(path, clamp, box, moves, kind, own, a, b, top, retract):
             advice = "Move the clamp"
         count = len(np.unique(own[hit & (own >= 0)]))
         more = f" ({count} moves in all)" if count > 1 else ""
-        return [gcode._problem("error", "clamp", f"{what} {clamp['name']} {when}, {deep:.1f} mm below its top, {place(p)}{more}. {advice}",
-                               op, 0 if way else moves.index[own[first]], p)]
-    near = (gap < NEAR) & (under > -OVER)
-    if not near.any():
-        return []
-    beside = near & (under > 1e-6)
+        return [_problem(clamp, "error", f"{what} {clamp['name']} {when}, {deep:.1f} mm below its top, {place(p)}{more}. {advice}",
+                         op, _index(path, moves, own[first]), p)]
+    out, beside = [], (gap < NEAR) & (under > 1e-6)
     if beside.any():
         k = int(np.argmin(np.where(beside, gap, np.inf)))
-        text = f"{'the holder of the tool' if held[k] else 'the tool'} passes only {max(float(gap[k]), 0.0):.1f} mm beside {clamp['name']}"
-    else:
-        k = int(np.argmax(np.where(near, under, -np.inf)))
-        if gap[k] >= CHORD:                        # (over the table beside it)
-            return []
-        text = f"the tool passes only {max(-float(under[k]), 0.0):.1f} mm above {clamp['name']}"
-    p = spot(k)
-    return [gcode._problem("warning", "clamp", f"{text}, {place(p)}. Measure where it really stands", op,
-                           0 if own[k] < 0 else moves.index[own[k]], p)]
+        out.append((k, f"{'the holder of the tool' if held[k] else 'the tool'} passes only {max(float(gap[k]), 0.0):.1f} mm beside"))
+    away = _distance(clamp, box, a[:, :2], b[:, :2])
+    for name, radius, over in (("the tool", size if tool.get("kind") != "vbit" else 0.0, under), ("the holder of the tool", holder, under - stick)):
+        above = (over > -OVER) & (over <= 1e-6) & (away < radius + CHORD) & (stick > 0 or name == "the tool")
+        if above.any():
+            k = int(np.argmax(np.where(above, over, -np.inf)))
+            out.append((k, f"{name} passes only {abs(float(over[k])):.1f} mm above"))
+    return [_problem(clamp, "warning", f"{text} {clamp['name']}, {place(spot(k))}. Measure where it really stands", op, _index(path, moves, own[k]),
+                     spot(k)) for k, text in out]
+
+
+def _index(path, moves, own):
+    """number in path["moves"]; a way that is not in it: the first one, or the last one behind the operation"""
+    return moves.index[own] if own >= 0 else 0 if moves is not None else len(path["moves"]) - 1
 
 
 def _check_laser(path, before, clamps, boxes, top, moves, own, a, b):
@@ -308,13 +325,13 @@ def _check_laser(path, before, clamps, boxes, top, moves, own, a, b):
         if burnt.any():
             k = int(np.argmax(burnt))
             p = _nearest(clamp, box, a[k], b[k])
-            out.append(gcode._problem("error", "clamp", f"the laser burns {clamp['name']}, near x {p[0]:.2f} y {p[1]:.2f}. Move the clamp",
-                                      op, moves.index[own[k]], p))
+            out.append(_problem(clamp, "error", f"the laser burns {clamp['name']}, near x {p[0]:.2f} y {p[1]:.2f}. Move the clamp",
+                                op, moves.index[own[k]], p))
         elif box[1][2] > top + 1e-6 and (gap < HEAD_RADIUS).any():
             k = int(np.argmin(gap))
             p = _nearest(clamp, box, a[k], b[k])
-            out.append(gcode._problem(
-                "warning", "clamp", f"the beam passes {f'{gap[k]:.0f} mm beside' if gap[k] > 0 else 'over'} {clamp['name']}, which is "
+            out.append(_problem(
+                clamp, "warning", f"the beam passes {f'{gap[k]:.0f} mm beside' if gap[k] > 0 else 'over'} {clamp['name']}, which is "
                 f"{box[1][2] - top:g} mm higher than the stock, near x {p[0]:.2f} y {p[1]:.2f}. The laser head never goes up: look whether "
                 "it has room there", op, moves.index[own[k]], p))
     return out

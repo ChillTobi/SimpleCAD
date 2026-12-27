@@ -142,9 +142,10 @@ class CheckCase(unittest.TestCase):
     def test_the_holder(self):
         deep = path((0.0, 5.0, 16.0), ("line", 0.0, 5.0, -2.0, "cut"))       # 10 mm beside it, 26 mm below its top
         found = check(job(clamp(height=10.0)), deep)
-        self.assertIn("the holder of the tool hits Clamp 1", found[0]["text"])
+        self.assertIn("the holder of the tool hits Clamp 1 while it cuts, 1.0 mm below its top", found[0]["text"])
         self.assertIn("stick out further", found[0]["text"])
-        self.assertEqual(check(job(clamp(height=8.0)), deep), [])            # the holder is over it
+        self.assertEqual(check(job(clamp(height=7.9)), deep), [])            # the holder is over it
+        self.assertIn("the holder of the tool passes only 0.2 mm above Clamp 1", check(job(clamp(height=8.8)), deep)[0]["text"])
         self.assertEqual(check(job(clamp(height=10.0)), dict(deep, tool=dict(TOOL, length=40.0))), [])
 
     def test_near_is_a_warning(self):
@@ -154,6 +155,53 @@ class CheckCase(unittest.TestCase):
         self.assertEqual(check(job(clamp()), beside(2.1)), [])
         above = path((0.0, 5.0, 24.5), ("rapid", 80.0, 5.0, 24.5))
         self.assertIn("passes only 0.5 mm above Clamp 1", check(job(clamp()), above)[0]["text"])
+        # also when an earlier move of the same height ends beside it
+        self.assertIn("passes only 0.5 mm above Clamp 1",
+                      check(job(clamp()), path((0.0, 5.0, 24.5), ("rapid", 6.0, 5.0, 24.5), ("rapid", 80.0, 5.0, 24.5)))[0]["text"])
+
+    def test_every_way_with_the_tool_that_makes_it(self):
+        """the tool of the operation before goes up and to the tool change, the next one comes over from there"""
+        wide, thin = dict(TOOL, uid="w", number=2, diameter=20.0), dict(TOOL, uid="n", number=3, diameter=2.0, length=60.0)
+        at = lambda x, y, tool, op: path((x, y, 16.0), ("line", x, y, 10.0, "cut"), tool=tool, op=op)
+        # the clamp is 5 mm beside the first hole: room for the thin tool, not for the wide one, which goes away from it
+        beside = clamp(x=20.0, y=0.0, width=10.0, depth=20.0, height=30.0)      # setup x 10 .. 20
+        plan = job(beside, operations=("a", "b"), clearance=40.0)
+        self.assertEqual(check(plan, at(5.0, 0.0, thin, "a"), at(-30.0, 0.0, wide, "b")), [])
+        # over a clamp to the place of the tool change: with the wide tool it is hit, with the thin one not
+        near = clamp(x=20.0, y=12.0, width=10.0, depth=5.0, height=15.0)        # setup y 2 .. 7
+        for first, second, hits in ((wide, thin, 1), (thin, wide, 0)):
+            plan = job(near, operations=("a", "b"), clearance=10.0)
+            plan["output"] = {"split": "pause", "tool_change": [60.0, 5.0]}     # work zero: left front corner
+            found = errors(check(plan, at(-20.0, -5.0, first, "a"), at(50.0, -40.0, second, "b")))
+            self.assertEqual([(p["op"], "on the way to the tool change" in p["text"]) for p in found], [("a", True)] * hits)
+
+    def test_a_laser_between_two_tools(self):
+        """the files are apart then: no tool change in them, and the spindle comes from where the laser has ended"""
+        beam = {"uid": "l", "number": 9, "kind": "laser", "diameter": 0.1}
+        other = dict(TOOL, uid="n", number=3)
+        burn = dict(path((60.0, 40.0, 14.0), ("line", 70.0, 40.0, 14.0, "cut"), tool=beam, kind="laserengrave", op="l"), depths=[13.9])
+        a, b = path((0.0, 0.0, 16.0), ("line", 0.0, 0.0, 10.0, "cut"), op="a"), path((70.0, 0.0, 16.0), ("line", 70.0, 0.0, 10.0, "cut"), op="b", tool=other)
+        def said(held, offset=(0.0, 0.0)):
+            plan = job(held, operations=("a", "l", "b"), clearance=10.0)
+            plan["output"], plan["machine"] = {"split": "pause", "tool_change": [-60.0, -60.0]}, {"laser": True, "laser_offset": list(offset)}
+            return [p["op"] for p in errors(check(plan, a, burn, b))]
+        self.assertEqual(said(clamp(x=-40.0, y=-40.0, width=10.0, depth=10.0, height=15.0)), [])
+        between = clamp(x=78.0, y=28.0, width=4.0, depth=4.0, height=15.0)      # setup 68 .. 72, 18 .. 22
+        self.assertEqual(said(between), ["b"])
+        self.assertEqual(said(between, (60.0, 0.0)), [])                        # it comes from x 10
+
+    def test_a_file_of_another_program(self):
+        """no advice that cannot be followed, and nothing is said about ways at the top of the machine"""
+        def found(text, **values):
+            plan = cam.program_job("x.nc", "G21 G90 G17\nM3 S10000\n" + text + "M30\n", tools=cam.LIBRARY["tools"])
+            plan["program"].update(box=[[0, 0, -10], [100, 60, 0]], guessed=False)
+            plan["setup"]["clamps"] = [clamp(x=45.0, y=5.0, width=10.0, depth=10.0, **values)]
+            return [p for p in cam.calculate(cam.job_state(plan), stage="check")["issues"] if p["code"] == "clamp"]
+        low = "G0 Z5\nG0 X10 Y10\nG1 Z-2 F200\nG0 Z5\nG0 X90 Y10\nG1 Z-2\nG0 Z5\n"
+        self.assertIn("change it in the program the file comes from", errors(found(low, height=8.0))[0]["text"])
+        top = "G0 G53 Z0\nG0 X10 Y10\nG0 Z5\nG1 Z-2 F200\nG0 Z5\nG0 G53 Z0\nG0 X90 Y10\nG0 Z5\nG1 Z-2\nG0 Z5\nG53 G0 Z0\n"
+        self.assertEqual(found(top, height=20.0), [])
+        self.assertTrue(errors(found(top.replace("G0 G53 Z0\nG0 X90", "G0 X90"), height=20.0)))        # one of them at Z5
 
     def test_not_ticked_and_lower_than_the_stock(self):
         cut = path((0.0, 5.0, 16.0), ("rapid", 80.0, 5.0, 16.0))
@@ -174,17 +222,18 @@ class CheckCase(unittest.TestCase):
         plan = lambda **values: job(clamp(**values))
         self.assertIn("the laser burns Clamp 1", errors(check(plan(height=-2.0), cut(5.0)))[0]["text"])
         near = check(plan(height=8.0), cut(20.0))                             # 10 mm behind it
-        self.assertEqual([p["severity"] for p in near], ["warning"])
+        self.assertEqual([p["severity"] for p in near], ["warning", "warning"])
+        self.assertIn("the way from where it stands to the first cut can hit it", near[1]["text"])
         self.assertIn("10 mm beside Clamp 1, which is 8 mm higher", near[0]["text"])
         self.assertEqual(check(plan(height=0.0), cut(20.0)), [])
-        self.assertEqual(check(plan(height=8.0), cut(46.0)), [])
+        self.assertEqual([p["op"] for p in check(plan(height=8.0), cut(46.0))], [None])
         dark = path((0.0, 5.0, 14.0), ("rapid", 80.0, 5.0, 14.0), tool=beam, kind="laserengrave", op="a")
         self.assertEqual(check(plan(height=-2.0), dict(dark, depths=[14.0])), [])
         # one operation ends in front of it, the next one begins behind it
         two = [dict(path((25.0, y, 14.0), ("line", 26.0, y, 14.0, "cut"), tool=beam, kind="laserengrave", op=op), depths=[13.9])
                for y, op in ((-50.0, "a"), (80.0, "b"))]
         found = check(job(clamp(height=8.0), operations=("a", "b")), *two)
-        self.assertEqual([(p["severity"], p["op"]) for p in found], [("warning", "b")])
+        self.assertEqual([(p["severity"], p["op"]) for p in found], [("warning", "b"), ("warning", None)])
         self.assertIn("the beam passes over Clamp 1", found[0]["text"])
 
     def test_a_calculated_laser_job(self):
@@ -220,6 +269,12 @@ class DataCase(unittest.TestCase):
             again = cam.job_from_data(data)
             self.assertEqual(len(again["setup"]["clamps"]), int(bad != "x"))
             self.assertIn("clamp(s) of the job could not be read", again["_notes"][0])
+
+    def test_what_is_not_read_counts_as_ticked_or_is_told(self):
+        data = cam.job_to_data(base.job_of(base.plate()))
+        data["setup"]["clamps"] = [clamp(enabled=value) for value in (None, "no", True, False)]
+        self.assertEqual([one["enabled"] for one in cam.job_from_data(data)["setup"]["clamps"]], [True, True, True, False])
+        self.assertIn("clamps of the job could not be read", cam.job_from_data(dict(data, setup=[1]))["_notes"][0])
 
     def test_new_ones_stand_at_the_four_sides(self):
         job = cam.job_new()
@@ -263,7 +318,7 @@ class ClampWindowCase(unittest.TestCase):
         self.assertEqual(dialog._clamp()["name"], "Clamp 1")
         found = self.check()
         self.assertEqual({item["severity"] for item in found}, {"error", "warning"})
-        self.assertEqual(dialog._hit_clamps, {"Clamp 1"})
+        self.assertEqual(dialog._hit_clamps, {dialog._clamp()["uid"]})
         self.assertEqual(dialog.view.clamps[0][2], (1.0, 0.36, 0.33))
         dialog._export()
         self.wait()
@@ -278,6 +333,18 @@ class ClampWindowCase(unittest.TestCase):
         dialog.btn_raise_too.click()
         self.assertEqual(dialog.job["setup"]["clearance"], 17.0)
         self.assertEqual(self.check(), [])
+
+    def test_only_the_clamp_that_is_hit_turns_red(self):
+        dialog = self.dialog
+        self.ready()
+        for name, x in (("Clamp", -200.0), ("Clamp (left)", None)):
+            dialog._add_clamp("box")
+            dialog._clamp()["name"] = name
+            if x is not None:
+                dialog._on_clamp_edited("x", x)
+        dialog._after_clamp_change()
+        self.check()
+        self.assertEqual(dialog._hit_clamps, {dialog.job["setup"]["clamps"][1]["uid"]})
 
     def test_fields_rows_and_undo(self):
         dialog = self.dialog

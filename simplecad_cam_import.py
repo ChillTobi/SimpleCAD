@@ -35,6 +35,7 @@ class Imported:
 
     def __init__(self):
         self.moves, self.dwells, self.notes, self.tools, self.stops = [], [], [], [], {}
+        self.aloft = set()                          # numbers of the moves at the top of the machine
         self.inches, self.named, self.lines = False, False, 0
 
     def bounds(self, cutting=False):
@@ -480,7 +481,7 @@ class _Reader:
                                    "the first moves are different."))
         if self.lifted:
             top = max(m[k][2] for m in moves for k in (1, 2))
-            up = False
+            up, aloft = False, []
             for n, move in enumerate(moves):        # up; and still up until Z is named again
                 start, end = move[1], move[2]
                 if n in lifted:
@@ -488,6 +489,7 @@ class _Reader:
                     moves[n] = (move[0], start, (*end[:2], top), *move[3:])
                 elif up:
                     up = end[2] == start[2] and move[0] == 0
+                    aloft += [n]*up
                     moves[n] = (move[0], (*start[:2], top), (*end[:2], top) if up else end, *move[3:])
         keep = [m[3] is not None or math.dist(m[1], m[2]) > NOWHERE for m in moves]
         if not any(keep):
@@ -497,6 +499,7 @@ class _Reader:
             before.append(before[-1] + kept)
         out.dwells = [(line, before[place], seconds) for line, place, seconds in out.dwells]
         out.moves = [move for move, kept in zip(moves, keep) if kept]
+        out.aloft = {before[n] for n in (aloft if self.lifted else ()) if keep[n]}
         return out
 
 
@@ -643,7 +646,8 @@ def tool_sizes(text, inches=False):
 
 def toolpath(program, run, origin=(0.0, 0.0, 0.0)):
     """The moves of a run in the form of simplecad_cam_paths, in setup coordinates (work coordinates + origin): {"start",
-    "moves", "feeds", "speed", "marks": {line of the file: last of its moves}}. The name of a feed is "cut" or "plunge" and
+    "moves", "feeds", "speed", "marks": {line of the file: last of its moves}, "aloft": the moves at the top of the machine, whose real height is not
+    known}. The name of a feed is "cut" or "plunge" and
     its value: there may be any number of them."""
     waits = {}
     for _line, before, seconds in program.dwells:
@@ -651,11 +655,12 @@ def toolpath(program, run, origin=(0.0, 0.0, 0.0)):
     ox, oy, oz = (float(c) for c in origin)
     at = lambda p: (p[0] + ox, p[1] + oy, p[2] + oz)
     chosen = program.moves[run["first"]:run["last"]]
-    moves, feeds, marks, highest = [], {}, {}, 0.0
+    moves, feeds, marks, aloft, highest = [], {}, {}, [], 0.0
     for n, (code, a, b, arc, feed, speed, line, _number) in enumerate(chosen, run["first"]):
         if waits.get(n) and n > run["first"]:
             moves.append(("dwell", waits[n]))
         if code == 0:
+            aloft += [len(moves)]*(n in program.aloft)
             moves.append(("rapid", *at(b)))
         else:
             name = f"{'cut' if a[0] != b[0] or a[1] != b[1] or b[2] >= a[2] or arc is not None else 'plunge'} {feed:.6g}"
@@ -672,7 +677,7 @@ def toolpath(program, run, origin=(0.0, 0.0, 0.0)):
                     spot = b if k == count else (cx + r*math.cos(angle), cy + r*math.sin(angle), a[2] + (b[2] - a[2])*t)
                     moves.append(("arc", *at(spot), cx + ox, cy + oy, ccw, name))
         marks[line] = len(moves) - 1
-    return {"start": at(chosen[0][1]), "moves": moves, "feeds": feeds, "speed": highest, "marks": marks}
+    return {"start": at(chosen[0][1]), "moves": moves, "feeds": feeds, "speed": highest, "marks": marks, "aloft": aloft}
 
 
 def stock_guess(program, radii):

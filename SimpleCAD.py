@@ -17,8 +17,8 @@ the project as a "Thermal N" item of its own (top level) in the Objects explorer
 there, double-click / Edit opens it, Save As writes a .thml file; a study without such an item
 is saved to its file (the first Save asks for it).
 simplecad_cam.py (with simplecad_cam_paths.py, simplecad_cam_cone.py, simplecad_cam_gcode.py,
-simplecad_cam_import.py, simplecad_cam_laser.py, simplecad_cam_clamps.py, simplecad_cam_sheet.py and simplecad_cam_sim.py) adds the CAM
-window: toolpaths of a part (milling, drilling, chamfers, engraving, V-carving of text, diode laser), a playback of the job, GRBL G-code
+simplecad_cam_import.py, simplecad_cam_laser.py, simplecad_cam_clamps.py, simplecad_cam_sheet.py, simplecad_cam_sim.py
+and simplecad_cam_thread.py) adds the CAM window: toolpaths of a part (milling, drilling, threads, chamfers, engraving, V-carving of text, diode laser), a playback of the job, GRBL G-code
 and a setup sheet; it also shows, plays and checks G-code of other programs. Its jobs are kept in the project as
 "CAM N" items, never in a file of their own; File → Save also takes in what is still unsaved in the
 open CAM window.
@@ -25026,6 +25026,24 @@ def _drawing_point_inside(V, T, point):
     return int(((u >= 0) & (v >= 0) & (u + v <= 1) & (t > 1e-9)).sum()) % 2 == 1
 
 
+def _drawing_even_helix(chain, angles, z, distance):
+    """The longest stretch of a chain of edges with one radius and one slope: the edge of a thread may run on along the rim of
+    the hole or down the run-out of the thread."""
+    turn, rise = np.diff(angles), np.diff(z)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        slope = rise / turn
+    usual = float(np.median(slope[np.isfinite(slope)])) if np.isfinite(slope).any() else 0.0
+    middle = float(np.median(distance))
+    way = math.copysign(1.0, float(angles[-1] - angles[0]))
+    good = (turn * way > 1e-6) & (np.abs(rise - usual * turn) <= 0.3 * abs(usual) * np.abs(turn)) & \
+        (np.maximum(np.abs(distance[:-1] - middle), np.abs(distance[1:] - middle)) <= 0.015 * middle)
+    edges = np.flatnonzero(np.diff(np.r_[False, good, False].astype(int)))
+    if not len(edges):
+        return []
+    first, last = max(zip(edges[::2].tolist(), edges[1::2].tolist()), key=lambda span: span[1] - span[0])
+    return chain[first:last + 1]
+
+
 def _drawing_find_threads(V, T, topology):
     """Screw threads of a meshed part (DIN ISO 6410 draws them as symbols, not as helices):
     helical chains of fold edges (crests and roots) of at least about one turn, grouped by their
@@ -25036,7 +25054,9 @@ def _drawing_find_threads(V, T, topology):
     fold_ids = np.flatnonzero(topology["fold"])
     edge_index = {(int(a), int(b)): int(i) for i, (a, b) in zip(fold_ids, edges[fold_ids].tolist())}
     helices = []
-    for chain in _drawing_outline_chains(V, topology):
+    chains = [(chain, True) for chain in _drawing_outline_chains(V, topology)]
+    while chains:
+        chain, whole = chains.pop()
         if len(chain) < 16:
             continue
         points = V[chain]
@@ -25061,21 +25081,25 @@ def _drawing_find_threads(V, T, topology):
                             (local ** 2).sum(axis=1), rcond=None)[0]
         radius = math.sqrt(max(c[2] + c[0] ** 2 + c[1] ** 2, 0.0))
         offsets = local - c[:2]
-        if radius <= span * 1e-4 or \
-                float(np.abs(np.hypot(offsets[:, 0], offsets[:, 1]) - radius).max()) > 0.03 * radius:
+        if radius <= span * 1e-4:
             continue
         angles = np.unwrap(np.arctan2(offsets[:, 1], offsets[:, 0]))
         turn = float(angles[-1] - angles[0])
         z = points @ axis
         rise = float(z[-1] - z[0])
-        if abs(turn) < 1.9 * math.pi or abs(rise) < span * 1e-6 or \
+        if float(np.abs(np.hypot(offsets[:, 0], offsets[:, 1]) - radius).max()) > 0.03 * radius or \
+                abs(turn) < 1.9 * math.pi or abs(rise) < span * 1e-6 or \
                 (np.diff(angles) * math.copysign(1.0, turn) < -1e-6).any() or \
                 (np.diff(z) * math.copysign(1.0, rise) < -span * 1e-6).any():
+            if whole and abs(turn) > 1.9 * math.pi:   # one that goes on along the end of the thread: only its even part
+                chains.append((_drawing_even_helix(chain, angles, z, np.hypot(offsets[:, 0], offsets[:, 1])), False))
             continue                                  # not a helix of about one turn or more
         pitch = abs(rise) / (abs(turn) / (2.0 * math.pi))
         if not 0.02 * radius <= pitch <= 0.8 * radius:
             continue
         if float(np.abs(np.polyval(np.polyfit(angles, z, 1), angles) - z).max()) > 0.1 * pitch:
+            if whole:
+                chains.append((_drawing_even_helix(chain, angles, z, np.hypot(offsets[:, 0], offsets[:, 1])), False))
             continue                                  # the pitch must be constant
         centre = mean + c[0] * e1 + c[1] * e2
         faces = set()
@@ -25095,8 +25119,9 @@ def _drawing_find_threads(V, T, topology):
             if float(helix["axis"] @ group[0]["axis"]) > 0.9999 and \
                     float(np.linalg.norm(np.cross(helix["point"] - group[0]["point"],
                                                   group[0]["axis"]))) <= 0.05 * helix["radius"] and \
-                    abs(helix["pitch"] - group[0]["pitch"]) <= 0.1 * group[0]["pitch"]:
-                group.append(helix)
+                    abs(helix["pitch"] - group[0]["pitch"]) <= 0.1 * group[0]["pitch"] and \
+                    max(abs(helix["radius"] - other["radius"]) for other in group) <= 1.05 * helix["pitch"]:
+                group.append(helix)      # (not the thread inside and the one outside of a tube)
                 break
         else:
             groups.append([helix])

@@ -321,7 +321,7 @@ def _number(microns):
 
 
 def _tool_text(tool):
-    kind = {"flat": "flat end mill", "drill": "drill"}.get(tool.get("kind"), str(tool.get("kind") or "tool"))
+    kind = {"flat": "flat end mill", "drill": "drill", "thread": "thread mill"}.get(tool.get("kind"), str(tool.get("kind") or "tool"))
     size, name = f"{_float(tool.get('diameter')):g} mm", str(tool.get("name") or "").strip()
     if tool.get("kind") == "vbit":
         angle, tip = _float(tool.get("tip_angle"), 90.0), _float(tool.get("tip_width"))
@@ -1318,7 +1318,8 @@ def simulate(job, toolpaths, geometry, cell=None, progress=None, cancelled=None)
     """cuts the stock with the toolpaths on a height map -> Simulation. Its problems: rapid moves that
     meet material (or the table), straight plunges of tools that do not cut at the centre, drills that
     move sideways, walls higher than the flutes, holder in the material, and a coarse gouge test."""
-    toolpaths = [t for t in _active(job, toolpaths) if t.get("moves")]
+    given = [t for t in _active(job, toolpaths) if t.get("moves")]
+    toolpaths = [_thread().seen(t) if t.get("kind") == "thread" else t for t in given]
     low, high = np.asarray(geometry.stock_low, float), np.asarray(geometry.stock_high, float)
     top, table = float(high[2]), float(low[2])
     radii = [_float(t["tool"].get("diameter"))/2 for t in toolpaths] or [3.0]
@@ -1351,7 +1352,12 @@ def simulate(job, toolpaths, geometry, cell=None, progress=None, cancelled=None)
         if progress is not None:
             progress(int(100*number/len(toolpaths)), f"Simulating {path.get('name') or 'operation'}")
         before = heights.copy()
+        told = path.get("kind") == "thread" and _thread().drilled(given[number], x, y, before, table)
+        so_far = len(result.problems)
         cut.run(path, m, r, _pass_depth(steps.get(path.get("op")), path["tool"]))
+        if told:                                   # (the same again, of the height map)
+            result.problems[so_far:] = [p for p in result.problems[so_far:] if p["code"] not in ("flute_length", "plunge")]
+            result.problems += told
         if path.get("kind") in ("engrave", "chamfer"):
             result.problems += _through(path, result, before, geometry)
         tabs.look(number, before, heights)
@@ -1391,6 +1397,12 @@ def _pass_depth(op, tool):
     if not step > 0:
         step = min(1.5/_cone(tool), 0.25*diameter) if tool.get("kind") == "vbit" else 0.5*diameter
     return min(step, flutes) if flutes > 0 else step
+
+
+def _thread():
+    """the module of the thread mills; it needs this one itself"""
+    import simplecad_cam_thread
+    return simplecad_cam_thread
 
 
 def _operation(job, path):
@@ -2972,7 +2984,11 @@ def check(job, toolpaths, geometry, progress=None, cancelled=None, keys=None):
         return _sorted(out)
     # stock and part
     _stop(cancelled)
+    for path in cutting:
+        if path.get("kind") == "thread" or path["tool"].get("kind") == "thread":
+            out += _thread().problems(path, job, geometry)
     simulation = simulate(job, cutting, geometry, None, lambda p, t: say(20 + int(0.5*p), t), cancelled)
+    cutting = [_thread().seen(path) if path.get("kind") == "thread" else path for path in cutting]
     out += _loose_parts(job, cutting, geometry, simulation)
     sections, exact, earlier = _Sections(geometry), [], []
     allowed = [_allowed(job, path, geometry) for path in cutting]
@@ -2988,7 +3004,8 @@ def check(job, toolpaths, geometry, progress=None, cancelled=None, keys=None):
                               None if gone is None else (gone, simulation.x, simulation.y))
                 found = _gouges(path, m, part, sections.eased(part), cancelled)
             return found
-        found = gouge(own)
+        # (a thread has its own test, which knows the shape of the tooth: see problems of simplecad_cam_thread)
+        found = gouge(own) if path.get("kind") != "thread" else None
         if found is not None and _lined(job, path) is not None:       # beyond the lines it cuts on?
             found = gouge(_lined(job, path)) or dict(found, severity="warning")
         if found is not None:
@@ -3135,7 +3152,9 @@ def _tool_changed(job, path):
     if now.get("kind") != tool.get("kind"):
         return True
     same = {"diameter": 0.0, "flute_length": 0.0, "length": 0.0}
-    same.update({"drill": {"tip_angle": 118.0}, "vbit": {"tip_angle": 90.0, "tip_width": 0.0}}.get(now.get("kind"), {}))
+    same.update({"drill": {"tip_angle": 118.0}, "vbit": {"tip_angle": 90.0, "tip_width": 0.0},
+                 "thread": {"tip_angle": 60.0, "tip_width": 0.0, "pitch": 0.0, "neck": 0.0, "shank": 0.0, "reach": 0.0}}.get(
+                     now.get("kind"), {}))
     return any(abs(_float(now.get(key), value) - _float(tool.get(key), value)) > 1e-9 for key, value in same.items())
 
 

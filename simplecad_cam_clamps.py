@@ -266,6 +266,8 @@ def _meets(path, clamp, box, moves, kind, own, a, b, top, retract, between, way_
         wide = gcode._wide(tool, np.maximum(under, 0.0))
     else:
         wide = np.full(len(under), size)
+        if tool.get("kind") == "thread":           # (the shank can be thicker than the teeth)
+            wide = np.where(under > gcode._float(tool.get("reach")), np.maximum(wide, gcode._float(tool.get("shank"))/2), wide)
     held = (stick > 0) & (under > stick)
     wide = np.where(held, holder, wide)
     gap = _distance(clamp, box, a[:, :2], b[:, :2]) - wide

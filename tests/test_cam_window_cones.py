@@ -151,7 +151,7 @@ class ConeToolCase(unittest.TestCase):
                 cam.load_library(path)
                 cones = [tool for tool in cam.LIBRARY["tools"] if tool["kind"] == "vbit"]
                 self.assertEqual(len(cones), 7)
-                self.assertEqual(len({tool["number"] for tool in cam.LIBRARY["tools"]}), 37 + 3)       # (and the lasers)
+                self.assertEqual(len({tool["number"] for tool in cam.LIBRARY["tools"]}), 37 + 3 + 6)   # (and the lasers and thread mills)
                 cam.LIBRARY["tools"].remove(cones[0])
                 cam.save_library(path)
                 cam.load_library(path)

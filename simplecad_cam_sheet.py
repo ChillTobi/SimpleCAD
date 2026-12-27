@@ -504,6 +504,8 @@ def _tool_name(tool):
     if tool.get("kind") == "laser":
         return f"T{tool.get('number')}  {tool.get('name')}  ({tool.get('power'):g} W, beam {tool.get('diameter'):g} mm)"
     cone = f", {tool.get('tip_angle', 90):g}°, tip {tool.get('tip_width', 0):g}" if tool.get("kind") == "vbit" else ""
+    if tool.get("kind") == "thread":
+        cone = f", pitch {tool.get('pitch'):g}" if tool.get("pitch") else ", single tooth"
     return f"T{tool.get('number')}  {tool.get('name')}  (Ø {tool.get('diameter'):g}{cone})"
 
 

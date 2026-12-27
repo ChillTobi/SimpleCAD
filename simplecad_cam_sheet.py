@@ -18,6 +18,7 @@ from PyQt5.QtGui import (QColor, QFont, QFontMetricsF, QImage, QPageSize, QPaint
                          QPolygonF)
 
 import simplecad_cam_gcode as gcode
+import simplecad_cam_laser as laser
 
 DPI = 300
 MM = DPI / 25.4                          # dots in a millimetre of the page
@@ -42,6 +43,18 @@ def tool_rows(job, programs, geometry, op_times):
     names = {op.get("uid"): op.get("name") for op in job.get("operations") or []}
     top, bottom, rows = float(geometry.stock_high[2]), float(geometry.stock_low[2]), []
     for number, program in enumerate(programs):
+        if program.get("laser"):                   # ("speeds": percent of its power; "lowest" is where it has burnt to)
+            for path in program["toolpaths"]:
+                if not rows or rows[-1]["program"] != number:
+                    rows.append({"program": number, "tool": path["tool"], "operations": [], "speeds": [], "feed": 0, "laser": True,
+                                 "lowest": math.inf, "seconds": 0.0, "surface": program["surface"], "faced": program["faced"]})
+                row = rows[-1]
+                row["operations"].append(names.get(path.get("op")) or path.get("name") or "Operation")
+                row["speeds"].append(f"{path['power']:g} %")
+                row["feed"] = max(row["feed"], gcode._capped(path["feeds"]["cut"], machine.get("max_feed")))
+                row["lowest"] = min(row["lowest"], max(min(path["depths"]), bottom) - float(origin[2]))
+                row["seconds"] += float((op_times or {}).get(path.get("op"), 0.0))
+            continue
         stops = iter(program["stops"])
         for k, path in enumerate(program["toolpaths"]):
             if k == 0 or not gcode._same_tool(program["toolpaths"][k - 1]["tool"], path["tool"]):
@@ -77,10 +90,13 @@ def _swept(sheet):
     origin, job, out = sheet["origin"], sheet["job"], []
     safe = gcode._heights(job, float(sheet["geometry"].stock_high[2]))[0] - float(origin[2]) - 1e-3
     for program in sheet["programs"]:
+        shift, beam = origin[:2], bool(program.get("laser"))
+        if beam:                                   # (its program tells the place of the spindle)
+            shift = shift + np.array(laser.offset_of(job["machine"]))
         marks, tools = program["lines"], [path["tool"] for path in program["toolpaths"]]
         for _code, a, b, arc, _feed, _speed, line in gcode.interpret(program["text"]).moves:
             mark = marks[line - 1] if 0 < line <= len(marks) else None
-            if mark is None or min(a[2], b[2]) > safe:
+            if mark is None or (not _speed if beam else min(a[2], b[2]) > safe):
                 continue
             points = [a[:2], b[:2]]
             if arc is not None:
@@ -89,7 +105,7 @@ def _swept(sheet):
                 angles = start + np.linspace(0.0, sweep if ccw else -sweep, max(int(sweep / 0.15), 2))
                 points = np.column_stack((cx + radius * np.cos(angles), cy + radius * np.sin(angles)))
             size = float(tools[mark[0]].get("diameter") or 0.0)
-            line = np.asarray(points, float) + origin[:2]
+            line = np.asarray(points, float) + shift
             if out and out[-1][0] == size and np.abs(out[-1][1][-1][-1] - line[0]).max() < 1e-3:
                 out[-1][1][-1] = np.concatenate((out[-1][1][-1], line[1:]))
             elif out and out[-1][0] == size:
@@ -319,6 +335,14 @@ def _from_front(geometry, low, high, width, height):
     return image
 
 
+def _burnt(sheet):
+    return [row for row in sheet["rows"] if row.get("laser")]
+
+
+def _milled(sheet):
+    return [row for row in sheet["rows"] if not row.get("laser")]
+
+
 def _views(page, sheet, left, width):
     """the stock from above and from the front below it, in the same scale in X; returns the height used"""
     geometry, origin, p = sheet["geometry"], sheet["origin"], page.p
@@ -386,7 +410,8 @@ def _views(page, sheet, left, width):
     p.drawRect(front)
     x_low, x_high = min(a[0], x0) - 1.0, max(b[0], x0 + (high[0] - low[0]) * scale) + 1.0
     page.line(x_low, up(geometry.stock_low[2]), x_high, up(geometry.stock_low[2]), INK, 0.5)       # the table
-    page.line(x_low, up(retract), x_high, up(retract), SWEPT, 0.35, Qt.DashLine)
+    if _milled(sheet):
+        page.line(x_low, up(retract), x_high, up(retract), SWEPT, 0.35, Qt.DashLine)
     if lowest < geometry.stock_low[2] - 1e-3:
         page.line(x_low, up(lowest), x_high, up(lowest), ALERT, 0.35, Qt.DashLine)
     _measured(page, x_low - 1.0, up(geometry.stock_high[2]), x_low - 1.0, up(geometry.stock_low[2]), f"{stock[2]:.2f}")
@@ -394,8 +419,9 @@ def _views(page, sheet, left, width):
         page.line(b[0] - 4, up(origin[2]), x_high + 1, up(origin[2]), QColor("#1f4fc0"), 0.5)
         page.text(x_high + 1.5, up(origin[2]) - 1.7, 9, "Z 0", 7.5, True, QColor("#1f4fc0"))
     y = up(span[0]) + 1.5
-    keys = [(SWEPT, "orange: the tools pass here, down from the dashed line " +
-             f"{retract - geometry.stock_high[2]:g} mm above the stock: no clamp or screw")]
+    burnt, milled = _burnt(sheet), _milled(sheet)
+    keys = [(SWEPT, "orange: the laser burns here")] if not milled else [(SWEPT, "orange: the tools pass here, down from the dashed line " +
+             f"{retract - geometry.stock_high[2]:g} mm above the stock: no clamp or screw" + ", or the laser burns" * bool(burnt))]
     if lowest < geometry.stock_low[2] - 1e-3:
         keys.append((ALERT, f"the tools cut {geometry.stock_low[2] - lowest:.2f} mm into the board below the stock"))
     if not shown or not near:
@@ -425,7 +451,10 @@ def _facts(sheet):
             for k, axis in enumerate("xy")) + " of the stock"
     turn = int(setup.get("turn") or 0)
     travel = " × ".join(f"{v:g}" for v in machine["travel"])
-    several = len(sheet["rows"]) > 1
+    several, zero = len(_milled(sheet)) > 1, ("Focus", "By hand on the top of the material: the program does not move in Z")
+    if _milled(sheet):
+        zero = ("Z zero" + ", for EVERY tool" * several, gcode._heading(gcode.zero_place(job)) +
+                f". The top of the raw stock is Z {_z(geometry.stock_high[2] - origin[2])}")
     return [("Material", str(job.get("material") or "—")),
             ("Stock", f"{stock[0]:.2f} × {stock[1]:.2f} × {stock[2]:.2f} mm (X × Y × thickness)"),
             ("Part", " × ".join(f"{v:.2f}" for v in geometry.high - geometry.low) + " mm, "
@@ -433,11 +462,10 @@ def _facts(sheet):
              "the stock"),
             ("Side up", SIDES.get(setup.get("up"), str(setup.get("up"))) + (f", turned by {turn}°" if turn else "")),
             (f"X / Y zero ({gcode._work_offset(job)})", flat),
-            ("Z zero" + ", for EVERY tool" * several, gcode._heading(gcode.zero_place(job)) +
-             f". The top of the raw stock is Z {_z(geometry.stock_high[2] - origin[2])}"),
+            zero,
             ("Machine", str(machine.get("name") or "—") +
              (f", {travel} mm" if travel not in str(machine.get("name")).replace(" x ", " × ") else "")),
-            ("Run time", "about " + _minutes(sheet["seconds"]) + ", without tool changes" * several)]
+            ("Run time", "about " + _minutes(sheet["seconds"]) + ", without tool changes" * (len(sheet["rows"]) > 1))]
 
 
 def _minutes(seconds):
@@ -446,6 +474,8 @@ def _minutes(seconds):
 
 
 def _tool_name(tool):
+    if tool.get("kind") == "laser":
+        return f"T{tool.get('number')}  {tool.get('name')}  ({tool.get('power'):g} W, beam {tool.get('diameter'):g} mm)"
     cone = f", {tool.get('tip_angle', 90):g}°, tip {tool.get('tip_width', 0):g}" if tool.get("kind") == "vbit" else ""
     return f"T{tool.get('number')}  {tool.get('name')}  (Ø {tool.get('diameter'):g}{cone})"
 
@@ -467,29 +497,43 @@ def _tool_table(page, sheet):
         least = math.ceil(row["reach"] + 1.0)      # the holder stays above the raw stock
         speeds, listed = list(dict.fromkeys(row["speeds"])), row["operations"]
         if len(speeds) > 1:
-            listed = [f"{text} ({speed} rpm)" for text, speed in zip(listed, row["speeds"])]
+            listed = [f"{text} ({speed}{'' if row.get('laser') else ' rpm'})" for text, speed in zip(listed, row["speeds"])]
         if len(listed) > 12:                       # (a row has to fit on a page)
             listed = listed[:10] + [f"and {len(listed) - 10} more"]
         surface = (f"{_z(row['surface'])}, milled", True, ALERT) if row["faced"] else _z(row["surface"])
         lowest = (f"{_z(row['lowest'])}", True, ALERT) if row["below"] > 1e-3 else _z(row["lowest"])
+        if row.get("laser"):
+            through = row["lowest"] + sheet["origin"][2] <= sheet["geometry"].stock_low[2] + 1e-3
+            rows.append([str(number), name, _tool_name(row["tool"]), ", ".join(listed),
+                         " / ".join(speeds) if len(speeds) < 4 else "see there", f"{row['feed']}", "through" if through else "surface",
+                         surface, "in focus", _minutes(row["seconds"])])
+            continue
         rows.append([str(number), name, _tool_name(row["tool"]), ", ".join(listed),
                      " / ".join(map(str, speeds)) if len(speeds) < 5 else f"{min(speeds)} … {max(speeds)}", f"{row['feed']}", lowest, surface,
                      f"{length:g} mm" if length >= least else f"at least {least} mm" if length <= 0 else
                      (f"{length:g} mm; {least} to stay above the raw stock", True, ALERT), _minutes(row["seconds"])])
-    page.title("Tools, in this order" if not pauses else "Tools, in this order (one file, it stops for every tool)", 20)
-    page.table(["No.", "File", "Tool", "Operations", "rpm", "mm/min up to", "Deepest Z", "Top of the material at Z", "Stick-out",
+    page.title("Tools, in this order" if not pauses else "Tools, in this order (the milling file stops for every tool)", 20)
+    page.table(["No.", "File", "Tool", "Operations", "rpm" if _milled(sheet) else "Power", "mm/min up to", "Deepest Z", "Top of the material at Z", "Stick-out",
                 "Time"], [7, 33, 37, 30, 11, 12, 13, 17, 15, 11], rows)
 
 
 def _z_notes(sheet):
-    """what to do about Z between the tools"""
-    if len(sheet["rows"]) < 2:
-        return []
-    out = [f"Z zero is at the SAME height for every tool: {gcode.zero_place(sheet['job'])}. X and Y zero stay."]
+    """what to do about Z between the tools, and about the laser"""
+    out, machine = [], sheet["job"]["machine"]
+    if _burnt(sheet):
+        x, y = laser.offset_of(machine)
+        out.append(f"Laser: GRBL needs its laser mode ($32=1) and $30={machine.get('laser_s', 1000):g}." + (
+            " For milling switch it off again ($32=0), else the spindle stops in every rapid move. X and Y zero stay as they are for the "
+            f"spindle: the program knows that the beam is {x:g} mm (X) and {y:g} mm (Y) beside it." if machine.get("kind") != "laser"
+            else ""))
+    if len(_milled(sheet)) < 2:
+        return out
+    out += [f"Z zero is at the SAME height for every tool: {gcode.zero_place(sheet['job'])}. X and Y zero stay."]
     if any(program["stops"] for program in sheet["programs"]):
-        out.append("One file for all tools: it stops (M0) for every change. GRBL does not let you jog during M0, so Z cannot be "
+        out.append("A milling file stops (M0) for every change of its tool. GRBL does not let you jog during M0, so Z cannot be "
                    "set again there: only for tools with stops at one length, or with a sender that can do it.")
-    faced = [(number, round(row["surface"], 2)) for number, row in enumerate(sheet["rows"], 1) if row["faced"]]
+    faced = [(number, round(row["surface"], 2)) for number, row in enumerate(sheet["rows"], 1) if row["faced"] and
+             not row.get("laser")]
     if faced:
         levels = {level for _number, level in faced}
         value = f"to {_z(levels.pop())}" if len(levels) == 1 else "to the value in the table"
@@ -502,13 +546,29 @@ def _z_notes(sheet):
 def _checks(sheet):
     """the list to tick off"""
     job, geometry = sheet["job"], sheet["geometry"]
-    setup, stock = job["setup"], geometry.stock_high - geometry.stock_low
+    stock, milled = geometry.stock_high - geometry.stock_low, _milled(sheet)
+    beam = ["Laser glasses for its colour on, nobody else looks into the beam; cover the machine if it has none",
+            "Extraction on, a fire extinguisher within reach. NEVER leave it alone while it burns",
+            "Material known, NEVER PVC or vinyl (poisonous fumes). Below it a honeycomb, nothing that throws the beam back"] if _burnt(sheet) else []
+    if beam and milled:
+        beam.insert(0, "Before the laser file: spindle off, cutter out, laser in focus, power and speed tried on a scrap piece")
+    if beam and job["machine"].get("kind") != "laser" and not milled:
+        beam.insert(0, "Spindle off, cutter out")
+    if beam and milled:                            # (there is no clearance height for it: it stays in its focus)
+        beam.insert(1, "Before the laser file: no clamp or screw higher than the stock anywhere on the way of the laser head, which "
+                       "does not go up between the cuts")
+    if not milled:
+        return [f"Material measured: {stock[2]:.2f} mm thick. Another thickness needs another speed: correct it and export again. "
+                "Measured: ______ mm", "Material flat and held down, no clamp or screw in the way of the head",
+                f"Work offset {gcode._work_offset(job)} chosen, X and Y zero set, laser in focus on the top of the material",
+                "Power and speed tried on a scrap piece of the same material",
+                "Dry run with the laser unplugged or at its lowest power: the whole way lies on the material"] + beam
     clearance = gcode._heights(job, float(geometry.stock_high[2]))[0] - float(geometry.stock_high[2])
-    below = max((row["below"] for row in sheet["rows"]), default=0.0)
+    below = max((row["below"] for row in milled), default=0.0)
     # beside the orange area it is the collet nut that comes down, to this height above the raw stock
-    around = max([gcode.HOLDER_RADIUS] + [float(row["tool"].get("diameter") or 0.0) / 2 for row in sheet["rows"]])
+    around = max([gcode.HOLDER_RADIUS] + [float(row["tool"].get("diameter") or 0.0) / 2 for row in milled])
     lowest = min((float(row["tool"].get("length") or 0.0) - row["reach"] if row["tool"].get("length") else 1.0
-                  for row in sheet["rows"]), default=0.0)
+                  for row in milled), default=0.0)
     beside = math.floor(min(lowest - 1.0, clearance) + 1e-6)
     out = [f"Stock measured: {stock[2]:.2f} mm thick. Thicker or thinner? Correct the stock and export again. "
            "Measured: ______ mm"]
@@ -522,7 +582,7 @@ def _checks(sheet):
             f"Work offset {gcode._work_offset(job)} chosen, X and Y zero set, Z zero set for this tool",
             "Dry run: Z zero well above the stock, the program runs in the air, nothing hits a clamp",
             "Goggles on, dust extraction on, emergency stop within reach"]
-    return out
+    return out + beam
 
 
 def _draw(page, sheet):

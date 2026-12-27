@@ -135,6 +135,14 @@ def _same_tool(a, b):
     return a.get("number") == b.get("number") and a.get("diameter") == b.get("diameter")
 
 
+def _laser(path):
+    """the module for the laser when this is a toolpath (or operation) for it, else None"""
+    if path is None or path.get("kind") not in ("lasercut", "laserengrave"):
+        return None
+    import simplecad_cam_laser                     # (it needs this module itself)
+    return simplecad_cam_laser
+
+
 def _active(job, toolpaths):
     """the toolpaths that are cut, in the order of the operations: those of disabled operations and
     empty places are left out"""
@@ -377,6 +385,8 @@ class GrblPost:
         elif several:
             self._note("This and all other tools have the SAME Z zero")
             self._note(f"That is {zero_place(job)}")
+        if machine.get("laser"):                   # (in laser mode GRBL stops the spindle in every rapid move)
+            self._note("Milling: laser mode has to be OFF, GRBL setting 32=0", True)
         surface = high[2] if surface is None else surface
         self._surface_note(surface, high[2], "at the start")
         wcs = _work_offset(job)
@@ -565,20 +575,32 @@ def programs(job, toolpaths, geometry, date=""):
     per run of the same tool or a single one with pauses (job["output"]["split"]). "lines" has for every
     line of the text (number in "toolpaths", number of the move) or None; "surface" is the top of the
     material when the program starts, in work coordinates, "faced" whether that is a milled surface; "stops"
-    has {"tool", "surface", "faced"} for every pause in which another tool is put in."""
+    has {"tool", "surface", "faced"} for every pause in which another tool is put in. The laser always has files of
+    its own ("laser": True): it is no tool of the spindle."""
     box = (geometry.stock_low, geometry.stock_high)
     origin = stock_origin(job, *box)
     todo = [t for t in _active(job, toolpaths) if t.get("moves")]
     one, runs = (job.get("output") or {}).get("split") == "pause", []
     for path in todo:
-        if runs and (one or _same_tool(runs[-1][-1]["tool"], path["tool"])):
+        beam = _laser(path) is not None
+        if runs and (_laser(runs[-1][-1]) is not None) == beam and \
+                (one and not beam or _same_tool(runs[-1][-1]["tool"], path["tool"])):
             runs[-1].append(path)
         else:
             runs.append([path])
     out, surface = [], box[1][2]
+    milled = [run for run in runs if _laser(run[0]) is None]
     for number, run in enumerate(runs, 1):
+        beam = _laser(run[0])
+        if beam is not None:
+            text, marks = beam.LaserPost().program(job, run, origin, box, date)
+            title = "Laser " + beam.tool_text(run[0]["tool"])
+            out.append({"title": title if len(runs) == 1 else f"{number} - {title}", "tool": run[0]["tool"], "text": text,
+                        "toolpaths": run, "lines": marks, "surface": float(surface - origin[2]),
+                        "faced": bool(surface < box[1][2] - 0.0005), "stops": [], "laser": True})
+            continue
         text, marks = GrblPost().program(job, run, origin, box, date, surface,
-                                         runs[0][0]["tool"] if number > 1 else None, len(runs) > 1)
+                                         None if run is milled[0] else milled[0][0]["tool"], len(milled) > 1)
         title = _heading(_tool_text(run[0]["tool"]))
         if len({(p["tool"].get("uid"), p["tool"].get("number"), p["tool"].get("diameter")) for p in run}) > 1:
             title = "All tools"
@@ -724,7 +746,7 @@ def interpret(text):
                         raise _Fault(20, "arcs with R are not allowed here")
                     if not ("I" in words or "J" in words):
                         raise _Fault(35)
-                    if not all(sure):
+                    if not (sure[0] and sure[1]):   # (a laser program never says a Z)
                         raise _Fault(33, "an arc from an unknown position")
                     arc = arc_of(target, words.get("I", 0.0)*scale, words.get("J", 0.0)*scale, motion == 3)
                     rest -= {"I", "J"}
@@ -2861,6 +2883,12 @@ def check(job, toolpaths, geometry, progress=None, cancelled=None, keys=None):
     # job
     if not operations:
         out.append(_problem("error", "nothing", "There is no enabled operation"))
+    mills = [op for op in operations if _laser(op) is None]
+    beam = next((module for module in map(_laser, operations) if module is not None), None)
+    if machine.get("kind") == "laser":
+        for op in mills:
+            out.append(_problem("error", "laser", f"{op.get('name') or 'Operation'}: the machine '{machine.get('name', '')}' has "
+                                "only a laser and cannot mill", op.get("uid")))
     have = defaultdict(int)
     for path in given:
         have[path.get("op")] += 1
@@ -2871,18 +2899,20 @@ def check(job, toolpaths, geometry, progress=None, cancelled=None, keys=None):
         elif have[uid] > 1:
             out.append(_problem("error", "toolpath", f"{name}: has more than one toolpath", uid))
     clearance, retract = _float(setup.get("clearance"), 10.0), _float(setup.get("retract"), 2.0)
-    if clearance <= 0 or retract <= 0:
+    if not mills:
+        pass                                       # (a laser does not go up and down)
+    elif clearance <= 0 or retract <= 0:
         out.append(_problem("error", "clearance", "The clearance and retract heights must be above the stock"))
     elif min(clearance, retract) < 0.5:
         out.append(_problem("warning", "retract",
                             f"Rapid moves pass only {min(clearance, retract):g} mm above the stock"))
     if (origin < low - 0.01).any() or (origin > high + 0.01).any():
         out.append(_problem("warning", "origin", "The work origin is outside of the stock", None, None, origin))
-    if operations and _float(machine.get("spinup")) <= 0:
+    if mills and _float(machine.get("spinup")) <= 0:
         out.append(_problem("warning", "spinup", "The machine profile has no time for the spindle to run up: the tool "
                             "can reach the material before the spindle turns fast enough. Enter the seconds it needs"))
     # toolpaths
-    usable, cutting = True, []
+    usable, cutting, burning = True, [], []
     for path in given:
         op, name = path.get("op"), path.get("name") or names.get(path.get("op")) or "Operation"
         messages = path.get("messages") or ()
@@ -2900,30 +2930,46 @@ def check(job, toolpaths, geometry, progress=None, cancelled=None, keys=None):
             if not any(message[0] == "error" for message in messages):
                 out.append(_problem("warning", "empty", f"{name}: the operation cuts nothing", op))
             continue
+        if _laser(path) is not None:
+            found = beam.faults(path) if beam is not None else []
+            out += found
+            usable &= not found
+            burning.append(path)
+            continue
         faults, good = _toolpath_faults(path, retract_z)
         out += faults
         usable &= good and _float(path.get("speed")) > 0
         if good:
             cutting.append(path)
             out += _limits(path, machine, name, low[2])
+    if beam is not None:
+        out += beam.order_problems(operations, given) + beam.machine_problems(machine)
     if not usable:
         return _sorted(out)
-    if not cutting:
+    if not cutting and not burning:
         if not any(p["severity"] == "error" for p in out):
             out.append(_problem("error", "nothing", "There is nothing to cut"))
         return _sorted(out)
     # the text, run like the machine does
     say(5, "Checking the G-code")
-    written = []
-    for program in programs(job, cutting, geometry):
+    written, dark = [], []
+    for program in programs(job, cutting + burning, geometry):
         _stop(cancelled)
+        if program.get("laser"):
+            found, done = beam.check_text(job, program, origin)
+            out += found
+            dark.append(done)
+            continue
         done = interpret(program["text"])
         out += compare(job, done, program["toolpaths"], origin, high[2])
         written.append(done)
         longest = max(map(len, program["text"].split("\n")))
         if longest > LINE_LENGTH:
             out.append(_problem("error", "program", f"A line of the G-code has {longest} characters"))
-    out += _travel(machine, written)
+    out += _travel(machine, written, dark)
+    if not cutting:
+        say(100, "Checked")
+        return _sorted(out)
     # stock and part
     _stop(cancelled)
     simulation = simulate(job, cutting, geometry, None, lambda p, t: say(20 + int(0.5*p), t), cancelled)
@@ -3132,14 +3178,16 @@ def _limits(path, machine, name, bottom):
     return out
 
 
-def _travel(machine, written):
-    """the work stays where it is, so all programs together have to fit in X and Y; Z is set for every tool"""
+def _travel(machine, written, lasers=()):
+    """the work stays where it is, so all programs together have to fit in X and Y; Z is set for every tool. lasers: programs
+    that do not move in Z"""
     travel = [_float(c) for c in (list(machine.get("travel") or []) + [0, 0, 0])[:3]]
     out, spans = [], []
-    for program in written:
+    for program in (*written, *lasers):
         if not program.moves:
             continue
         points = np.array([m[1] for m in program.moves] + [m[2] for m in program.moves], float)
+        first = len(spans)
         for code, a, b, arc, *_ in program.moves:
             if arc is None:
                 continue
@@ -3151,10 +3199,14 @@ def _travel(machine, written):
                     p = (cx + r*math.cos(q*math.pi/2), cy + r*math.sin(q*math.pi/2))
                     spans.append((p[0], p[1], a[2], p[0], p[1], a[2]))
         spans.append((*points.min(0), *points.max(0)))
+        if any(program is other for other in lasers):
+            spans[first:] = [(x0, y0, math.nan, x1, y1, math.nan) for x0, y0, _, x1, y1, _ in spans[first:]]
     if not spans:
         return out
     spans = np.array(spans)
-    need = [float(spans[:, k + 3].max() - spans[:, k].min()) for k in (0, 1, 2)]
+    if not written:
+        spans[:, [2, 5]] = 0.0
+    need = [float(np.nanmax(spans[:, k + 3]) - np.nanmin(spans[:, k])) for k in (0, 1, 2)]
     for axis, (size, most) in enumerate(zip(need, travel)):
         if most <= 0:
             out.append(_problem("warning", "travel_unknown",
@@ -3178,17 +3230,22 @@ def run_time(job, toolpaths, geometry):
     for path in [t for t in _active(job, toolpaths) if t.get("moves")]:
         m = _Moves(path)
         x, y, z = (float(c) for c in path["start"])
+        beam, before = _laser(path) is not None, last is not None and _laser(last) is not None
         ways = [(position, (*position[:2], clearance))] if position is not None else []
         if position is not None and _same_tool(last["tool"], path["tool"]):
             ways.append(((*position[:2], clearance), (x, y, clearance)))
         ways.append(((x, y, clearance), (x, y, z)))
+        if beam and (before or last is None):       # (it stays at its height, see build_timeline of the window)
+            ways = [(position, (x, y, z))] if before and _same_tool(last["tool"], path["tool"]) else []
         seconds = _seconds(m, machine, ways)
-        if last is None or not _same_tool(last["tool"], path["tool"]) or last["speed"] != path["speed"]:
+        if beam:
+            pass
+        elif last is None or not _same_tool(last["tool"], path["tool"]) or last["speed"] != path["speed"]:
             seconds += spinup
         out[path.get("op")] += seconds
         total += seconds
         position, last = (tuple(m.b[-1]) if len(m.kind) else (x, y, z)), path
-    if position is not None:
+    if position is not None and _laser(last) is None:
         rate = _float(machine.get("rapid_z")) or _float(machine.get("rapid")) or 1000.0
         total += abs(clearance - position[2])/rate*60.0
     return float(total), {op: float(seconds) for op, seconds in out.items()}

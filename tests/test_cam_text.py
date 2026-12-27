@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_cam_window as base  # noqa: E402  (the library for tests, the message boxes)
 from test_cam_window import Boxes, QFileDialog, QMessageBox, cad, cam, np, paths  # noqa: E402
 from test_cam_project import project_data  # noqa: E402
+from PyQt5.QtCore import QEvent  # noqa: E402
 from PyQt5.QtGui import QFont, QPainterPath, QTransform  # noqa: E402
 
 APP = base.QApplication.instance() or base.QApplication([])
@@ -174,6 +175,7 @@ class MainWindowCase(unittest.TestCase):
         window._dirty = False
         window.close()
         APP.processEvents()
+        APP.sendPostedEvents(None, QEvent.DeferredDelete)     # (closed CAM windows; the main loop does it in the program)
 
     def named(self, name, window=None):
         return next(entry for entry in (window or self.window).state["objects"] if entry["name"] == name)

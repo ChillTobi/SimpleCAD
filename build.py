@@ -62,7 +62,7 @@ COPY_METADATA = ["numpy", "PyOpenGL", "manifold3d", "ezdxf", "cadquery", "cadque
 # what each add-on needs in the executable, used only when its file is there:
 #   hidden      imported by name (gmsh: its PyInstaller hook then adds the gmsh DLL;
 #               simplecad_structural: the Structural solver, loaded by the add-on when needed;
-#               simplecad_cam_paths / _cone / _gcode / _sim: toolpaths, G-code and playback of the CAM
+#               simplecad_cam_paths / _cone / _gcode / _sim / _laser: toolpaths, G-code and playback of the CAM
 #               add-on; _cone is imported inside functions only)
 #   submodules  all submodules (scipy.sparse / spatial / ndimage are imported lazily; pyamg and
 #               skfem have compiled or lazily loaded parts)
@@ -73,7 +73,7 @@ ADDON_BUNDLE = {"simplecad_simulation": {
     "metadata": ["scipy", "gmsh", "pyamg", "scikit-fem"],
 },
     "simplecad_cam": {"hidden": ["simplecad_cam_paths", "simplecad_cam_cone", "simplecad_cam_gcode", "simplecad_cam_import",
-                                 "simplecad_cam_sheet", "simplecad_cam_sim"]},
+                                 "simplecad_cam_laser", "simplecad_cam_sheet", "simplecad_cam_sim"]},
 }
 
 

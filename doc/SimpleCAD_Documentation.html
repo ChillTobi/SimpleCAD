@@ -84,7 +84,7 @@ ol.steps li{margin-bottom:6px}
 <div class="layout">
 
 <nav>
-  <div class="brand"><img src="../icons/cad_app_dark.png" alt=""><div><b>SimpleCAD</b><span>User documentation · v2.6b · Simulation 2.16 · CAM 1.1</span></div></div>
+  <div class="brand"><img src="../icons/cad_app_dark.png" alt=""><div><b>SimpleCAD</b><span>User documentation · v2.6b · Simulation 2.16 · CAM 1.2</span></div></div>
   <ol>
     <li><a href="#intro">Introduction</a></li>
     <li><a href="#install">Installation &amp; start</a></li>
@@ -106,7 +106,7 @@ ol.steps li{margin-bottom:6px}
     <li><a href="#structural">Structural studies</a>
       <ol><li><a href="#st-steps">Step by step</a></li><li><a href="#st-conditions">Supports &amp; loads</a></li><li><a href="#st-contacts">Contacts</a></li><li><a href="#st-settings">Settings</a></li><li><a href="#st-materials">Material data</a></li><li><a href="#st-print">3D-printed parts</a></li><li><a href="#st-sweep">Parameter sweep</a></li><li><a href="#st-results">Results</a></li><li><a href="#st-solver">How the solver works</a></li><li><a href="#st-limits">Limits &amp; accuracy</a></li></ol></li>
     <li><a href="#cam">CAM add-on</a>
-      <ol><li><a href="#cam-window">Window layout</a></li><li><a href="#cam-steps">Step by step</a></li><li><a href="#cam-part">Part &amp; jobs</a></li><li><a href="#cam-setup">Stock &amp; setup</a></li><li><a href="#cam-origin">Work origin</a></li><li><a href="#cam-tools">Tools &amp; cutting data</a></li><li><a href="#cam-operations">Operations</a></li><li><a href="#cam-checks">Checks</a></li><li><a href="#cam-play">Watch the job being cut</a></li><li><a href="#cam-output">G-code for GRBL</a></li><li><a href="#cam-sheet">Setup sheet</a></li><li><a href="#cam-read">G-code of another program</a></li><li><a href="#cam-safety">Before you press Start</a></li><li><a href="#cam-limits">Limits</a></li></ol></li>
+      <ol><li><a href="#cam-window">Window layout</a></li><li><a href="#cam-steps">Step by step</a></li><li><a href="#cam-part">Part &amp; jobs</a></li><li><a href="#cam-setup">Stock &amp; setup</a></li><li><a href="#cam-origin">Work origin</a></li><li><a href="#cam-tools">Tools &amp; cutting data</a></li><li><a href="#cam-operations">Operations</a></li><li><a href="#cam-laser">Diode laser</a></li><li><a href="#cam-checks">Checks</a></li><li><a href="#cam-play">Watch the job being cut</a></li><li><a href="#cam-output">G-code for GRBL</a></li><li><a href="#cam-sheet">Setup sheet</a></li><li><a href="#cam-read">G-code of another program</a></li><li><a href="#cam-safety">Before you press Start</a></li><li><a href="#cam-limits">Limits</a></li></ol></li>
     <li><a href="#shortcuts">Keyboard &amp; mouse</a></li>
     <li><a href="#settings">Settings &amp; troubleshooting</a></li>
     <li><a href="#files">File formats</a></li>
@@ -146,7 +146,7 @@ sketch. Because of this the object tree always shows how the parts depend on eac
   <div class="card"><img src="../icons/technical_drawing.png" alt=""><b>Technical Drawing</b><span>DIN/ISO drawings → PDF, SVG, DXF</span></div>
   <div class="card"><img src="../icons/assembly.png" alt=""><b>Assembly</b><span>Place and align parts, STEP/STL/OBJ</span></div>
   <div class="card"><img src="../icons/thermal_sim.png" alt=""><b>Thermal (add-on)</b><span>Heat conduction, airflow, liquid cooling, PCBs with junction temperatures</span></div>
-  <div class="card"><img src="../icons/cam.png" alt=""><b>CAM (add-on)</b><span>Toolpaths for milling, drilling, chamfers and engraving, G-code for GRBL machines</span></div>
+  <div class="card"><img src="../icons/cam.png" alt=""><b>CAM (add-on)</b><span>Toolpaths for milling, drilling, chamfers, engraving and diode lasers, G-code for GRBL machines</span></div>
 </div>
 </section>
 
@@ -165,7 +165,7 @@ sketch. Because of this the object tree always shows how the parts depend on eac
 python build.py --exe         # build a single-file executable with PyInstaller
 python build.py --shortcut    # create a desktop shortcut / launcher with icon
 python build.py --platform linux --venv</code></pre>
-<p>If <code>simplecad_simulation.py</code> is in the same folder, <code>build.py</code> adds its extra dependencies and bundles it into the executable. The CAM add-on (<code>simplecad_cam.py</code>, <code>simplecad_cam_paths.py</code>, <code>simplecad_cam_cone.py</code>, <code>simplecad_cam_gcode.py</code>, <code>simplecad_cam_import.py</code>, <code>simplecad_cam_sheet.py</code>, <code>simplecad_cam_sim.py</code>) is bundled the same way; it needs no extra packages.</p>
+<p>If <code>simplecad_simulation.py</code> is in the same folder, <code>build.py</code> adds its extra dependencies and bundles it into the executable. The CAM add-on (<code>simplecad_cam.py</code>, <code>simplecad_cam_paths.py</code>, <code>simplecad_cam_cone.py</code>, <code>simplecad_cam_gcode.py</code>, <code>simplecad_cam_import.py</code>, <code>simplecad_cam_laser.py</code>, <code>simplecad_cam_sheet.py</code>, <code>simplecad_cam_sim.py</code>) is bundled the same way; it needs no extra packages.</p>
 <h3>Starting</h3>
 <ul>
   <li>Windows: <code>run.bat</code> (activates <code>.venv</code> and runs <code>SimpleCAD.py</code>)</li>
@@ -1429,7 +1429,7 @@ python build.py --platform linux --venv</code></pre>
 <!-- ───────────────────────── CAM ───────────────────────── -->
 <section id="cam">
 <h2><img src="../icons/cam.png" alt="" width="28"> CAM add-on</h2>
-<div class="note">This feature is optional. It is only available when <code>simplecad_cam.py</code>, <code>simplecad_cam_paths.py</code>, <code>simplecad_cam_cone.py</code>, <code>simplecad_cam_gcode.py</code>, <code>simplecad_cam_import.py</code>, <code>simplecad_cam_sheet.py</code> and <code>simplecad_cam_sim.py</code> are next to <code>SimpleCAD.py</code> (or bundled into the executable). It needs no further packages. Without the files, the CAM toolbar button and menu entries are not shown; CAM jobs in a project are then kept unchanged. The installed version is shown under Help → About.</div>
+<div class="note">This feature is optional. It is only available when <code>simplecad_cam.py</code>, <code>simplecad_cam_paths.py</code>, <code>simplecad_cam_cone.py</code>, <code>simplecad_cam_gcode.py</code>, <code>simplecad_cam_import.py</code>, <code>simplecad_cam_laser.py</code>, <code>simplecad_cam_sheet.py</code> and <code>simplecad_cam_sim.py</code> are next to <code>SimpleCAD.py</code> (or bundled into the executable). It needs no further packages. Without the files, the CAM toolbar button and menu entries are not shown; CAM jobs in a project are then kept unchanged. The installed version is shown under Help → About.</div>
 <p>The CAM add-on makes the program for a CNC milling machine out of a part: you say which stock the part is cut from, where the zero point is, which tools you have and what to mill. The add-on calculates the toolpaths, checks them and writes G-code for machines with a <b>GRBL 1.1</b> controller, the usual one of hobby routers. Typical jobs:</p>
 <ul>
   <li>A front panel or a flat bracket cut out of a plate, held by <b>tabs</b> until the end</li>
@@ -1438,6 +1438,7 @@ python build.py --platform linux --venv</code></pre>
   <li>A rough plate or a blank planed <b>flat</b> before the rest is milled</li>
   <li>Sharp edges <b>deburred</b>, or chamfers cut, with a V-bit or a chamfer mill</li>
   <li>A name, a scale or a line drawing <b>engraved</b>, letters with sharp corners as a V-carve</li>
+  <li>A sheet of plywood cut or engraved with a <b><a href="#cam-laser">diode laser</a></b></li>
 </ul>
 <p>This is 2.5-D milling: the tool cuts at fixed heights, from one side of the part. Only a V-carve changes its depth along the way. Open it with the <b>CAM</b> toolbar button (right of Simulation) or <b>File / Edit → CAM</b>. All values are metric: mm, mm/min and rpm (cutting speeds in m/min).</p>
 <div class="note"><b>A milling machine can injure you, and a wrong move breaks tools and workpieces.</b> The add-on checks the program against the part, the stock and the machine <i>as you entered them</i>. It does not know your clamps, the real size of your stock or where you set the zero point. Read <a href="#cam-safety">Before you press Start</a> and make a dry run above the stock with every new program.</div>
@@ -1461,7 +1462,7 @@ python build.py --platform linux --venv</code></pre>
 <tr><td><img class="ic" src="../icons/undo.png" alt=""><img class="ic" src="../icons/redo.png" alt=""></td><td>Undo / Redo</td><td>Every change of the job. A value that is still being typed counts as soon as you use a button, a menu or a shortcut; <kbd>Esc</kbd> in a field takes it back. <kbd>Esc</kbd> does not close the window, <kbd>Ctrl</kbd>+<kbd>W</kbd> does.</td></tr>
 <tr><td><img class="ic" src="../icons/point.png" alt=""></td><td>Stock, Work origin</td><td>Select the stock or the work origin to set them</td></tr>
 <tr><td><img class="ic" src="../icons/select.png" alt=""></td><td>Pick faces / holes</td><td>Click faces and holes in the view for the selected operation or the next one (<kbd>Esc</kbd> ends)</td></tr>
-<tr><td><img class="ic" src="../icons/milling.png" alt=""><img class="ic" src="../icons/drilling.png" alt=""></td><td>Face, Profile, Pocket, Drill, Chamfer, Engrave</td><td>Add an operation; it takes what is picked at the moment</td></tr>
+<tr><td><img class="ic" src="../icons/milling.png" alt=""><img class="ic" src="../icons/drilling.png" alt=""></td><td>Face, Profile, Pocket, Drill, Chamfer, Engrave, Laser cut, Laser engrave</td><td>Add an operation; it takes what is picked at the moment</td></tr>
 <tr><td></td><td>Generate (<kbd>F5</kbd>)</td><td>Calculates the toolpaths that are missing or outdated</td></tr>
 <tr><td></td><td>Check (<kbd>F6</kbd>)</td><td>Checks the whole program (see <a href="#cam-checks">Checks</a>)</td></tr>
 <tr><td></td><td>Show the stock ▾</td><td>Shows the stock as it is at the time of the slider; the arrow chooses its colours (see <a href="#cam-play">Watch the job being cut</a>)</td></tr>
@@ -1658,6 +1659,53 @@ feed (mm/min)   = speed · flutes · fz</code></pre>
   <li>A sketch on the underside comes out <b>mirrored</b> when it is engraved from above; the export asks.</li>
 </ul>
 
+<h3 id="cam-laser">Diode laser</h3>
+<p>Two operations are for a diode laser on a GRBL machine: <b>Laser cut</b> cuts a sheet of wood, cardboard or dark acrylic through, <b>Laser engrave</b> burns lines, letters and areas into its surface. The laser has no depth and does not move in Z: you put it into its focus on the top of the material by hand.</p>
+<div class="note"><b>The beam blinds, also by its reflection, and it can set the material on fire.</b> Wear laser glasses made for the colour of your laser, cover the machine, extract the fumes, keep a fire extinguisher at hand and <b>never leave it alone while it burns</b>. Never burn PVC or vinyl: the fumes are poisonous and eat the machine. The program cannot see what lies on your table.</div>
+<h4>Which machine do you have?</h4>
+<div class="table-wrap"><table>
+<tr><th>Setup</th><th>What to do</th></tr>
+<tr><td><b>A machine that is only a laser</b></td><td>Under <i>Machine</i> choose <i>Diode laser 400 × 400 mm</i> and correct travel, largest feed and <i>Full power S</i> with <i>Edit machines…</i>, or let <i>Laser cut</i> choose it. In a job without operations the stock then gets as thick as the part and the material becomes plywood. Nothing can be milled on such a machine.</td></tr>
+<tr><td><b>A laser beside the spindle of a router</b></td><td><i>Edit machines…</i>, tick <i>A laser sits beside the spindle</i> and enter where its beam is, seen from the spindle. To measure it, drill a small hole at X0 Y0, let the laser burn a dot at X0 Y0 as well, and measure the way from the hole to the dot. Milling and laser operations can then be in one job. The laser gets <b>files of its own</b>, shifted by that way: <b>X and Y zero stay those of the spindle</b>.</td></tr>
+</table></div>
+<p><b>Settings of the controller</b> (GRBL 1.1, typed into the sender):</p>
+<ul>
+  <li><code>$32=1</code> switches laser mode on. Without it the laser would stay on where it has to be off. <b>For milling set it back to <code>$32=0</code></b>, else the spindle stops in every rapid move. The first lines of each file say which one it needs.</li>
+  <li><code>$30</code> is the S of full power, often 1000 or 255: enter the same number as <i>Full power S</i> of the machine. <code>$31</code> should be 0.</li>
+</ul>
+<h4>The laser as a tool</h4>
+<p>The library has diode lasers of 5, 10 and 20 W. Take the one that fits yours, or change its values: <i>Optical power</i> is that of the light, not the much higher electrical power on many boxes. <i>Beam width</i> is the width of the cut; to measure it, cut a square of 20 mm <i>on the line</i>: what it is too small is the beam width. The laser you choose in an operation is used for the next ones too.</p>
+<h4 id="cam-lasercut"><svg width="20" height="20" viewBox="0 0 128 128" style="vertical-align:middle" stroke-width="5" stroke-linejoin="round" stroke-linecap="round"><rect width="128" height="128" fill="#1b2230"/><path d="M44 10h40v24L72 48H56L44 34Z" fill="#2b3c55" stroke="#dfe6ee"/><path d="M12 84h48v20H12ZM68 84h48v20H68Z" fill="#2b3c55" stroke="#dfe6ee"/><path d="M64 50v68" stroke="#ff5a5a"/></svg> Laser cut</h4>
+<ul>
+  <li><b>What is cut</b>: the outline of the part with all openings that go through, unless you pick a face or holes, or take a sketch. What lies inside is cut first. A part that is no plate with upright sides is cut as its outline seen from above, with a warning.</li>
+  <li><b>Side</b>: the beam runs half its width <i>outside</i> or <i>inside</i> of the contour, so the part gets its size. <i>On the line</i> also takes open lines of a sketch.</li>
+  <li><b>Power, speed, passes</b>: <i>automatic</i> takes careful starting values for this power, material and <b>thickness of the stock</b>. The fields show them. Every laser and every sheet of wood is different: cut a small square first. If it does not fall out, take less speed or one more pass; if the edge is black and wide, more speed.</li>
+  <li><b>Holding tabs</b>: short gaps in which the laser is off, so that the part does not fall out or tip up under the head. 0.5 to 1 mm is enough for thin wood. Openings, whose waste falls out, get none.</li>
+  <li><b>Air assist</b> switches a pump on with <code>M8</code> and off with <code>M9</code>, when your controller has an output for it.</li>
+</ul>
+<h4 id="cam-laserengrave"><svg width="20" height="20" viewBox="0 0 128 128" style="vertical-align:middle" stroke-width="5" stroke-linejoin="round" stroke-linecap="round"><rect width="128" height="128" fill="#1b2230"/><path d="M44 10h40v24L72 48H56L44 34Z" fill="#2b3c55" stroke="#dfe6ee"/><path d="M12 84h104v26H12Z" fill="#2b3c55" stroke="#dfe6ee"/><path d="M24 84v10M34 84v10M44 84v10M54 84v10" stroke="#1cc6fb"/><path d="M64 50v34" stroke="#ff5a5a"/></svg> Laser engrave</h4>
+<ul>
+  <li><b>Along the lines</b> follows every line and arc of a sketch once for each pass. <b>Fill the areas</b> burns closed contours and letters line by line; a sketch with nothing but text is set to it by itself.</li>
+  <li><b>Line distance</b> is as wide as the beam when it is <i>automatic</i>. More is faster and paler: each line stays as strong as before, with bare material between them.</li>
+  <li><b>Run-up</b>: the head goes on so far beyond each line with the laser off. Without it the ends of the lines get uneven, because the machine slows down there. These ways need room on the machine too.</li>
+  <li><b>Power</b>: at high speed only a part of the full power is used; automatic chooses it. For darker letters take more power or less speed.</li>
+  <li>Put engravings <b>before</b> the cut that sets the part free: it may move then. The check warns.</li>
+</ul>
+<h4>Materials</h4>
+<div class="table-wrap"><table>
+<tr><th>Material</th><th>Cut</th><th>Engrave</th></tr>
+<tr><td>Plywood, softwood, hardwood, MDF, cardboard</td><td>yes, about 3 to 6 mm of plywood with 10 W; cardboard burns easily</td><td>yes</td></tr>
+<tr><td>Acrylic</td><td>only dark, opaque sheets; clear and blue ones let the beam through</td><td>the same</td></tr>
+<tr><td>POM</td><td>with strong extraction: formaldehyde, and a flame that is hardly seen</td><td>the same</td></tr>
+<tr><td>Aluminium, steel, brass</td><td>no, the export is blocked</td><td>only a coating on them</td></tr>
+<tr><td>FR-4 (circuit boards)</td><td>no, the export is blocked</td><td>poisonous fumes</td></tr>
+<tr><td><b>PVC, vinyl</b></td><td colspan="2"><b>never</b>: chlorine gas. They are not in the list of materials for this reason</td></tr>
+</table></div>
+<h4>What the file does, and what is checked</h4>
+<p>The laser runs with <code>M4</code>: its power follows the real speed and is zero while the machine stands. Before every way without a cut the power is set to <code>S0</code> as well. The finished file is read again and compared with the toolpath, move by move. The export is blocked if the laser is on in a rapid move, without a move or at the end, if power, speed or place of a move are wrong, if a cut around the part goes into it, or if the machine has not enough travel, with the way from the spindle to the beam included.</p>
+<p>In the view the ways without the laser are dashed or pale. The playback shows the head and its beam; the picture shows <b>where</b> it burns, not how deep: whether a cut goes through only a test shows. In a job with a spindle the coordinates under the view are those of the beam, the ones in the G-code those of the spindle.</p>
+<p><b>First run</b>: let the program run with the laser unplugged, or at the lowest power, and watch that the whole way lies on your material.</p>
+
 <h3 id="cam-checks">Checks</h3>
 <p>Before a file is written, the program is read again line by line, as the controller will read it, and compared with the toolpaths. Then the milling is simulated on the stock. <b>Errors</b> block the output until they are solved, <b>warnings</b> have to be confirmed. A click on a message shows the place.</p>
 <div class="table-wrap"><table>
@@ -1805,7 +1853,7 @@ feed (mm/min)   = speed · flutes · fz</code></pre>
   <li><b>Start slowly</b>: reduce the rapid and feed overrides for the first moves and keep a hand on the emergency stop. Turn the overrides up when the first cut is right.</li>
   <li><b>Wear eye protection</b>, no gloves or loose sleeves near the spindle, and extract the dust. Never reach near a turning tool, and do not leave the machine alone while it is cutting.</li>
 </ol>
-<div class="note">The add-on writes programs for a spindle. If your controller was used with a laser before, switch laser mode off (<code>$32=0</code>): in this mode GRBL does not wait for the spindle when its speed changes.</div>
+<div class="note">If your controller was used with a <a href="#cam-laser">laser</a> before, switch laser mode off for milling (<code>$32=0</code>): in this mode GRBL stops the spindle in rapid moves and does not wait for it when its speed changes.</div>
 
 <h3 id="cam-limits">Limits of this version</h3>
 <ul>
@@ -1819,6 +1867,7 @@ feed (mm/min)   = speed · flutes · fz</code></pre>
   <li>The <a href="#cam-play">playback</a> shows the stock from above, in cells of about 0.1 mm for a small part and more for a large one.</li>
   <li>The check for gouges works on a grid and with a tolerance of 0.05 mm. It finds mistakes in the setup, not deviations of the machine: play, a bending tool, or lost steps.</li>
   <li>Round walls are as round as the mesh of the part. Holes and arcs of the part are recognised and milled as true arcs where possible.</li>
+  <li>The laser burns lines and areas in one strength: there are no photos and no shades of grey. The add-on does not know how deep it really burns, and has starting values for blue diode lasers only.</li>
   <li>Only GRBL 1.1. Other controllers may read the files, but this has not been checked.</li>
 </ul>
 </section>
@@ -1887,7 +1936,7 @@ feed (mm/min)   = speed · flutes · fz</code></pre>
 <h2>Developer notes</h2>
 <ul>
   <li>The application is a single module, <code>SimpleCAD.py</code>. Add-ons are loaded with <code>load_addon()</code> through importlib (e.g. <code>simplecad_simulation.py</code>, which loads <code>simplecad_structural.py</code> for Structural studies, and <code>simplecad_motion.py</code>, which attaches its Motion mode to the Assembly window through <code>attach(dialog)</code>).</li>
-  <li>The CAM add-on has seven modules: <code>simplecad_cam_paths.py</code> (geometry of the part and toolpaths), with <code>simplecad_cam_cone.py</code> (toolpaths of cone tools, imported by the first one inside functions only, so <code>build.py</code> has to name it), and <code>simplecad_cam_gcode.py</code> (GRBL output, an interpreter that reads it back, stock simulation, checks) know nothing of each other or of any window; <code>simplecad_cam_import.py</code> (reads the <a href="#cam-read">G-code of other programs</a>) knows none of the others; <code>simplecad_cam_sim.py</code> (playback, without a window as well) builds on the second one, as does <code>simplecad_cam_sheet.py</code> (the <a href="#cam-sheet">setup sheet</a>, drawn with <code>QPainter</code> into a PDF; it takes its numbers from the finished programs); <code>simplecad_cam.py</code> holds the job data, the library and the window. A toolpath is a list of plain moves in setup coordinates (the spindle is +Z), independent of the controller; only the output class knows the work origin, so another controller needs only another class. A toolpath that goes into the solid part because a sketch and a depth of the user say so carries that region in <code>allowed</code>, made from the sketch and never from the path; the checks take it out of the part for this one operation. For Chamfer and Engrave it also has a <code>top</code>: what stands higher over the region is part and must not be cut, and for a chamfer the checks cut the region down to a strip along the edge of the part themselves; for a V-carve they cut it down to the copy of the sketch in the job, and level faces that lie lower than the engraved one are never part of it. What a contour leaves standing goes along as a narrow strip in <code>keeps</code>, for the check whether another operation cuts into it; <code>lines</code> has the way of the tool along contours that are cut on their line, where a cut into the part is a warning only. 2-D offsets and booleans use <code>manifold3d.CrossSection</code>.</li>
+  <li>The CAM add-on has eight modules: <code>simplecad_cam_paths.py</code> (geometry of the part and toolpaths), with <code>simplecad_cam_cone.py</code> (toolpaths of cone tools, imported by the first one inside functions only, so <code>build.py</code> has to name it), and <code>simplecad_cam_gcode.py</code> (GRBL output, an interpreter that reads it back, stock simulation, checks) know nothing of each other or of any window; <code>simplecad_cam_import.py</code> (reads the <a href="#cam-read">G-code of other programs</a>) knows none of the others; <code>simplecad_cam_sim.py</code> (playback, without a window as well) builds on the second one, as does <code>simplecad_cam_sheet.py</code> (the <a href="#cam-sheet">setup sheet</a>, drawn with <code>QPainter</code> into a PDF; it takes its numbers from the finished programs); <code>simplecad_cam_laser.py</code> (the <a href="#cam-laser">diode laser</a>: toolpaths, G-code and its check, which reads the text with the reader for other programs) builds on the first two and is called by them inside functions; <code>simplecad_cam.py</code> holds the job data, the library and the window. A toolpath is a list of plain moves in setup coordinates (the spindle is +Z), independent of the controller; only the output class knows the work origin, so another controller needs only another class. A toolpath that goes into the solid part because a sketch and a depth of the user say so carries that region in <code>allowed</code>, made from the sketch and never from the path; the checks take it out of the part for this one operation. For Chamfer and Engrave it also has a <code>top</code>: what stands higher over the region is part and must not be cut, and for a chamfer the checks cut the region down to a strip along the edge of the part themselves; for a V-carve they cut it down to the copy of the sketch in the job, and level faces that lie lower than the engraved one are never part of it. What a contour leaves standing goes along as a narrow strip in <code>keeps</code>, for the check whether another operation cuts into it; <code>lines</code> has the way of the tool along contours that are cut on their line, where a cut into the part is a warning only. 2-D offsets and booleans use <code>manifold3d.CrossSection</code>.</li>
   <li>Playback of a CAM job (<code>simplecad_cam_sim.py</code>): <code>Clock</code> gives every piece of the timeline its time, with the model of the run-time estimate; it costs some milliseconds and exists whenever all toolpaths are up to date. <code>Playback</code> adds the stock, a height map that is cut with the same strokes as in the simulation of the check. <code>seek(t)</code> goes to any time and returns the tiles of 32 × 32 cells that changed; the way there makes no difference, because the piece in progress is undone before the next step, and keyframes (at most 160 MB) keep jumps short. <code>comparison()</code> tells for every cell whether it fits the part; what should be gone beside the part comes from the contours in <code>keeps</code>, not from what the job has left. <code>Surface</code> makes the picture: equal cells of a tile are joined to rectangles, walls stand upright between cells of different height, light and colour are baked in, and only changed tiles are written into the one vertex buffer. The window prepares <code>Playback</code> in its worker when somebody wants to see the stock, and drops it with the next change of the job; nothing of it is saved.</li>
   <li>Cone tools (<code>kind: "vbit"</code> with <code>tip_angle</code>, the full angle, and <code>tip_width</code>): z of a move is the height of the flat tip. A V-carve follows the centres of the largest circles that fit into the drawing, as deep as the cone needs to be as wide as the circle; its walls are right without any offset. The height map of the simulation is exact for a cone at the centre of each cell; walls are compared with discs of the cone below every level of the part. In files the cones stand in a list <code>cone_tools</code> of their own and never in <code>tools</code>, because CAM 1.0 would read an unknown kind as an end mill. A job without them is still written as version 1. The copy of a sketch has <code>chains</code> (lines on no closed contour, joined to runs) and <code>text_loops</code> (contours that are letters) with a signature of their own.</li>
   <li>A CAM job is an entry <code>{type: "cam", name, uid, cam_data}</code> and is saved under the key <code>cam</code>. The <code>uid</code> ties the open window to its entry across undo and renaming. The main window calls <code>job_new</code>, <code>job_from_data</code>, <code>job_to_data</code>, <code>job_state</code>, <code>state_key</code> and <code>open_window</code> of the add-on, and never looks into toolpaths, which are not saved. <code>cam_data</code> is replaced as a whole, because its text is cached for undo (<code>_project_state</code>). A component made from a mesh file has <code>file_coordinates: true</code> when it keeps the coordinates of the file; without the key it is centred, as in the Assembly. An operation has <code>moved</code> (the marks to be confirmed) and <code>confirmed</code> (how its geometry was when the user has seen it last); neither counts as a change of the job.</li>

@@ -17,8 +17,8 @@ the project as a "Thermal N" item of its own (top level) in the Objects explorer
 there, double-click / Edit opens it, Save As writes a .thml file; a study without such an item
 is saved to its file (the first Save asks for it).
 simplecad_cam.py (with simplecad_cam_paths.py, simplecad_cam_cone.py, simplecad_cam_gcode.py,
-simplecad_cam_import.py, simplecad_cam_sheet.py and simplecad_cam_sim.py) adds the CAM window: toolpaths
-of a part (milling, drilling, chamfers, engraving and V-carving of text), a playback of the job, GRBL G-code
+simplecad_cam_import.py, simplecad_cam_laser.py, simplecad_cam_sheet.py and simplecad_cam_sim.py) adds the CAM
+window: toolpaths of a part (milling, drilling, chamfers, engraving, V-carving of text, diode laser), a playback of the job, GRBL G-code
 and a setup sheet; it also shows, plays and checks G-code of other programs. Its jobs are kept in the project as
 "CAM N" items, never in a file of their own; File → Save also takes in what is still unsaved in the
 open CAM window.
@@ -986,6 +986,19 @@ def install_dark_title_bars(app):
     if sys_platform.system() == "Windows":
         app._dark_title_bar_filter = _DarkTitleBarFilter(app)
         app.installEventFilter(app._dark_title_bar_filter)
+
+
+_KEPT_WINDOWS = {}
+
+
+def delete_on_close(window):
+    """Qt deletes a window without a parent when it is closed. It does so a little later, and until then nothing else may:
+    Python would collect the closed window at any moment, also while Qt hands an event to one of its widgets (the event
+    filters of the application are Python code), and SimpleCAD would crash. So it is kept here until it is gone."""
+    window.setAttribute(Qt.WA_DeleteOnClose)
+    key = id(window)
+    _KEPT_WINDOWS[key] = window
+    window.destroyed.connect(lambda _object=None: _KEPT_WINDOWS.pop(key, None))
 
 
 class _DecimalPointFilter(QObject):
@@ -57284,7 +57297,7 @@ class MainWindow(QMainWindow):
         dialog = self._assembly_dialog
         if dialog is None:
             dialog = AssemblyDialog(self)
-            dialog.setAttribute(Qt.WA_DeleteOnClose)
+            delete_on_close(dialog)
             dialog.finished.connect(lambda _result=0, closed=dialog: self._assembly_closed(closed))
             self._assembly_dialog = dialog
             dialog.move(self.frameGeometry().topLeft() + QPoint(60, 60))

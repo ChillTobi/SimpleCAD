@@ -1966,10 +1966,11 @@ def cutting_data(op, tool, material, machine, width=None):
 
 # ── operations ────────────────────────────────────────────────────────────────
 _OPERATION_NAMES = {"face": "Face", "profile": "Profile", "pocket": "Pocket", "drill": "Drill",
-                    "chamfer": "Chamfer", "engrave": "Engrave"}
+                    "chamfer": "Chamfer", "engrave": "Engrave", "lasercut": "Laser cut", "laserengrave": "Laser engrave"}
+LASER_KINDS = ("lasercut", "laserengrave")       # made by simplecad_cam_laser
 # the tools an operation can work with, the best one first
 OPERATION_TOOLS = {"face": ("flat",), "profile": ("flat",), "pocket": ("flat",), "drill": ("drill",),
-                   "chamfer": ("vbit",), "engrave": ("vbit", "flat")}
+                   "chamfer": ("vbit",), "engrave": ("vbit", "flat"), "lasercut": ("laser",), "laserengrave": ("laser",)}
 
 
 def tool_fits(op, tool):
@@ -2032,6 +2033,16 @@ def default_operation(kind, job, geometry=()):
         op["geometry"] = geometry or [{"kind": "edges"}]
     elif kind == "engrave":
         op.update(mode="line", surface="auto", level=0.0, depth=0.2, max_depth=0.0)
+    elif kind in LASER_KINDS:
+        for key in ("speed", "plunge", "top", "stepdown"):
+            del op[key]
+        op.update(power=0.0, passes=0, air=False)
+        if kind == "lasercut":
+            op.update(side="outside", tabs={"count": 0, "width": 1.0, "height": 1.0})
+            if geometry and all(ref.get("kind") == "hole" for ref in geometry):
+                op["side"] = "inside"
+        else:
+            op.update(mode="line", step=0.0, angle=0, overscan=2.0)
     else:
         op.update(cycle="plain", peck=0.0, dwell=0.0, breakthrough=0.5, bottom="auto", depth=1.0)
     return op
@@ -2092,14 +2103,18 @@ def operation_key(job, op):
                  s.get("signature") or _snapshot_signature(s["frame"], s["loops"], s.get("points", ()))]
                 for s in job.get("sketches", ()) if s["name"] in names]
     machine = job.get("machine")
-    data = cutting_data(op, tool, job.get("material"), machine)
+    if op.get("kind") in LASER_KINDS:
+        import simplecad_cam_laser
+        data = simplecad_cam_laser.key_of(job, op, tool)
+    else:
+        data = cutting_data(op, tool, job.get("material"), machine)
     faces = [_value(other, "depth") if other.get("depth") is not None else None
              for other in _faces_before(job, op)] if op.get("top", "auto") in ("auto", "part") else []
     # (a chamfer and an engraving begin at the floor of the pocket they stand on: see simplecad_cam_cone._Start)
     more = []
     if op.get("kind") in ("chamfer", "engrave"):
         more += [[operation_key(job, other)] for other, _ in pockets_before(job, op)]
-    if op.get("kind") == "engrave":
+    if op.get("kind") in ("engrave", *LASER_KINDS):
         more.append([[s["name"], s.get("chain_signature")] for s in job.get("sketches", ()) if s["name"] in names])
     return _digest([PATH_VERSION, geometry_key(job), *more,
                     {k: v for k, v in op.items() if k not in ("uid", "name", "enabled", "moved", "confirmed") and
@@ -4145,6 +4160,9 @@ def generate(job, op, geometry, progress=None, cancelled=None):
 
     Raises Cancelled only; whatever cannot be made is a message, "error" when something is missing.
     progress(0 .. 1, text)."""
+    if op.get("kind") in LASER_KINDS:
+        import simplecad_cam_laser             # (it needs this module itself)
+        return simplecad_cam_laser.toolpath(job, op, geometry, progress, cancelled)
     log = _Log()
     tool = _job_tool(job, op.get("tool"))
     data = cutting_data(op, tool, job.get("material"), job.get("machine"))

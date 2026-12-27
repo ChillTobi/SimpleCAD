@@ -7,7 +7,7 @@ executable). It opens a separate window with its own 3-D view, in which the spin
 upright. There you
 * import a part of the open project (it keeps its source: "outdated" after a change, Update reads
   it again) or a STEP / STL / OBJ file,
-* set the stock, the side of the part that looks to the spindle and the work origin (G54 …),
+* set the stock, the side of the part that looks to the spindle, the work origin (G54 …) and the clamps,
 * add operations: Face, Profile (with holding tabs), Pocket (with islands), Drill, Chamfer (also to
   deburr) and Engrave (along lines, or letters as a V-carve), on faces, holes, edges and sketches,
 * cut and engrave sheets with a diode laser, on a machine of its own or beside the spindle,
@@ -18,7 +18,8 @@ upright. There you
 
 The toolpaths come from simplecad_cam_paths.py, those of cone tools from simplecad_cam_cone.py, G-code
 and checks from simplecad_cam_gcode.py, the stock at any time of the job from simplecad_cam_sim.py, the setup
-sheet from simplecad_cam_sheet.py, all of the laser from simplecad_cam_laser.py.
+sheet from simplecad_cam_sheet.py, all of the laser from simplecad_cam_laser.py, clamps and screws from
+simplecad_cam_clamps.py.
 Toolpaths are never saved: a job is calculated again after it was opened.
 
 Units: mm, mm/min, rpm, everywhere.
@@ -55,11 +56,12 @@ import simplecad_cam_gcode as gcode
 import simplecad_cam_import as importer
 import simplecad_cam_sheet as setup_sheet
 import simplecad_cam_laser as laser
+import simplecad_cam_clamps as clamps
 import simplecad_cam_sim as sim
 
 ADDON_TITLE = "CAM"
 ADDON_VERSION = "1.2"          # add-on release, shown in SimpleCAD's Help → About
-JOB_VERSION = 4                # 2: chamfers, engravings and cone tools, 3: G-code of another program, 4: laser; saved is
+JOB_VERSION = 5                # 2: chamfers, engravings and cone tools, 3: G-code of another program, 4: laser, 5: clamps; saved is
                                # the lowest version that knows what is in the job
 
 MATERIALS = ("Aluminium", "Steel", "Brass", "Hardwood", "Softwood", "Plywood", "MDF", "Acrylic",
@@ -567,7 +569,7 @@ TAB_FIELDS = {"count": (0, 0, 200), "width": (6.0, 0.1, 1000.0), "height": (1.5,
 def setup_new():
     return {"up": "+Z", "turn": 0, "stock": {"margin": list(DEFAULT_MARGIN)},
             "origin": {"x": "left", "y": "front", "z": "top", "point": [0.0, 0.0, 0.0], "wcs": "G54"},
-            "clearance": 10.0, "retract": 2.0}
+            "clearance": 10.0, "retract": 2.0, "clamps": []}
 
 
 def output_new():
@@ -614,6 +616,7 @@ def _setup_from_data(data):
                        "wcs": _choice(origin, "wcs", WORK_OFFSETS)}
     setup["clearance"] = _number(data, "clearance", 10.0, 0.1, 1000.0)
     setup["retract"] = _number(data, "retract", 2.0, 0.1, 1000.0)
+    setup["clamps"] = _unique([{"uid": new_uid(), **clamp} for clamp in clamps.read(data.get("clamps"))[0]])
     return setup
 
 
@@ -834,6 +837,9 @@ def job_from_data(data):
         notes.append("The job was saved by a newer version of the CAM add-on: check all settings.")
     job["material"] = _text(data.get("material"), job["material"])
     job["setup"] = _setup_from_data(data.get("setup"))
+    lost = clamps.read(data["setup"].get("clamps"))[1] if isinstance(data.get("setup"), dict) else 0
+    if lost:
+        notes.append(f"{lost} clamp(s) of the job could not be read: enter them again, the check does not know them.")
     beam = data.get("laser_machine")               # (under a name of its own: older versions would mill with it)
     if isinstance(beam, dict):
         job["machine"] = machine_settings(dict(beam, kind="laser"))
@@ -975,7 +981,7 @@ def job_to_data(job):
         any(op["kind"] in LASER_KINDS for op in job["operations"])
     if job["machine"]["kind"] == "laser":
         data["laser_machine"] = data.pop("machine")
-    data["version"] = 4 if beam else 3 if job.get("program") else \
+    data["version"] = 5 if job["setup"]["clamps"] else 4 if beam else 3 if job.get("program") else \
         2 if cones or any(op["kind"] in NEW_KINDS for op in job["operations"]) else 1
     return data
 
@@ -1690,8 +1696,9 @@ def calculate(job, results=None, geometry=None, geometry_key=None, stage="paths"
         names = {op["uid"]: op["name"] + ": " for op in operations}
         issues = []
         say = share(end + 5, 99, "Checking the program...")
-        for item in check_program(job, toolpaths, geometry, say, cancelled) if job.get("program") else \
-                gcode.check(job, toolpaths, geometry, say, cancelled, keys=keys):
+        found = check_program(job, toolpaths, geometry, say, cancelled) if job.get("program") else \
+            gcode.check(job, toolpaths, geometry, say, cancelled, keys=keys)
+        for item in gcode._sorted(found + clamps.check(job, toolpaths, geometry, between=not job.get("program"))):
             item = dict(issue("error", "", ""), **item)
             name = names.get(item["op"])
             if name and item["text"].startswith(name):      # the window puts the name in front itself
@@ -2180,6 +2187,7 @@ class CamView3D(cad.AssemblyView3D):
         self.pick_mode = None            # None | "faces" | "items" (corners, edges, centres)
         self.face_overlays = []          # [(entry, face index, rgb)]
         self.stock = None                # (low xyz, high xyz)
+        self.clamps = []                 # [(corners seen from above, (low z, high z), rgb)]
         self.work_origin = None          # point
         self.labels = []                 # [(point, text, rgb)]
         self.path_shown = None           # number of timeline pieces drawn (None = all)
@@ -2325,6 +2333,8 @@ class CamView3D(cad.AssemblyView3D):
             finally:
                 gl.glPopMatrix()                   # an exception must not leave the stack unbalanced
             gl.glEnable(gl.GL_LINE_SMOOTH)
+            for corners, heights, color in self.clamps:
+                self._draw_clamp(corners, *heights, color)
             if self.tool_marker is not None:
                 if self.tool_inside:
                     gl.glDepthFunc(gl.GL_GREATER); gl.glDepthMask(gl.GL_FALSE)
@@ -2382,6 +2392,35 @@ class CamView3D(cad.AssemblyView3D):
             gl.glVertex3f(*P[a]); gl.glVertex3f(*P[b])
         gl.glEnd()
         gl.glDepthMask(gl.GL_TRUE)
+
+    def _draw_clamp(self, corners, low, high, color):
+        ring, light = [*corners, corners[0]], np.array((0.45, -0.75))
+        gl.glEnable(gl.GL_POLYGON_OFFSET_FILL); gl.glPolygonOffset(1.0, 1.0)
+        gl.glEnable(gl.GL_CULL_FACE); gl.glCullFace(gl.GL_BACK)          # (else its back shines through)
+        gl.glColor4f(*color, 0.72)
+        gl.glBegin(gl.GL_POLYGON)
+        for x, y in corners:
+            gl.glVertex3f(x, y, high)
+        gl.glEnd()
+        gl.glBegin(gl.GL_QUADS)
+        for a, b in zip(ring, ring[1:]):
+            normal = np.array((b[1] - a[1], a[0] - b[0])) / max(math.hypot(*(np.asarray(b) - a)), 1e-9)
+            gl.glColor4f(*(value * (0.62 + 0.22 * float(normal @ light)) for value in color), 0.72)
+            for x, y, z in ((*a, low), (*b, low), (*b, high), (*a, high)):
+                gl.glVertex3f(x, y, z)
+        gl.glEnd()
+        gl.glDisable(gl.GL_CULL_FACE); gl.glDisable(gl.GL_POLYGON_OFFSET_FILL)
+        gl.glColor4f(*(0.45 * value for value in color), 1.0); gl.glLineWidth(1.5)
+        for z in (low, high):
+            gl.glBegin(gl.GL_LINE_LOOP)
+            for x, y in corners:
+                gl.glVertex3f(x, y, z)
+            gl.glEnd()
+        if len(corners) < 9:                       # (a round one has no edges upwards)
+            gl.glBegin(gl.GL_LINES)
+            for x, y in corners:
+                gl.glVertex3f(x, y, low); gl.glVertex3f(x, y, high)
+            gl.glEnd()
 
     def _draw_work_origin(self, origin):
         pixel = self._gizmo_pixel(origin)          # mm of one screen pixel there: constant size
@@ -2507,6 +2546,7 @@ class CamView3D(cad.AssemblyView3D):
         boxes = [layer["box"] for layer in self._layers.values()]
         if self.stock is not None:
             boxes.append(self.stock)
+        boxes += [((*np.min(corners, 0), heights[0]), (*np.max(corners, 0), heights[1])) for corners, heights, _ in self.clamps]
         real = self.state["objects"]
         try:
             self.state["objects"] = list(real) + [
@@ -2630,6 +2670,14 @@ def _drawn_icon(name):
                 painter.drawLine(x, 84, x, 94)
             painter.setPen(beam)
             painter.drawLine(64, 50, 64, 84)
+    elif name == "clamp":                          # a claw on the edge of a block, held by a screw
+        painter.setPen(light); painter.setBrush(fill)
+        painter.drawRect(QRectF(66, 74, 50, 36))
+        painter.drawRect(QRectF(12, 74, 22, 36))
+        painter.setPen(cyan); painter.setBrush(blue)
+        polygon((12, 50), (84, 50), (96, 62), (96, 74), (78, 74), (72, 66), (12, 66))
+        painter.setPen(light); painter.setBrush(fill)
+        painter.drawRect(QRectF(44, 18, 16, 92)); painter.drawRect(QRectF(36, 34, 32, 16))
     elif name == "sheet":                          # a page with a part on it and a list to tick off
         painter.setPen(light); painter.setBrush(fill)
         polygon((26, 12), (80, 12), (102, 34), (102, 116), (26, 116))
@@ -3370,7 +3418,7 @@ PART_COLOR = (0.46, 0.50, 0.57)          # the parts' own colours are mixed with
 OPERATION_ICONS = {"face": "face", "profile": "profile", "pocket": "machine.png", "drill": "drilling.png",
                    "chamfer": "chamfer", "engrave": "engrave", "lasercut": "laser_cut", "laserengrave": "laser_engrave"}
 # warnings that must not go by unread: they stand first in the question before the export
-READ_FIRST = ("solid", "moved", "neighbour", "tabs", "mirrored", "thin", "letters", "blocked", "through", "lower",
+READ_FIRST = ("clamp", "solid", "moved", "neighbour", "tabs", "mirrored", "thin", "letters", "blocked", "through", "lower",
               "outline", "beside", "air", "open", "source", "metal", "fumes", "clear", "flat", "order", "on", "focus", "offset")
 AUTO_PROGRAM_PIECES = 60000              # up to here the G-code follows the origin at once
 # the playback
@@ -3507,6 +3555,7 @@ class CamDialog(QDialog):
         self._op_times, self._time = {}, 0.0
         self._programs, self._programs_key = [], None
         self._issues, self._issues_key = None, None
+        self._hit_clamps = set()                # names of the clamps the check has found in the way
         self._timeline, self._timeline_key, self._shown = None, None, []
         self._shown_issues, self._line_maps, self._line_tables = [], {}, {}
         self._clock, self._clock_key, self._now = None, None, 0.0    # sim.Clock while something can be played
@@ -3547,12 +3596,14 @@ class CamDialog(QDialog):
                                shortcut=QKeySequence.Undo)
         self.act_redo = action("redo.png", "Redo", "Redo the last undone job change", self._redo,
                                shortcut="Ctrl+Y")
-        self.act_remove = action("delete_selected.png", "Remove", "Remove the selected part or operation",
+        self.act_remove = action("delete_selected.png", "Remove", "Remove the selected part, operation or clamp",
                                  self._remove_selected)
         self.act_stock = action("stock", "Stock", "Stock — size, material and the side that looks to the "
                                 "spindle", lambda: self._select("stock"))
         self.act_work_origin = action("point.png", "Work origin", "Work origin — where X, Y and Z are zero",
                                       lambda: self._select("origin"))
+        self.act_clamps = action("clamp", "Clamps", "Clamps — what holds the stock: the check looks whether a tool hits it",
+                                 lambda: self._select("clamps"))
         self.act_pick = action("select.png", "Pick faces / holes",
                                "Pick faces / holes — click them in the view, then add an operation; "
                                "with an operation selected they are added to it",
@@ -3619,7 +3670,7 @@ class CamDialog(QDialog):
             "QToolBar{spacing:2px;} QToolBar::separator{width:1px;margin:5px 0;background:#3b424d;}"))
         for act in (self.act_new, self.act_save, None, self.act_import, self.act_update, None,
                     self.act_undo, self.act_redo, self.act_remove, None, self.act_stock,
-                    self.act_work_origin, None, self.act_pick, *self._add_actions, None,
+                    self.act_work_origin, self.act_clamps, None, self.act_pick, *self._add_actions, None,
                     self.act_generate, self.act_check, self.act_cut, self.act_export, self.act_sheet, None, self.act_tools,
                     self.act_machine, None, *self._view_actions, self.act_origin, self.act_show_all):
             toolbar.addSeparator() if act is None else toolbar.addAction(act)
@@ -3672,7 +3723,7 @@ class CamDialog(QDialog):
         self.pages, self.forms = QStackedWidget(), {}
         self._page_index = {}
         for name, page in (("none", QWidget()), ("part", self._part_page()), ("stock", self._stock_page()),
-                           ("origin", self._origin_page()), ("machine", self._machine_page()), ("program", self._program_page()), (READ_KIND, self._run_page()),
+                           ("origin", self._origin_page()), ("clamps", self._clamps_page()), ("clamp", self._clamp_page()), ("machine", self._machine_page()), ("program", self._program_page()), (READ_KIND, self._run_page()),
                            *((kind, self._operation_page(kind)) for kind in OPERATION_KINDS)):
             self._page_index[name] = self.pages.addWidget(_scroll(page))
         left = QSplitter(Qt.Vertical)
@@ -3927,6 +3978,37 @@ class CamDialog(QDialog):
         self.lbl_clamps = form.wide(_hint(), "clamps")
         form.grid.setRowStretch(form.grid.rowCount(), 1)
         form.edited.connect(self._on_stock_edited)
+        return form
+
+    def _clamps_page(self):
+        form = self.forms["clamps"] = _Form()
+        form.section("Clamps and screws")
+        self.btn_add_clamp = _button("Add a clamp", lambda: self._add_clamp("box"), "A clamp at the next side of the stock")
+        self.btn_add_screw = _button("Add a screw", lambda: self._add_clamp("round"), "A screw in the next corner of the stock")
+        for button in (self.btn_add_clamp, self.btn_add_screw):
+            form.wide(button)
+        self.lbl_clamps_page = form.wide(_hint())
+        self.btn_raise = form.wide(_button("", self._raise_clearance, "The ways to and between the operations then run over all clamps"))
+        form.grid.setRowStretch(form.grid.rowCount(), 1)
+        return form
+
+    def _clamp_page(self):
+        form = self.forms["clamp"] = _Form()
+        form.section("Clamp")
+        form.line("name", "Name:", stretch=True)
+        form.choice("shape", "Seen from above:", (("Rectangle", "box"), ("Round", "round")))
+        low, high = clamps.LIMITS["x"]
+        form.x = form.number("x", "Left edge  X:", low, high, " mm", 1.0)
+        form.y = form.number("y", "Front edge  Y:", low, high, " mm", 1.0)
+        form.width = form.number("width", "Size in X:", *clamps.LIMITS["width"], " mm", 1.0)
+        form.number("depth", "Size in Y:", *clamps.LIMITS["depth"], " mm", 1.0, tip="From its front edge to its back edge")
+        form.number("height", "Above the stock:", *clamps.LIMITS["height"], " mm", 1.0,
+                    tip="Height of its highest point, bolt and nut included, above the top of the raw stock. Negative: it is lower "
+                        "than the stock")
+        self.lbl_clamp = form.wide(_hint())
+        self.btn_raise_too = form.wide(_button("", self._raise_clearance, "The ways to and between the operations then run over all clamps"))
+        form.grid.setRowStretch(form.grid.rowCount(), 1)
+        form.edited.connect(self._on_clamp_edited)
         return form
 
     def _program_page(self):
@@ -4457,7 +4539,14 @@ class CamDialog(QDialog):
             return int(self._selected[5:]) < len(self.job["components"])
         if self._selected.startswith("op:"):
             return self._operation() is not None
+        if self._selected.startswith("clamp:"):
+            return self._clamp() is not None
         return self._selected != "program" or bool(self.job.get("program"))
+
+    def _clamp(self, key=None):
+        """The clamp of a row of the explorer (the selected one), or None."""
+        key = self._selected if key is None else key
+        return next((clamp for clamp in self.job["setup"]["clamps"] if key == f"clamp:{clamp['uid']}"), None)
 
     def _operation(self):
         """The selected operation, or None."""
@@ -4504,6 +4593,12 @@ class CamDialog(QDialog):
     def _refresh_setup_view(self):
         box = job_stock_box(self.job)
         self.view.stock = box if self.act_show_stock.isChecked() else None
+        shown = [] if box is None else self.job["setup"]["clamps"]
+        self.view.clamps = [
+            (clamps.outline(clamp, *box), (solid[0][2], solid[1][2]),
+             (1.0, 0.36, 0.33) if clamp["name"] in self._hit_clamps else (0.45, 0.85, 1.0) if self._selected == f"clamp:{clamp['uid']}"
+             else (0.72, 0.62, 0.95))
+            for clamp in shown if clamp["enabled"] for solid in [clamps.solid(clamp, *box)]]
         origin = self._origin_point()
         self.view.work_origin = origin
         self.view.labels = [] if origin is None else \
@@ -4557,6 +4652,11 @@ class CamDialog(QDialog):
             add(self.tree, f"Stock{size}", "stock",
                 tip=f"{self.job['material']}{size}, {setup['up'].replace('-', '−')} looks to the spindle")
             add(self.tree, "Work origin   " + ("zero point of the file" if own_stock(self.job) else self._origin_text()), "origin")
+            held = setup["clamps"]
+            group = add(self.tree, "Clamps" if held else "Clamps  (none entered)", "clamps")
+            for clamp in held:
+                add(group, f"{clamp['name']}   {clamp['height']:+g} mm".replace("-", "−"), f"clamp:{clamp['uid']}", clamp["enabled"],
+                    None if clamp["enabled"] else "#858b95", f"{clamp['name']}: its top {clamp['height']:g} mm above the stock")
             add(self.tree, f"Machine   {self.job['machine']['name']}", "machine")
             group = add(self.tree, "Operations" if self.job["operations"] else "Operations  (none yet)",
                         "operations")
@@ -4612,6 +4712,9 @@ class CamDialog(QDialog):
             self._refresh_setup_view()
         elif key.startswith("op:"):
             job_operation(self.job, key[3:])["enabled"] = on
+        elif key.startswith("clamp:"):
+            self._clamp(key)["enabled"] = on
+            self._refresh_setup_view()
         self._changed()
         QTimer.singleShot(0, self._rebuild_tree)       # (not while the tree handles the click)
 
@@ -4627,6 +4730,8 @@ class CamDialog(QDialog):
             self._rebuild_tree()
         self._update_buttons()
         self._show_page()
+        if self.job["setup"]["clamps"]:
+            self._refresh_setup_view()             # (the selected clamp has a colour of its own)
         self.view.update()
 
     def _update_buttons(self):
@@ -4645,7 +4750,7 @@ class CamDialog(QDialog):
         self.btn_up.setEnabled(idle and place > 0)
         self.btn_down.setEnabled(idle and 0 <= place < len(order) - 1)
         self.btn_duplicate.setEnabled(idle and op is not None)
-        removable = idle and (op is not None or self._component() is not None)
+        removable = idle and (op is not None or self._component() is not None or self._clamp() is not None)
         self.btn_remove.setEnabled(removable)
         self.act_remove.setEnabled(removable)
 
@@ -4665,6 +4770,11 @@ class CamDialog(QDialog):
         elif self._component() is not None:
             menu.addAction("Update", self._update_selected)
             menu.addAction("Remove", self._remove_selected)
+        elif self._selected == "clamps" or self._clamp() is not None:
+            menu.addAction("Add a clamp", lambda: self._add_clamp("box"))
+            menu.addAction("Add a screw", lambda: self._add_clamp("round"))
+            if self._clamp() is not None:
+                menu.addAction("Remove", self._remove_selected)
         if menu.actions():
             menu.exec_(self.tree.viewport().mapToGlobal(pos))
 
@@ -4693,7 +4803,8 @@ class CamDialog(QDialog):
     def _show_page(self):
         op, component = self._operation(), self._component()
         name = op["kind"] if op is not None else "part" if component is not None else \
-            self._selected if self._selected in ("stock", "origin", "machine") or \
+            "clamp" if self._clamp() is not None else \
+            self._selected if self._selected in ("stock", "origin", "machine", "clamps") or \
             self._selected == "program" and self.job.get("program") else "none"
         focus, index = self.focusWidget(), self._page_index[name]
         if index != self.pages.currentIndex() and focus is not None and self.pages.isAncestorOf(focus):
@@ -4705,6 +4816,8 @@ class CamDialog(QDialog):
             self._show_stock()
         elif name == "origin":
             self._show_origin()
+        elif name in ("clamp", "clamps"):
+            self._show_clamps()
         elif name == "machine":
             self._show_machine()
         elif name == "program":
@@ -4777,11 +4890,84 @@ class CamDialog(QDialog):
             self.lbl_stock.setText(f"Stock {size[0]:.2f} × {size[1]:.2f} × {size[2]:.2f} mm, part "
                                    f"{part[0]:.2f} × {part[1]:.2f} × {part[2]:.2f} mm")
 
+    def _show_clamps(self):
+        job, clamp = self.job, self._clamp()
+        beam, read = job["machine"]["kind"] == "laser", bool(job.get("program"))
+        needed = None if beam or read else clamps.needed_clearance(job)
+        for button in (self.btn_raise, self.btn_raise_too):
+            button.setVisible(needed is not None)
+            if needed is not None:
+                button.setText(f"Set Clearance to {needed:g} mm")
+        high = "" if needed is None else (f" The ways to and between the operations run only {job['setup']['clearance']:g} mm above the stock "
+                                          "(Clearance): too low for the highest clamp.")
+        if clamp is None:
+            for button in (self.btn_add_clamp, self.btn_add_screw):
+                button.setEnabled(job_stock_box(job) is not None)
+            self.lbl_clamps_page.setText(
+                "Enter what holds the stock, then the check (F6) tells when " + ("the laser burns a clamp or its head comes near one." if beam else
+                "a tool or its holder hits a clamp, also in a rapid move.") + " What is not entered here, nobody knows." + high)
+            return
+        form = self.forms["clamp"]
+        form.load(clamp)
+        around = clamp["shape"] == "round"
+        for key, text, tip in (("x", "Middle  X:" if around else "Left edge  X:", "from the left edge of the stock to the right"),
+                               ("y", "Middle  Y:" if around else "Front edge  Y:", "from the front edge of the stock to the back"),
+                               ("width", "Diameter:" if around else "Size in X:", "")):
+            for index, widget in enumerate(form._rows[key]):
+                if not index:
+                    widget.setText(text)
+                widget.setToolTip(f"Measured {tip}. Negative: it begins beside the stock" if tip else "With head or washer" * around)
+        form.show_rows({"depth": not around})
+        self.lbl_clamp.setText("X and Y count from the left front corner of the stock, whatever the work origin is. Measure it on the machine: "
+                               "the check is only as good as these numbers." + high)
+
+    def _add_clamp(self, shape):
+        box = job_stock_box(self.job)
+        if self._worker is not None or box is None:
+            return
+        clamp = dict(clamps.new_clamp(self.job, box[1] - box[0], shape), uid=new_uid())
+        self.job["setup"]["clamps"].append(clamp)
+        self._selected = f"clamp:{clamp['uid']}"
+        self._after_clamp_change(f"Added {clamp['name']}: enter where it stands and how high it is")
+
+    def _on_clamp_edited(self, key, value):
+        clamp = self._clamp()
+        if clamp is None:
+            return
+        if key == "shape":
+            clamps.set_shape(clamp, value)
+        elif key == "name":
+            names = {other["name"] for other in self.job["setup"]["clamps"] if other is not clamp}
+            if value and value not in names:
+                clamp["name"] = value
+        else:
+            clamp[key] = value
+        self._after_clamp_change()
+
+    def _after_clamp_change(self, status=""):
+        self._refresh_setup_view()
+        self._changed()
+        self._rebuild_tree()
+        self._show_page()
+        if status:
+            self._set_status(status)
+
+    def _raise_clearance(self):
+        needed = clamps.needed_clearance(self.job)
+        if needed is not None and self._worker is None:
+            self.job["setup"]["clearance"] = needed
+            self._after_setup_change()
+            self._set_status(f"Clearance is {needed:g} mm now: Generate (F5) calculates the toolpaths again")
+
     def _clamp_text(self):
         setup = self.job["setup"]
+        if clamps.known(self.job):
+            return (f"The check looks whether a tool hits one of the {len(clamps.known(self.job))} clamps entered under Clamps. Others are "
+                    f"not known. Inside an operation rapid moves run only {min(setup['retract'], setup['clearance']):g} mm above the "
+                    "stock (Retract).")
         return (f"Clamps and screws are not known to the program. Inside an operation rapid moves run only "
                 f"{min(setup['retract'], setup['clearance']):g} mm above the stock (Retract): nothing higher than that "
-                "may stand where the tool passes, also between two holes or pockets.")
+                "may stand where the tool passes, also between two holes or pockets. Enter them under Clamps to have them checked.")
 
     @staticmethod
     def _keep_choice(form, key, value, known):
@@ -4826,6 +5012,7 @@ class CamDialog(QDialog):
             notes = [f"{lost} picked hole(s) now stand across the spindle: pick others"] * bool(lost) + \
                 [f"{', '.join(cuts)} cut{'s' * (len(cuts) == 1)} a sketch to {'its' if len(cuts) == 1 else 'their'} own "
                  f"depth, now from the side {setup['up']}: untick what does not belong to this side"] * bool(cuts)
+            notes += ["check the clamps, they have not moved with the part"] * bool(setup["clamps"])
             self._set_status(("   ".join(notes) if notes else f"{setup['up']} looks to the spindle now") +
                              self._shifted_note(shifted))
         elif key == "material":
@@ -4839,6 +5026,8 @@ class CamDialog(QDialog):
         if turned:
             self._rebuild_scene()
         self._after_setup_change()
+        if key.startswith("margin") and setup["clamps"]:
+            self._set_status("The stock has changed: check the places of the clamps, they count from its left front corner")
         if turned:
             self.view.fit_all()
 
@@ -5503,6 +5692,10 @@ class CamDialog(QDialog):
             self.job["components"] = [c for c in self.job["components"] if c is not component]
             self._selected, self._picked, shifted = "stock", [], self._mark_shifted(before)
             fit_clearance(self.job)
+        elif self._clamp() is not None:
+            clamp = self._clamp()
+            self.job["setup"]["clamps"] = [other for other in self.job["setup"]["clamps"] if other is not clamp]
+            self._selected, name = "clamps", clamp["name"]
         else:
             return
         self._refresh_all()
@@ -6235,6 +6428,10 @@ class CamDialog(QDialog):
         return (tuple(self._keys.get(op["uid"]) for op in enabled_operations(self.job)),
                 output_key(self.job, self._job_title()))
 
+    def _check_key(self):
+        """What the result of the check belongs to: the program and the clamps, which are not in it"""
+        return self._program_key(), json.dumps(self.job["setup"]["clamps"], sort_keys=True)
+
     def _refresh_results(self):
         """After a change: which toolpaths are outdated, and does the G-code still fit?"""
         self._pause()
@@ -6244,7 +6441,7 @@ class CamDialog(QDialog):
         self._refresh_operation_items()
         self._refresh_paths()
         self._show_programs(self._programs_fit())
-        if self._issues_key is not None and self._issues_key != self._program_key():
+        if self._issues_key is not None and self._issues_key != self._check_key():
             self._issues = self._issues_key = None
         self._refresh_messages()
 
@@ -6951,6 +7148,11 @@ class CamDialog(QDialog):
         if self.job.get("_notes") and not self._results:
             return                                 # still telling what could not be read
         self._shown_issues = self._all_issues()
+        texts = [item["text"] for item in self._shown_issues if item["code"] == "clamp" and item["severity"] == "error"]
+        hit = {clamp["name"] for clamp in clamps.known(self.job) if any(re.search(re.escape(clamp["name"]) + r"\b", text) for text in texts)}
+        if hit != self._hit_clamps:
+            self._hit_clamps = hit
+            self._refresh_setup_view()
         checked = self._issues is not None
         self._fill_messages("Checked: collisions, gouges, machine limits, G-code." if checked else
                             "Not checked yet — Check (F6). Export checks as well.")
@@ -7106,7 +7308,7 @@ class CamDialog(QDialog):
                                     if op["uid"] in self._results), result["output_key"])
         self._line_maps, self._line_tables = {}, {}
         if result["issues"] is not None:
-            self._issues, self._issues_key = result["issues"], self._programs_key
+            self._issues, self._issues_key = result["issues"], (self._programs_key, json.dumps(worker.state["setup"]["clamps"], sort_keys=True))
         self._refresh_results()
         self._show_page()
         errors = sum(item["severity"] == "error" for item in self._shown_issues)
@@ -7171,7 +7373,7 @@ class CamDialog(QDialog):
 
     def _issues_to_write(self):
         """(errors, warnings) of a job that was just checked, or None when that is not what the window shows now"""
-        if self._issues is None or self._issues_key != self._program_key() or \
+        if self._issues is None or self._issues_key != self._check_key() or \
                 self._programs_key != self._program_key() or not self._all_current():
             self._set_status("Not exported: the job is not up to date — export again")
             return None

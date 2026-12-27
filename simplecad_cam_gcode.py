@@ -2943,7 +2943,7 @@ def check(job, toolpaths, geometry, progress=None, cancelled=None, keys=None):
             cutting.append(path)
             out += _limits(path, machine, name, low[2])
     if beam is not None:
-        out += beam.order_problems(operations) + beam.machine_problems(machine)
+        out += beam.order_problems(operations, given) + beam.machine_problems(machine)
     if not usable:
         return _sorted(out)
     if not cutting and not burning:

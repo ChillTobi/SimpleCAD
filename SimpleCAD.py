@@ -988,6 +988,19 @@ def install_dark_title_bars(app):
         app.installEventFilter(app._dark_title_bar_filter)
 
 
+_KEPT_WINDOWS = {}
+
+
+def delete_on_close(window):
+    """Qt deletes a window without a parent when it is closed. It does so a little later, and until then nothing else may:
+    Python would collect the closed window at any moment, also while Qt hands an event to one of its widgets (the event
+    filters of the application are Python code), and SimpleCAD would crash. So it is kept here until it is gone."""
+    window.setAttribute(Qt.WA_DeleteOnClose)
+    key = id(window)
+    _KEPT_WINDOWS[key] = window
+    window.destroyed.connect(lambda _object=None: _KEPT_WINDOWS.pop(key, None))
+
+
 class _DecimalPointFilter(QObject):
     """Application-wide: a comma typed into a decimal number field (every QDoubleSpinBox, also
     the ones of input dialogs) becomes a dot - the numbers use the dot as decimal separator,
@@ -57284,7 +57297,7 @@ class MainWindow(QMainWindow):
         dialog = self._assembly_dialog
         if dialog is None:
             dialog = AssemblyDialog(self)
-            dialog.setAttribute(Qt.WA_DeleteOnClose)
+            delete_on_close(dialog)
             dialog.finished.connect(lambda _result=0, closed=dialog: self._assembly_closed(closed))
             self._assembly_dialog = dialog
             dialog.move(self.frameGeometry().topLeft() + QPoint(60, 60))

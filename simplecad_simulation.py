@@ -24837,7 +24837,7 @@ def open_window(window):
     dialog = getattr(window, "_thermal_dialog", None)
     if dialog is None:
         dialog = ThermalDialog(window)
-        dialog.setAttribute(Qt.WA_DeleteOnClose)
+        cad.delete_on_close(dialog)
         dialog.finished.connect(lambda _result=0, closed=dialog: _window_closed(window, closed))
         window._thermal_dialog = dialog
         dialog.move(window.frameGeometry().topLeft() + QPoint(80, 80))

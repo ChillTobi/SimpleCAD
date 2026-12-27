@@ -1680,13 +1680,13 @@ feed (mm/min)   = speed · flutes · fz</code></pre>
   <li><b>What is cut</b>: the outline of the part with all openings that go through, unless you pick a face or holes, or take a sketch. What lies inside is cut first. A part that is no plate with upright sides is cut as its outline seen from above, with a warning.</li>
   <li><b>Side</b>: the beam runs half its width <i>outside</i> or <i>inside</i> of the contour, so the part gets its size. <i>On the line</i> also takes open lines of a sketch.</li>
   <li><b>Power, speed, passes</b>: <i>automatic</i> takes careful starting values for this power, material and <b>thickness of the stock</b>. The fields show them. Every laser and every sheet of wood is different: cut a small square first. If it does not fall out, take less speed or one more pass; if the edge is black and wide, more speed.</li>
-  <li><b>Holding tabs</b>: short gaps in which the laser is off, so that the part does not fall out or tip up under the head. 0.5 to 1 mm is enough for thin wood. Openings get none.</li>
+  <li><b>Holding tabs</b>: short gaps in which the laser is off, so that the part does not fall out or tip up under the head. 0.5 to 1 mm is enough for thin wood. Openings, whose waste falls out, get none.</li>
   <li><b>Air assist</b> switches a pump on with <code>M8</code> and off with <code>M9</code>, when your controller has an output for it.</li>
 </ul>
 <h4 id="cam-laserengrave"><svg width="20" height="20" viewBox="0 0 128 128" style="vertical-align:middle" stroke-width="5" stroke-linejoin="round" stroke-linecap="round"><rect width="128" height="128" fill="#1b2230"/><path d="M44 10h40v24L72 48H56L44 34Z" fill="#2b3c55" stroke="#dfe6ee"/><path d="M12 84h104v26H12Z" fill="#2b3c55" stroke="#dfe6ee"/><path d="M24 84v10M34 84v10M44 84v10M54 84v10" stroke="#1cc6fb"/><path d="M64 50v34" stroke="#ff5a5a"/></svg> Laser engrave</h4>
 <ul>
   <li><b>Along the lines</b> follows every line and arc of a sketch once for each pass. <b>Fill the areas</b> burns closed contours and letters line by line; a sketch with nothing but text is set to it by itself.</li>
-  <li><b>Line distance</b> is as wide as the beam when it is <i>automatic</i>. More is faster and paler.</li>
+  <li><b>Line distance</b> is as wide as the beam when it is <i>automatic</i>. More is faster and paler: each line stays as strong as before, with bare material between them.</li>
   <li><b>Run-up</b>: the head goes on so far beyond each line with the laser off. Without it the ends of the lines get uneven, because the machine slows down there. These ways need room on the machine too.</li>
   <li><b>Power</b>: at high speed only a part of the full power is used; automatic chooses it. For darker letters take more power or less speed.</li>
   <li>Put engravings <b>before</b> the cut that sets the part free: it may move then. The check warns.</li>

@@ -81,10 +81,16 @@ def settings(op, tool, material, machine, thickness):
         real = watts*power/100.0
         passes = passes if passes > 0 else max(1, min(50, int(math.ceil(thickness/(deep*real) - 1e-6))))
         wanted = 60.0*real/(energy*max(thickness, 0.1)/passes)
+        if feed <= 0 and wanted < 0.9*SLOWEST:
+            notes.append(("warning", "weak", f"{passes} pass{'es' * (passes > 1)} of this laser will hardly go through {thickness:.3g} mm: "
+                          f"that would need {wanted:.0f} mm/min, which burns the edges. Take more passes."))
+        if feed <= 0 and _value(op, "power") <= 0 and wanted > limit:
+            power = max(5.0, power*limit/wanted)   # the machine is too slow for full power
+            wanted = min(wanted, limit)
     else:
         energy = (values or (0, 0, 1.0))[2]
         passes = max(passes, 1)
-        step = line_step(op, beam)
+        step = min(line_step(op, beam), beam)      # (lines far apart are burnt no deeper than close ones)
         wanted = 60.0*watts*(power if power > 0 else 100.0)/100.0/(energy*step)
         if power <= 0:                             # as fast as the machine likes it, and only so much power
             quick = feed if feed > 0 else min(limit, 3000.0)
@@ -129,6 +135,7 @@ class _Beam:
     def __init__(self, z, cancelled=None):
         self.z, self.cancelled = float(z), cancelled
         self.moves, self.depths, self.start, self.pos = [], [], None, None
+        self.loose = []                            # outlines of what is cut free, without a tab
 
     def check(self):
         if self.cancelled is not None and self.cancelled():
@@ -171,6 +178,7 @@ class _Outline:
     def __init__(self, path, of_part, label):
         self.path, self.of_part, self.label = path, of_part, label
         self.tabs = True                           # (what falls out of a hole is waste)
+        self.frees = path.closed                   # what lies inside is loose when it is cut
         pts = np.array([p for seg in path.segs for p in paths._sample(seg, 0.05)], float)
         self.pts = pts
         self.area = abs(paths._signed_area(pts)) if path.closed and len(pts) > 2 else 0.0
@@ -221,17 +229,30 @@ def _contours(job, op, g, log, half):
             if mark not in seen:                   # (picked twice)
                 seen.add(mark)
                 out.append(_Outline(path, kind != "sketch", label))
-                out[-1].tabs = not (own == "outside" and path.closed and paths._signed_area(out[-1].pts) < 0)
+                if kind == "hole" or own == "outside" and path.closed and paths._signed_area(out[-1].pts) < 0:
+                    out[-1].tabs = out[-1].frees = False
+                elif own == "inside" and kind != "sketch":
+                    out[-1].frees = False
+    if side == "on":                               # (such lines have no direction: every second one is an opening)
+        for one, level in zip(out, _levels(out)):
+            if level % 2 and one.path.closed:
+                one.tabs = one.frees = False
+    return out
+
+
+def _levels(outlines):
+    """in how many of the others each one lies"""
+    out = []
+    for one in outlines:
+        p = one.pts[0]
+        out.append(sum(1 for other in outlines if other is not one and other.area > max(one.area, 1e-9) and
+                       bool(cad._pt_in_poly((float(p[0]), float(p[1])), other.pts.tolist()))))
     return out
 
 
 def _in_order(outlines, start):
     """What lies inside of another one first: once the outer one is cut the piece can move. The nearest next."""
-    depth = []
-    for one in outlines:
-        p = one.pts[0]
-        depth.append(sum(1 for other in outlines if other is not one and other.area > max(one.area, 1e-9) and
-                         bool(cad._pt_in_poly((float(p[0]), float(p[1])), other.pts.tolist()))))
+    depth = _levels(outlines)
     here, out = start, []
     for level in sorted(set(depth), reverse=True):
         rest = [one for one, d in zip(outlines, depth) if d == level]
@@ -281,6 +302,8 @@ def generate_cut(job, op, g, tool, b, log, values, progress):
         if count and path.closed and one.tabs:
             places = paths._tab_places(path, count, width, 2*half)
             missing += not places
+        if one.frees and not places:
+            b.loose.append(one.pts[::max(1, len(one.pts)//400)].tolist())
         if path.closed:
             free = paths._start_points(path, places, 0.2)
             if places:                             # begin behind a tab: the cut has no other joint then
@@ -307,6 +330,10 @@ def generate_cut(job, op, g, tool, b, log, values, progress):
                 b.go(*way.point(begin + s0))
                 b.follow(way.cut(begin + s0, begin + s1), depth)
         progress((number + 1)/len(ordered))
+    points = _burnt_points(b)
+    beside = _beyond_stock(g, points)
+    if beside > half + INTO_PART:                  # (around a part as large as the stock the beam runs on its edge)
+        log.add("warning", "beside", f"The cut goes {beside:.1f} mm beyond the stock and burns what lies there.")
     if missing:
         log.add("warning", "tabs", f"{missing} contour(s) are too small for the holding tabs and are cut without.")
     if any(one.path.closed for one in ordered) and not count:
@@ -359,8 +386,8 @@ def generate_engrave(job, op, g, tool, b, log, values, progress):
         _along(job, g, b, log, values, progress, refs, depth)
     if not b.moves:
         return
-    points = np.array([m[1:3] for m, d in zip(b.moves, b.depths) if d < b.z - 1e-6], float)
-    beside = np.maximum(g.stock_low[:2] - points.min(0), points.max(0) - g.stock_high[:2]).max()
+    points = _burnt_points(b)
+    beside = _beyond_stock(g, points)
     if beside > 0.05:
         log.add("warning", "beside", f"The engraving goes {beside:.1f} mm beyond the stock and burns what lies there.")
     elif not g.silhouette().offset(half + INTO_PART, exact=False).contains(points).all():
@@ -369,6 +396,38 @@ def generate_engrave(job, op, g, tool, b, log, values, progress):
     if step > 1.0:
         log.add("warning", "focus", f"Some of the engraving lies {step:.1f} mm lower than the top of the part: the beam is not in "
                                     "its focus there and the lines get wide and pale.")
+
+
+def _burnt_points(b, most=40000):
+    """Points along everything that is burnt, close enough to find a hole of the part under a long line"""
+    a, moves = np.array(b.start[:2] if b.start else (0.0, 0.0), float), []
+    for move, depth in zip(b.moves, b.depths):
+        if depth < b.z - 1e-6:
+            moves.append((a[0], a[1], move[1], move[2], *(move[4:7] if move[0] == "arc" else (0.0, 0.0, -1))))
+        a = move[1:3]
+    if not moves:
+        return np.zeros((0, 2))
+    m = np.array(moves, float)
+    size = np.hypot(m[:, 2] - m[:, 0], m[:, 3] - m[:, 1])
+    arcs = m[:, 6] >= 0
+    r = np.hypot(m[:, 0] - m[:, 4], m[:, 1] - m[:, 5])
+    first = np.arctan2(m[:, 1] - m[:, 5], m[:, 0] - m[:, 4])
+    sweep = (np.arctan2(m[:, 3] - m[:, 5], m[:, 2] - m[:, 4]) - first) % (2*math.pi)
+    sweep = np.where(m[:, 6] > 0, sweep, sweep - 2*math.pi)
+    size[arcs] = (r*abs(sweep))[arcs]
+    n = np.maximum(1, np.ceil(size/max(0.25, float(size.sum())/most))).astype(int)
+    which = np.repeat(np.arange(len(m)), n)
+    t = (np.arange(len(which)) - np.repeat(np.cumsum(n) - n, n) + 1)/n[which]
+    out = m[which, :2] + (m[which, 2:4] - m[which, :2])*t[:, None]
+    curved = arcs[which]
+    angle = first[which] + sweep[which]*t
+    out[curved] = (m[which, 4:6] + r[which, None]*np.column_stack((np.cos(angle), np.sin(angle))))[curved]
+    return np.vstack((m[:, :2], out))
+
+
+def _beyond_stock(g, points):
+    """mm that points lie outside of the stock"""
+    return float(np.maximum(g.stock_low[:2] - points.min(0), points.max(0) - g.stock_high[:2]).max()) if len(points) else 0.0
 
 
 def _lowest_under(g, points):
@@ -495,12 +554,12 @@ def toolpath(job, op, geometry, progress=None, cancelled=None):
     out = {"op": op.get("uid"), "name": text, "kind": op.get("kind"),
            "tool": json.loads(json.dumps(tool, default=cad._json_default)) if tool else None, "speed": 0.0, "coolant": False,
            "feeds": {}, "start": (float(geometry.stock_low[0]), float(geometry.stock_low[1]), float(geometry.stock_high[2])),
-           "moves": [], "depths": [], "power": 0.0, "passes": 0, "air": bool(op.get("air")), "messages": log.items,
+           "moves": [], "depths": [], "loose": [], "power": 0.0, "passes": 0, "air": bool(op.get("air")), "messages": log.items,
            "key": paths.operation_key(job, op)}
     report = (lambda value: progress(min(1.0, max(0.0, float(value))), text)) if progress is not None else (lambda value: None)
     try:
         b, values = _generate(job, op, geometry, tool, log, report, cancelled)
-        out.update(moves=b.moves, depths=b.depths, start=b.start or out["start"], power=values["power"], passes=values["passes"],
+        out.update(moves=b.moves, depths=b.depths, loose=b.loose, start=b.start or out["start"], power=values["power"], passes=values["passes"],
                    feeds={"cut": values["feed"], "lead": values["feed"]})
         if not b.moves and not any(item[0] == "error" for item in log.items):
             log.add("error", "empty", "The operation burns nothing.")
@@ -523,8 +582,12 @@ def key_of(job, op, tool):
 
 # ── G-code ────────────────────────────────────────────────────────────────────
 def power_word(percent, machine):
-    """the S of a power: a part of the S that means full power, $30 of the machine"""
-    return max(1, int(round(percent/100.0*(_value(machine, "laser_s") or 1000.0))))
+    """the S of a power: a part of the S that means full power, $30 of the machine; with decimals when that is small"""
+    full = _value(machine, "laser_s") or 1000.0
+    power = percent/100.0*full
+    if full >= 200.0:
+        return max(1, int(round(power)))
+    return max(0.01, round(power, 2))
 
 
 def tool_text(tool):
@@ -543,10 +606,10 @@ class LaserPost(gcode.GrblPost):
         # (the program tells the place of the spindle: the beam is `offset` beside it)
         self.origin = [float(origin[0]) + self.offset[0], float(origin[1]) + self.offset[1], float(origin[2])]
         self.comments, self.max_feed = output.get("comments", True), machine.get("max_feed")
-        full, low, high = int(round(_value(machine, "laser_s") or 1000.0)), *(np.asarray(c, float) for c in box)
+        full, low, high = _value(machine, "laser_s") or 1000.0, *(np.asarray(c, float) for c in box)
         self._note("SimpleCAD, " + ", ".join(str(part) for part in (job.get("name") or "CAM job", date) if part))
         self._note("LASER " + gcode._heading(tool_text(toolpaths[0]["tool"])), True)
-        self._note(f"Laser mode has to be ON: GRBL settings 32=1 and 30={full}", True)
+        self._note(f"Laser mode has to be ON: GRBL settings 32=1 and 30={full:.7g}", True)
         self._note("Laser glasses on. Stay beside the machine: it can catch fire", True)
         self._note(f"Material {job.get('material', '')}, " + " x ".join(f"{c:.4g}" for c in high - low) + " mm")
         self._note(self._zero_text(job).split(", Z ")[0])
@@ -583,7 +646,7 @@ class LaserPost(gcode.GrblPost):
         if value == self.power:
             return ""
         self.power = value
-        return f" S{value}"
+        return f" S{value:.7g}"
 
     def _dark(self, point):
         """a rapid move, always with S0"""
@@ -649,6 +712,8 @@ def check_text(job, program, origin):
     done = gcode.interpret(program["text"])          # (the rules of GRBL)
     for number, text in done.errors[:3]:
         out.append(_problem("error", "program", f"Line {number}: {text}"))
+    if done.wcs != gcode._work_offset(job):
+        out.append(_problem("error", "program", f"The program uses {done.wcs or 'no work offset'} instead of {gcode._work_offset(job)}"))
     if done.ended is None:
         out.append(_problem("error", "program", "The program has no end"))
     try:
@@ -675,7 +740,7 @@ def check_text(job, program, origin):
         if spindle == 4 and power > 0 and (dark or not re.search("[XY]", line)):
             out.append(_problem("error", "laser", f"Line {number}: the laser is on " + ("in a rapid move" if dark else "without a move")))
             break
-        if power > full + 0.5:
+        if power > full + 0.01:
             out.append(_problem("error", "laser", f"Line {number}: S{power:g} is more than full power ({full:g})"))
             break
     if spindle != 5:
@@ -711,8 +776,8 @@ def _compare(program, read, origin, offset, full, machine):
         else:
             power = power_word(path["power"], machine) if burns[n] else 0
             feed = min(m.feed[n], limit) if limit > 0 else m.feed[n]
-            if abs(move[5] - power) > 0.5:
-                fault = f"has the power S{move[5]:g} instead of S{power}"
+            if abs(move[5] - power) > 0.004:
+                fault = f"has the power S{move[5]:g} instead of S{power:g}"
             elif move[0] and abs(move[4] - max(round(feed), 1)) > 0.6:
                 fault = f"has the speed {move[4]:g} instead of {feed:.0f} mm/min"
             elif bool(move[0]) == (m.kind[n] == gcode.RAPID):
@@ -762,16 +827,40 @@ def faults(path):
     return out
 
 
-def order_problems(operations):
-    """An engraving after a cut: the piece may have moved. operations: the enabled ones in their order"""
-    out, cut = [], None
+def order_problems(operations, toolpaths):
+    """Something that is done to a piece after it was cut free: it may have moved. operations: the enabled ones in their order"""
+    ways = {path.get("op"): path for path in toolpaths}
+    out, cuts = [], []
     for op in operations:
-        if op["kind"] == "lasercut" and op.get("side") != "inside" and not int(_value(op.get("tabs") or {}, "count")):
-            cut = cut or op
-        elif cut is not None and op["kind"] != "lasercut":
-            out.append(_problem("warning", "order", f"comes after {cut['name']}, which cuts the piece out: it may have moved by then. Put "
+        path = ways.get(op.get("uid"))
+        if path is None or not path.get("moves"):
+            continue
+        first = next((name for name, loose in cuts if not is_laser(op) or _works_in(path, loose)), None)
+        if first is not None:
+            out.append(_problem("warning", "order", f"comes after {first}, which cuts the piece out: it may have moved by then. Put "
                                 "this operation before the cut.", op.get("uid")))
+        if path.get("loose"):
+            cuts.append((op["name"], path["loose"]))
     return out
+
+
+def _works_in(path, outlines):
+    """Does a laser operation burn inside of one of these outlines (and not along it, as the same cut once more)?"""
+    points = np.array([m[1:3] for m in path["moves"] if m[0] != "rapid" and m[-1] == "cut"], float).reshape(-1, 2)
+    points = points[::max(1, len(points)//2000)]
+    for outline in outlines:
+        p = np.array(outline, float)
+        q = np.roll(p, -1, axis=0)
+        some = points[paths._inside(points, np.hstack((p, q)))]
+        if not len(some):
+            continue
+        length = np.maximum(((q - p)**2).sum(1), 1e-12)
+        for k in range(0, len(some), 256):
+            part = some[k:k + 256, None]
+            t = np.clip(((part - p)*(q - p)).sum(2)/length, 0.0, 1.0)
+            if (np.hypot(*np.moveaxis(part - p - t[..., None]*(q - p), 2, 0)).min(1) > 0.5).any():
+                return True
+    return False
 
 
 def machine_problems(machine):

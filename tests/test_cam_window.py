@@ -167,7 +167,7 @@ class LibraryCase(unittest.TestCase):
         self.addCleanup(cam.load_library)
         self.addCleanup(lambda: os.path.exists(cam.library_path()) and os.remove(cam.library_path()))
         self.assertEqual(cam.job_new()["machine"]["uid"], "router-300")
-        cam.remember_machine("router-800")
+        cam.remember("machine", "router-800")
         self.assertEqual(cam.job_new()["machine"]["uid"], "router-800")
         cam.load_library()                                             # the next start of the program
         self.assertEqual(cam.job_new()["machine"]["uid"], "router-800")
@@ -176,7 +176,7 @@ class LibraryCase(unittest.TestCase):
         # a library that cannot be read is not written over by that
         Path(cam.library_path()).write_text("{ broken", encoding="utf-8")
         cam.load_library()
-        cam.remember_machine("router-400")
+        cam.remember("machine", "router-400")
         self.assertEqual(Path(cam.library_path()).read_text(encoding="utf-8"), "{ broken")
 
     def test_file_round_trip_and_broken_file(self):
@@ -638,6 +638,7 @@ class WindowCase(unittest.TestCase):
         self.window._dirty = False
         self.window.close()
         self.app.processEvents()
+        self.app.sendPostedEvents(None, QEvent.DeferredDelete)     # (closed CAM windows; the main loop does it in the program)
 
     # -- helpers
     def import_plate(self):

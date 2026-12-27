@@ -108,13 +108,36 @@ class SettingsCase(unittest.TestCase):
         weak, strong = (self.values(watts=w, kind="laserengrave") for w in (5, 20))
         self.assertGreater(weak["power"], 3.5 * strong["power"])
         self.assertEqual(strong["feed"], 3000.0)
-        wide = self.values(kind="laserengrave", mode="fill", step=0.2)
-        self.assertAlmostEqual(wide["power"], 2 * self.values(kind="laserengrave", mode="fill")["power"], delta=0.2)
+        dense = self.values(kind="laserengrave", mode="fill", step=0.05)
+        self.assertAlmostEqual(dense["power"], self.values(kind="laserengrave", mode="fill")["power"] / 2, delta=0.2)
 
     def test_power_word(self):
         self.assertEqual(laser.power_word(50.0, {"laser_s": 255.0}), 128)
         self.assertEqual(laser.power_word(100.0, {"laser_s": 1000.0}), 1000)
         self.assertEqual(laser.power_word(0.01, {"laser_s": 255.0}), 1)
+
+    def test_lines_far_apart_are_burnt_no_deeper(self):
+        """the power of a line that is alone must stay that of an engraving, far from that of a cut"""
+        def energy(found):
+            return found["power"] / 100 * 10.0 / found["feed"] * 60
+        close = energy(self.values(kind="laserengrave", mode="fill"))
+        for step in (0.2, 0.5, 1.0, 3.0):
+            self.assertAlmostEqual(energy(self.values(kind="laserengrave", mode="fill", step=step)), close, delta=0.01)
+        self.assertLess(close, 0.2 * energy(self.values(thick=1.0)))
+
+    def test_a_slow_machine_takes_less_power(self):
+        slow = self.values(watts=20.0, material="Cardboard", thick=2.0, limit=1000.0)
+        self.assertEqual((slow["feed"], slow["notes"]), (1000.0, []))
+        fast = self.values(watts=20.0, material="Cardboard", thick=2.0)
+        self.assertAlmostEqual(slow["power"] / 1000.0, fast["power"] / fast["feed"], delta=0.001)
+
+    def test_a_weak_laser_says_that_it_will_not_go_through(self):
+        found = self.values(watts=5.0, material="MDF", thick=10.0, passes=1)
+        self.assertEqual([note[1] for note in found["notes"]], ["weak"])
+
+    def test_power_word_of_a_small_scale(self):
+        self.assertEqual([laser.power_word(p, {"laser_s": 1.0}) for p in (30.0, 100.0)], [0.3, 1.0])
+        self.assertEqual(laser.power_word(30.0, {"laser_s": 3.0}), 0.9)
 
 
 class CutCase(unittest.TestCase):
@@ -392,6 +415,68 @@ class ProgramCase(unittest.TestCase):
         job["operations"].reverse()
         self.assertEqual([item for item in checked(job)[0]["issues"] if item["code"] == "order"], [])
 
+    def codes(self, job):
+        result, errors, _ = checked(job)
+        self.assertEqual(errors, [])
+        return [issue["code"] for issue in result["issues"]]
+
+    def test_another_work_offset_is_found(self):
+        job = laser_job()
+        job["setup"]["origin"]["wcs"] = "G55"
+        add(job, "lasercut", geometry=OUTLINE, tool="laser-10")
+        result, errors, _ = checked(job)
+        self.assertEqual(errors, [])
+        program = result["programs"][0]
+        origin = gcode.stock_origin(job, *cam.job_stock_box(job))
+        bad = dict(program, text=program["text"].replace("G55", "G54"))
+        self.assertTrue(any("G54" in fault["text"] for fault in laser.check_text(job, bad, origin)[0]))
+
+    def test_small_scale_of_the_power(self):
+        job = laser_job(laser_machine(laser_s=1.0))
+        add(job, "lasercut", geometry=OUTLINE, tool="laser-10", power=30.0)
+        result, errors, _ = checked(job)
+        self.assertEqual(errors, [])
+        self.assertIn("S0.3 ", result["programs"][0]["text"])
+
+    def test_a_cut_beside_the_stock_is_named(self):
+        square = ((-30, -30), (-20, -30), (-20, -20), (-30, -20), (-30, -30))
+        job = laser_job(sketches=[("S", lines_sketch(square))])
+        add(job, "lasercut", geometry=[sketch_ref()], side="inside", tool="laser-10")
+        self.assertIn("beside", self.codes(job))
+        job = laser_job(margin=(0, 0, 0, 0, 0, 0))                 # (as large as the stock: that is no fault)
+        add(job, "lasercut", geometry=OUTLINE, tool="laser-10")
+        self.assertNotIn("beside", self.codes(job))
+
+    def test_a_line_over_a_hole_is_named(self):
+        job = laser_job(sketches=[("S", lines_sketch(((10, 25), (70, 25))))])
+        add(job, "laserengrave", geometry=[sketch_ref()], tool="laser-10")
+        self.assertIn("beside", self.codes(job))
+
+    def test_order_only_for_what_is_loose(self):
+        window = ((8, 8), (20, 8), (20, 20), (8, 20), (8, 8))
+        def codes(*cuts):
+            job = laser_job(sketches=[("S", lines_sketch(window)), ("L", lines_sketch(((5, 5), (75, 5))))])
+            for kind, values in cuts:
+                add(job, kind, tool="laser-10", **values)
+            return self.codes(job)
+        line = ("laserengrave", {"geometry": [sketch_ref("L")]})
+        self.assertIn("order", codes(("lasercut", {"geometry": OUTLINE}), line))
+        self.assertIn("order", codes(("lasercut", {"geometry": OUTLINE}), ("lasercut", {"geometry": [sketch_ref()], "side": "inside"})))
+        self.assertNotIn("order", codes(("lasercut", {"geometry": OUTLINE, "tabs": {"count": 3, "width": 0.5}}), line))
+        plain = laser_job(solid=m3.Manifold.cube([80, 50, 4]))     # the same cut once more
+        for _ in range(2):
+            add(plain, "lasercut", geometry=OUTLINE, tool="laser-10")
+        self.assertNotIn("order", self.codes(plain))
+        self.assertNotIn("order", codes(("lasercut", {"geometry": [sketch_ref("L")], "side": "on"}), line))      # an open line
+        self.assertNotIn("order", codes(("lasercut", {"geometry": [sketch_ref()], "side": "inside"}), line))      # beside it
+
+    def test_openings_get_no_tabs_on_the_line(self):
+        job = laser_job()
+        add(job, "lasercut", geometry=OUTLINE, side="on", tool="laser-10", tabs={"count": 3, "width": 1.0})
+        _result, errors, (path,) = checked(job)
+        self.assertEqual(errors, [])
+        self.assertEqual(sum(move[0] == "rapid" for move in path["moves"]), 3 * path["passes"])      # (none in the hole)
+
 
 class PlaybackCase(unittest.TestCase):
     def play(self, job):
@@ -460,6 +545,13 @@ class DataCase(unittest.TestCase):
         plain["machine"] = copy.deepcopy(cam.default_machines()[0])
         add(plain, "face", "flat-6")
         self.assertEqual(cam.job_to_data(plain)["version"], 1)
+
+    def test_older_versions_do_not_see_a_router_in_a_laser_machine(self):
+        job = laser_job()
+        data = json.loads(json.dumps(cam.job_to_data(job)))
+        self.assertNotIn("machine", data)
+        self.assertEqual(cam.job_from_data(data)["machine"], job["machine"])
+        self.assertIn("machine", cam.job_to_data(laser_job(router())))
 
     def test_library_of_before_gets_the_lasers_once(self):
         with tempfile.TemporaryDirectory() as folder:

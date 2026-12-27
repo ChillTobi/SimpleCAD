@@ -34,6 +34,7 @@ import re
 import sys
 import time
 import traceback
+from types import SimpleNamespace
 
 import numpy as np
 from OpenGL import GL as gl
@@ -833,7 +834,10 @@ def job_from_data(data):
         notes.append("The job was saved by a newer version of the CAM add-on: check all settings.")
     job["material"] = _text(data.get("material"), job["material"])
     job["setup"] = _setup_from_data(data.get("setup"))
-    if isinstance(data.get("machine"), dict):
+    beam = data.get("laser_machine")               # (under a name of its own: older versions would mill with it)
+    if isinstance(beam, dict):
+        job["machine"] = machine_settings(dict(beam, kind="laser"))
+    elif isinstance(data.get("machine"), dict):
         job["machine"] = machine_settings(data["machine"])
     def items(key):
         return data[key] if isinstance(data.get(key), (list, tuple)) else []
@@ -969,6 +973,8 @@ def job_to_data(job):
         data["cone_tools"] = cones
     beam = any(tool["kind"] == "laser" for tool in cones) or job["machine"]["kind"] == "laser" or \
         any(op["kind"] in LASER_KINDS for op in job["operations"])
+    if job["machine"]["kind"] == "laser":
+        data["laser_machine"] = data.pop("machine")
     data["version"] = 4 if beam else 3 if job.get("program") else \
         2 if cones or any(op["kind"] in NEW_KINDS for op in job["operations"]) else 1
     return data
@@ -1928,6 +1934,9 @@ def check_program(job, toolpaths, geometry, progress=None, cancelled=None):
                      "unit on the page of the file.")
         op, move = place.get(line, (None, None))
         out.append(issue(severity, code, text if line is None else f"Line {line} {text}", op, move))
+    if program.moves and not any(abs(move[2][2] - move[1][2]) > 1e-6 for move in program.moves):
+        out.append(issue("warning", "laser", "The file never moves in Z: it is probably for a laser. It is shown as if a tool milled at "
+                         "this height, so what the check says about the material and the spindle does not count."))
     if program.inches and program.named:
         out.append(issue("info", "inches", "The file is in inches. All that is shown here is converted to mm; the file itself is not "
                          "changed."))
@@ -2524,7 +2533,7 @@ def _combo_width(combo):
     combo.ensurePolished()
     policy = combo.sizeAdjustPolicy()
     combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
-    width = combo.sizeHint().width()
+    width = combo.sizeHint().width() + combo.fontMetrics().horizontalAdvance("0")      # (it leaves no space before the text)
     combo.setSizeAdjustPolicy(policy)
     return width
 
@@ -3815,6 +3824,7 @@ class CamDialog(QDialog):
         """The panel on the left is never narrower than what is in it, whatever the font and the style. It starts wide
         enough for the longest name of a tool or a machine too, if the view and the G-code leave that much room."""
         _fit_forms(self.forms.values())
+        self.cb_speed.setMinimumWidth(_combo_width(self.cb_speed))     # (only now it has its font and style)
         areas = [self.pages.widget(index) for index in range(self.pages.count())]
         for widget in self._job_panel.findChildren(QWidget):
             widget.ensurePolished()
@@ -3856,7 +3866,6 @@ class CamDialog(QDialog):
         for speed in SPEEDS:
             self.cb_speed.addItem(f"{speed}x", speed)
         self.cb_speed.setCurrentIndex(SPEEDS.index(20))
-        self.cb_speed.setMinimumWidth(_combo_width(self.cb_speed))
         self.cb_speed.activated.connect(lambda _index: self.view.setFocus())
         self.slider = TimeSlider(Qt.Horizontal)
         self.slider.setToolTip("Time of the job: click or drag to see the tool and the stock then; ← → go from move to "
@@ -4984,7 +4993,7 @@ class CamDialog(QDialog):
     def _tool_choices(self, kind):
         """The job's own tools of the right type, then those of the library it does not have. kind: also the
         whole operation (a V-carve does not take every tool of an engraving)."""
-        fits = (lambda tool: True) if (kind["kind"] if isinstance(kind, dict) else kind) == READ_KIND else \
+        fits = (lambda tool: tool["kind"] != "laser") if (kind["kind"] if isinstance(kind, dict) else kind) == READ_KIND else \
             (lambda tool: paths.tool_fits(kind, tool))
         own = [tool for tool in self.job["tools"] if fits(tool)]
         taken = {tool["uid"] for tool in self.job["tools"]}
@@ -5085,7 +5094,7 @@ class CamDialog(QDialog):
         words, notes = dict.fromkeys(("power", "feed", "passes", "step"), _AUTO), ""
         box = job_stock_box(self.job)
         if tool is not None and tool["kind"] == "laser" and box is not None:
-            thick = float(box[1][2] - box[0][2])
+            thick = self._sheet_thickness(op, box)
             known = self._results.get(op["uid"]) if self._operation_state(op)[0] == "ok" else None
             values = laser.settings(op, tool, self.job["material"], self.job["machine"], thick)
             power, feed, passes = (known["power"], known["feeds"]["cut"], known["passes"]) if known else \
@@ -5104,6 +5113,14 @@ class CamDialog(QDialog):
                 form.fields[key][1].lineEdit().setCursorPosition(0)
         self._notes_labels[op["kind"]].setText(notes)
         self._notes_labels[op["kind"]].setVisible(bool(notes))
+
+    def _sheet_thickness(self, op, box):
+        """What an operation finds of the stock: a Face before it has taken something off"""
+        part, top = job_part_box(self.job), float(box[1][2])
+        if part is not None and op.get("top", "auto") in ("part", "auto"):
+            sizes = SimpleNamespace(stock_high=box[1], high=part[1])
+            top = min([top] + [paths._face_bottom(face, sizes) for face in paths._faces_before(self.job, op)])
+        return top - float(box[0][2])
 
     def _show_operation_state(self, op):
         state, text = self._operation_state(op)
@@ -5248,7 +5265,11 @@ class CamDialog(QDialog):
         if job is None or not self._confirm_close():
             return
         self._window._cam_entry = None
-        job["machine"] = copy.deepcopy(self.job["machine"])
+        if self.job["machine"]["kind"] != "laser" or job["machine"]["kind"] == "laser":
+            job["machine"] = copy.deepcopy(self.job["machine"])
+        if job["machine"]["kind"] == "laser":      # (what other programs write is shown as milled)
+            job["machine"] = copy.deepcopy(next((machine for machine in LIBRARY["machines"] if machine["kind"] != "laser"),
+                                                default_machines()[0]))
         self.load_job(job)
         self._select("program")
         self._check_program()
@@ -5616,7 +5637,9 @@ class CamDialog(QDialog):
         self._changed()
         self._rebuild_tree()
         self._show_page()
-        if kind in ("engrave", "laserengrave") and not op["geometry"]:
+        if tool is None and kind in LASER_KINDS:
+            self._set_status(f"Added {op['name']} — there is no laser in the tool library: add one there and choose it under Tool")
+        elif kind in ("engrave", "laserengrave") and not op["geometry"]:
             self._set_status(f"Added {op['name']} — From a sketch: choose the sketch with the lines or the text")
         elif kind == "lasercut" and tool is not None and not LIBRARY.get("laser"):
             self._set_status(f"Added {op['name']} — is your laser the one under Tool? Power and speed come from it")
@@ -7335,7 +7358,7 @@ class CamDialog(QDialog):
             tools = [toolpath["tool"] for toolpath in program["toolpaths"]]
             tools = [tool_label(tool) for k, tool in enumerate(tools) if not k or tool["uid"] != tools[k - 1]["uid"]]
             lines.append(f"{index}.  {os.path.basename(name)}   {', then '.join(tools)}")
-        pauses = self.job["output"]["split"] == "pause" and len(tools) > 1
+        pauses = any(program["stops"] for program in mills)
         text = ("Written, to be run in this order:" if len(files) > 1 else "Written:") + "\n\n" + \
             "\n".join(lines) + "\n\n"
         zero, box, part = self._origin_point(), job_stock_box(self.job), job_part_box(self.job)
@@ -7346,8 +7369,9 @@ class CamDialog(QDialog):
                  f"Work origin: {self._origin_text()}.\n\n")
         if len(mills) > 1 or pauses:
             text += ((f"Before each {'milling ' * (len(mills) < len(files))}file: put in its tool and set Z zero again; X and Y zero "
-                      "stay. " if len(files) > 1 else
-                      "The program stops (M0) at every change of the tool; the comments before the stop name it. ") +
+                      "stay. " if len(mills) > 1 else "") +
+                     (f"{'A milling file' if len(files) > 1 else 'The program'} stops (M0) at every change of the tool; the comments before "
+                      "the stop name it. " if pauses else "") +
                      "Z zero is at the SAME height for EVERY tool as for the first one:\n"
                      f"• {gcode.zero_place(self.job)}\n\n")
         # somebody who touches the faced surface and calls it 0 cuts too deep by what was taken off
@@ -7366,19 +7390,20 @@ class CamDialog(QDialog):
             text += "Older files with the same name do not belong to this job any more:\n" + \
                 "\n".join(f"• {name}" for name in stale[:8]) + "\n\n"
         if len(mills) < len(files):
-            text += self._laser_text(bool(mills)) + "\n\n"
+            text += self._laser_text() + "\n\n"
         if not mills:
             return text + "First let it run with the laser unplugged or at its lowest power and watch where it goes."
         return text + self._clamp_text() + ("\n\nFirst make a dry run: set Z zero well above the stock, let the "
                                             "program run in the air and watch that nothing hits a clamp.")
 
-    def _laser_text(self, mills):
+    def _laser_text(self):
         machine = self.job["machine"]
         x, y = laser.offset_of(machine)
         return (f"The laser needs GRBL's laser mode: $32=1 and $30={machine['laser_s']:g}. " + (
             "Set $32=0 again before you mill, else the spindle stops in every rapid move. Before the laser file: spindle off, cutter out. "
-            if mills else "") + (f"X and Y zero are those of the spindle, the beam is {x:g} / {y:g} mm beside it. " if x or y else "") +
-                "Put the beam in focus on the top of the material by hand.\n\n"
+            if machine["kind"] != "laser" else "") + (f"X and Y zero are those of the spindle, the beam is {x:g} / {y:g} mm beside it. " if x or y else "") +
+                "Put the beam in focus on the top of the material by hand. The laser head stays at that height all the time: nothing higher "
+                "than the stock may stand on its way.\n\n"
                 "Laser glasses on, extraction on, and never leave it alone: it can start a fire. Never burn PVC or vinyl, the fumes are "
                 "poisonous. Power and speed are starting values: try them on a scrap piece first.")
 
@@ -7400,7 +7425,7 @@ def open_window(window):
     dialog = window._cam_dialog
     if dialog is None:
         dialog = CamDialog(window)
-        dialog.setAttribute(Qt.WA_DeleteOnClose)
+        cad.delete_on_close(dialog)
         dialog.finished.connect(lambda _result=0, closed=dialog: _window_closed(window, closed))
         window._cam_dialog = dialog
         dialog.move(window.frameGeometry().topLeft() + QPoint(80, 80))

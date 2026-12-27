@@ -8,6 +8,7 @@ Run from the repository folder:   python -m unittest tests.test_cam_project -v
 The tests drive the real MainWindow offscreen with the real add-on; what is tested here is
 SimpleCAD's side of the interface.
 """
+import gc
 import importlib.util
 import json
 import os
@@ -35,7 +36,8 @@ except ImportError:
     sys.modules["qt_modern_style"] = stub
 
 import SimpleCAD as cad  # noqa: E402
-from PyQt5.QtCore import QTimer  # noqa: E402
+from PyQt5 import sip  # noqa: E402
+from PyQt5.QtCore import QEvent, QTimer  # noqa: E402
 from PyQt5.QtWidgets import QApplication, QMenu, QMessageBox  # noqa: E402
 
 SAVE, DISCARD, CANCEL = QMessageBox.Save, QMessageBox.Discard, QMessageBox.Cancel
@@ -99,6 +101,7 @@ class CamProjectCase(unittest.TestCase):
         window._dirty = False
         window.close()
         self.app.processEvents()
+        self.app.sendPostedEvents(None, QEvent.DeferredDelete)     # (closed CAM windows; the main loop does it in the program)
 
     def write(self, data):
         with open(self.path, "w", encoding="utf-8") as file:
@@ -333,6 +336,17 @@ class SaveAndLoad(CamProjectCase):
                 self.window._save_to(self.path)
                 self.assertEqual(self.saved()[0]["cam"], damaged)
                 self.assertTrue(self.saved()[0]["uid"])
+
+    def test_a_closed_window_stays_until_qt_deletes_it(self):
+        """Python must not collect it before: Qt may still be handing events to its widgets."""
+        self.window._open_cam()
+        view, before = self.window._cam_dialog.view, len(cad._KEPT_WINDOWS)
+        self.window._drop_cam_job()
+        gc.collect()
+        self.assertFalse(sip.isdeleted(view))
+        self.app.sendPostedEvents(None, QEvent.DeferredDelete)
+        self.assertTrue(sip.isdeleted(view))
+        self.assertEqual(len(cad._KEPT_WINDOWS), before - 1)
 
     def test_two_entries_with_one_uid_are_told_apart(self):
         item = {"type": "cam", "name": "CAM 1", "parent": None, "uid": "same", "cam": None}

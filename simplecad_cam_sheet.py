@@ -512,7 +512,7 @@ def _tool_table(page, sheet):
                      " / ".join(map(str, speeds)) if len(speeds) < 5 else f"{min(speeds)} … {max(speeds)}", f"{row['feed']}", lowest, surface,
                      f"{length:g} mm" if length >= least else f"at least {least} mm" if length <= 0 else
                      (f"{length:g} mm; {least} to stay above the raw stock", True, ALERT), _minutes(row["seconds"])])
-    page.title("Tools, in this order" if not pauses else "Tools, in this order (one file, it stops for every tool)", 20)
+    page.title("Tools, in this order" if not pauses else "Tools, in this order (the milling file stops for every tool)", 20)
     page.table(["No.", "File", "Tool", "Operations", "rpm" if _milled(sheet) else "Power", "mm/min up to", "Deepest Z", "Top of the material at Z", "Stick-out",
                 "Time"], [7, 33, 37, 30, 11, 12, 13, 17, 15, 11], rows)
 
@@ -530,7 +530,7 @@ def _z_notes(sheet):
         return out
     out += [f"Z zero is at the SAME height for every tool: {gcode.zero_place(sheet['job'])}. X and Y zero stay."]
     if any(program["stops"] for program in sheet["programs"]):
-        out.append("One file for all tools: it stops (M0) for every change. GRBL does not let you jog during M0, so Z cannot be "
+        out.append("A milling file stops (M0) for every change of its tool. GRBL does not let you jog during M0, so Z cannot be "
                    "set again there: only for tools with stops at one length, or with a sender that can do it.")
     faced = [(number, round(row["surface"], 2)) for number, row in enumerate(sheet["rows"], 1) if row["faced"] and
              not row.get("laser")]
@@ -549,10 +549,14 @@ def _checks(sheet):
     stock, milled = geometry.stock_high - geometry.stock_low, _milled(sheet)
     beam = ["Laser glasses for its colour on, nobody else looks into the beam; cover the machine if it has none",
             "Extraction on, a fire extinguisher within reach. NEVER leave it alone while it burns",
-            "A honeycomb or something else that may burn under the sheet, nothing that throws the beam back",
-            "Material known: never PVC or vinyl, its fumes are poisonous and eat the machine"] if _burnt(sheet) else []
+            "Material known, NEVER PVC or vinyl (poisonous fumes). Below it a honeycomb, nothing that throws the beam back"] if _burnt(sheet) else []
     if beam and milled:
         beam.insert(0, "Before the laser file: spindle off, cutter out, laser in focus, power and speed tried on a scrap piece")
+    if beam and job["machine"].get("kind") != "laser" and not milled:
+        beam.insert(0, "Spindle off, cutter out")
+    if beam and milled:                            # (there is no clearance height for it: it stays in its focus)
+        beam.insert(1, "Before the laser file: no clamp or screw higher than the stock anywhere on the way of the laser head, which "
+                       "does not go up between the cuts")
     if not milled:
         return [f"Material measured: {stock[2]:.2f} mm thick. Another thickness needs another speed: correct it and export again. "
                 "Measured: ______ mm", "Material flat and held down, no clamp or screw in the way of the head",

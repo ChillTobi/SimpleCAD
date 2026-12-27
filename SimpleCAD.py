@@ -44260,6 +44260,9 @@ class MainWindow(ToolbarRows, QMainWindow):
             for key in ("toolbar_state", "drawing_layout"):    # main window / drawing editor
                 if isinstance(session.get(key), str):
                     settings["session"][key] = session[key]
+            hidden = session.get("hidden_toolbars")        # main window, switched off in the View menu
+            if isinstance(hidden, list):
+                settings["session"]["hidden_toolbars"] = [name for name in hidden if isinstance(name, str)]
             bars = session.get("window_toolbars")          # Assembly, Simulation and CAM window
             if isinstance(bars, dict):
                 settings["session"]["window_toolbars"] = {
@@ -44278,6 +44281,8 @@ class MainWindow(ToolbarRows, QMainWindow):
     def _save_settings(self):
         self._settings["session"]["toolbar_state"] = bytes(
             self.saveState(1).toHex()).decode("ascii")
+        # (the state above has them all hidden while sketching)
+        self._settings["session"]["hidden_toolbars"] = sorted(bar.objectName() for bar in self._tb_hidden)
         self._settings["system"].update({
             "schema_version": 1,
             "platform": sys_platform.system(),
@@ -44333,6 +44338,8 @@ class MainWindow(ToolbarRows, QMainWindow):
                     self._place_new_toolbars()
             except (UnicodeEncodeError, ValueError):
                 pass
+        hidden = self._settings["session"].get("hidden_toolbars", ())
+        self._tb_hidden = {bar for bar in self._tb_model_row if bar.objectName() in hidden}
         # The saved state also records which tool panels were open; a panel restored without its
         # command (e.g. Gear) would otherwise stay on screen through sketching and extrusion.
         for dock in self._command_docks():
@@ -44352,7 +44359,8 @@ class MainWindow(ToolbarRows, QMainWindow):
             before = bar
         self.insertToolBar(before, first)
 
-    def _on_toolbar_toggled(self, bar, shown):
+    def _on_toolbar_toggled(self, shown):
+        bar = next(bar for bar in self._tb_model_row if bar.toggleViewAction() is self.sender())
         (self._tb_hidden.discard if shown else self._tb_hidden.add)(bar)
 
     def _fitted_toolbars(self):
@@ -46193,7 +46201,7 @@ class MainWindow(ToolbarRows, QMainWindow):
         for toolbar in self._tb_model_row:
             toolbar_action = toolbar.toggleViewAction()
             toolbar_action.setIcon(standard_icon("SP_ToolBarHorizontalExtensionButton"))
-            toolbar_action.triggered.connect(lambda shown, bar=toolbar: self._on_toolbar_toggled(bar, shown))
+            toolbar_action.triggered.connect(self._on_toolbar_toggled)    # (a lambda here keeps the closed window in memory)
             m.addAction(toolbar_action)
         m=mb.addMenu("&Help")
         act(m, "&Documentation", self._open_documentation, icon=app_icon("documentation.png"),

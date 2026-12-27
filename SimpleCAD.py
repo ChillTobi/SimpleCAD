@@ -20989,7 +20989,51 @@ class ToolbarRows:
             self._tb_shared = None
 
 
-class ToolbarWorkspace(ToolbarRows, QMainWindow):
+class ToolbarInside(ToolbarRows, QMainWindow):
+    """Inside of a window with movable toolbars (._toolbars): what their dragging and the size of their buttons need."""
+    def _fitted_toolbars(self):
+        return self._toolbars
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._fit_toolbars()
+
+    def eventFilter(self, obj, e):
+        if isinstance(obj, QToolBar):
+            self._toolbar_event(obj, e)
+            if e.type() == QEvent.MouseButtonRelease and obj.isFloating():
+                place = e.globalPos()                    # (docked after Qt has ended the drag)
+                QTimer.singleShot(0, lambda: sip.isdeleted(self) or self._dock(obj, place))
+        return super().eventFilter(obj, e)
+
+    def _dock(self, toolbar, place):
+        """Dock a toolbar that was dropped at the top or bottom edge. (Qt itself wants the last 10 px of an edge
+        without other toolbars.)"""
+        point, reach = self.mapFromGlobal(place), ui_px(40)
+        if toolbar.isFloating() and 0 <= point.x() <= self.width():
+            for edge, area in ((0, Qt.TopToolBarArea), (self.height(), Qt.BottomToolBarArea)):
+                if abs(point.y() - edge) <= reach:
+                    self.addToolBar(area, toolbar)          # (at the end of the row, see _order_toolbar)
+                    toolbar.show()
+                    break
+
+
+class DrawingWorkspace(ToolbarInside):
+    """Inside of the Technical Drawing window; it makes its toolbars and panels itself"""
+    def __init__(self):
+        super().__init__()
+        self.setWindowFlags(Qt.Widget)
+        self._toolbars = []
+        self._watch_toolbars()
+
+    def watch(self, toolbars):
+        self._toolbars = list(toolbars)
+        for toolbar in self._toolbars:
+            toolbar.installEventFilter(self)
+            toolbar.topLevelChanged.connect(lambda _floating: self._tb_fit_timer.start())
+
+
+class ToolbarWorkspace(ToolbarInside):
     """Inside of a window with movable toolbars (one, or a list from left to right): they are dragged by their handle
     to another place in the row, to the top or the bottom edge, or off the window, as those of the main window. Their
     places are kept in .settings under `name`. Several toolbars need object names of their own."""
@@ -21023,35 +21067,9 @@ class ToolbarWorkspace(ToolbarRows, QMainWindow):
                     self.addToolBar(Qt.TopToolBarArea, toolbar)          # (its screen is gone)
                 toolbar.setVisible(not toolbar.isFloating())             # (a floating one appears with the window)
 
-    def _fitted_toolbars(self):
-        return self._toolbars
-
     def _layouts(self):
         return self._owner._settings["session"].setdefault("window_toolbars", {}) \
             if hasattr(self._owner, "_settings") else {}
-
-    def resizeEvent(self, e):
-        super().resizeEvent(e)
-        self._fit_toolbars()
-
-    def eventFilter(self, obj, e):
-        if isinstance(obj, QToolBar):
-            self._toolbar_event(obj, e)
-            if e.type() == QEvent.MouseButtonRelease and obj.isFloating():
-                place = e.globalPos()                    # (docked after Qt has ended the drag)
-                QTimer.singleShot(0, lambda: sip.isdeleted(self) or self._dock(obj, place))
-        return super().eventFilter(obj, e)
-
-    def _dock(self, toolbar, place):
-        """Dock a toolbar that was dropped at the top or bottom edge. (Qt itself wants the last 10 px of an edge
-        without other toolbars.)"""
-        point, reach = self.mapFromGlobal(place), ui_px(40)
-        if toolbar.isFloating() and 0 <= point.x() <= self.width():
-            for edge, area in ((0, Qt.TopToolBarArea), (self.height(), Qt.BottomToolBarArea)):
-                if abs(point.y() - edge) <= reach:
-                    self.addToolBar(area, toolbar)          # (at the end of the row, see _order_toolbar)
-                    toolbar.show()
-                    break
 
     def showEvent(self, e):
         super().showEvent(e)
@@ -37184,8 +37202,7 @@ class TechnicalDrawingDialog(QDialog):
         self.sp_snap.valueChanged.connect(lambda value: self.canvas.set_grid(snap_mm=value))
         self.act_snap.toggled.connect(self._on_snap_toggled)
 
-        workspace = self._workspace = QMainWindow()
-        workspace.setWindowFlags(Qt.Widget)
+        workspace = self._workspace = DrawingWorkspace()
         workspace.setDockOptions(QMainWindow.AnimatedDocks | QMainWindow.AllowTabbedDocks)
         workspace.setTabPosition(Qt.AllDockWidgetAreas, QTabWidget.North)
         # the sheet in the middle, the tabs of all sheets below it (drag a tab to reorder, double-
@@ -37230,10 +37247,10 @@ class TechnicalDrawingDialog(QDialog):
         centre_layout.addWidget(tab_strip)
         workspace.setCentralWidget(centre)
 
-        # toolbars: file / edit / view actions in the first row, drawing tools in the second,
+        # toolbars: file / edit / view actions in the first row, the tools, views, dimensions and grid in the second,
         # styled and spaced as the main window's first toolbar (both rows alike, so the buttons
         # line up), with the main window's gap strips between the rows and above the sheet.
-        # Both can be moved (top / bottom edge or floating); their place is saved in .settings.
+        # All can be moved (top / bottom edge or floating); their place is saved in .settings.
         def toolbar(title, name):
             bar = QToolBar(title, workspace)
             bar.setObjectName(name)
@@ -37272,9 +37289,12 @@ class TechnicalDrawingDialog(QDialog):
         toolbar_gap("tb_drawing_toolbar_gap", 10)
         self.tb_tools = toolbar("Drawing Tools", "tb_drawing_tools")
         basic = ("length", "radius", "diameter", "angle")
-        for act in [self.act_select, self.act_cut, None, *self.view_actions.values(), None,
-                    *(self.dimension_actions[kind] for kind in basic)]:
-            self.tb_tools.addSeparator() if act is None else self.tb_tools.addAction(act)
+        self.tb_place = toolbar("Place View", "tb_drawing_place")
+        self.tb_dimensions = toolbar("Dimension Tools", "tb_drawing_dimensions")
+        for bar, actions in ((self.tb_tools, (self.act_select, self.act_cut)), (self.tb_place, self.view_actions.values()),
+                             (self.tb_dimensions, [self.dimension_actions[kind] for kind in basic])):
+            for act in actions:
+                bar.addAction(act)
         # chamfer, arc length, baseline, chain, ordinate: one drop-down button
         more = QToolButton()
         more.setIcon(QIcon(os.path.join(icon_dir, "dimension.png")))
@@ -37285,14 +37305,16 @@ class TechnicalDrawingDialog(QDialog):
             if kind not in basic:
                 more_menu.addAction(act)
         more.setMenu(more_menu)
-        self.tb_tools.addWidget(more)
-        self.tb_tools.addSeparator()
-        self.tb_tools.addWidget(tool_group("", [grid_icon, QLabel("Grid"), self.sp_grid,
+        self.tb_dimensions.addWidget(more)
+        self.tb_grid = toolbar("Grid and Snap", "tb_drawing_grid")
+        self.tb_grid.addWidget(tool_group("", [grid_icon, QLabel("Grid"), self.sp_grid,
                                                 QLabel("Snap"), self.sp_snap], framed=False))
-        self.tb_tools.addAction(self.act_snap)
+        self.tb_grid.addAction(self.act_snap)
         toolbar_gap("tb_drawing_view_gap", 12)
-        for bar in (self.tb_file, self.tb_tools):        # icons as large as the buttons allow
+        self.tool_bars = (self.tb_file, self.tb_tools, self.tb_place, self.tb_dimensions, self.tb_grid)
+        for bar in self.tool_bars:                       # icons as large as the buttons allow
             enlarge_toolbar_icons(bar)
+        workspace.watch(self.tool_bars)
 
         # panels: docks like the main window's panels; tabbed together on the right, each one
         # can be moved to the left or right, closed and shown again (View menu / Panels button)
@@ -37316,7 +37338,7 @@ class TechnicalDrawingDialog(QDialog):
 
         # explorer-style check boxes, spin boxes that fit their numbers (before the panels take
         # their minimum width from the pages)
-        for page in (view_page, dimensions_page, sheet_page, self.tb_tools):
+        for page in (view_page, dimensions_page, sheet_page, self.tb_grid):
             _style_dialog_widgets(page)
         self.views_dock = panel("Views", "dock_drawing_views", view_page, "view_isometric.png")
         self.dimensions_dock = panel("Dimensions", "dock_drawing_dimensions", dimensions_page,
@@ -37346,7 +37368,7 @@ class TechnicalDrawingDialog(QDialog):
         for dock in self.panel_docks:
             view_menu.addAction(dock.toggleViewAction())
         view_menu.addSeparator()
-        for bar in (self.tb_file, self.tb_tools):
+        for bar in self.tool_bars:
             view_menu.addAction(bar.toggleViewAction())
         tools_menu = menu_bar.addMenu("&Tools")
         tools_menu.addAction(self.act_select)
@@ -37385,6 +37407,15 @@ class TechnicalDrawingDialog(QDialog):
         state = self._saved_workspace_state()        # toolbar / panel layout from .settings
         if state is not None:
             workspace.restoreState(state, self.WORKSPACE_STATE_VERSION)
+            if "tb_drawing_grid".encode("utf-16-be") not in bytes(state):    # saved while these four were one toolbar
+                before = self.tb_tools
+                if before.isFloating():
+                    workspace.addToolBar(Qt.TopToolBarArea, before)
+                for bar in (self.tb_grid, self.tb_dimensions, self.tb_place):
+                    workspace.insertToolBar(before, bar)
+                    bar.setVisible(True)
+                    before = bar
+                workspace.insertToolBar(before, self.tb_tools)
         self._sync_panels_action()
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)

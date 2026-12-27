@@ -1,8 +1,13 @@
 """Toolbars of all windows: they can be moved, keep their place, and show all their buttons in a narrow window."""
 import base64
+import gc
+import json
+import os
 import sys
+import tempfile
 import unittest
 import unittest.mock as mock
+import weakref
 import zlib
 from pathlib import Path
 
@@ -133,6 +138,61 @@ class MainWindowToolbars(ToolbarCase):
         elements.toggleViewAction().trigger()
         self.window._set_mode(cad.MODE_NORMAL)
         self.assertTrue(elements.isVisible())
+
+    def restarted(self, closed):
+        """a new main window with the settings another one has saved"""
+        with tempfile.TemporaryDirectory() as folder:
+            closed._settings_path = os.path.join(folder, ".settings")
+            self.assertTrue(cad.MainWindow._save_settings(closed))
+            closed.hide()
+            window = cad.MainWindow()
+            self.windows.append(window)
+            window._settings_path = closed._settings_path
+            window._settings = window._load_settings()
+        window._save_settings = lambda: None
+        window._restore_session_settings()
+        window._set_mode(cad.MODE_NORMAL)
+        window.show()
+        self.settle()
+        return window
+
+    def test_a_toolbar_switched_off_stays_off_after_a_restart(self):
+        rows = lambda window: [bar.isVisible() for bar in (window._tb_main, *window._tb_model_row)]
+        self.window.show()
+        for bar in (self.window._tb_main, self.window._tb_model_row[1], self.window._tb_model_row[3]):
+            bar.toggleViewAction().trigger()
+        self.window._set_mode(cad.MODE_SKETCH)              # (closed while sketching: then none of the row is shown)
+        again = self.restarted(self.window)
+        self.assertEqual(rows(again), [False, True, False, True, False])
+        self.assertFalse(again._tb_model_row[1].toggleViewAction().isChecked())
+        for mode in (cad.MODE_SKETCH, cad.MODE_NORMAL):
+            again._set_mode(mode)
+        self.assertEqual(rows(again), [False, True, False, True, False])
+        for bar in (again._tb_main, again._tb_model_row[1], again._tb_model_row[3]):
+            bar.toggleViewAction().trigger()
+        self.assertEqual(rows(self.restarted(again)), [True] * 5)
+
+    def test_damaged_settings(self):
+        for value in ("tb_elements", [1, None, ["x"], "unknown"], {"a": 1}):
+            with tempfile.TemporaryDirectory() as folder:
+                self.window._settings_path = os.path.join(folder, ".settings")
+                with open(self.window._settings_path, "w", encoding="utf-8") as f:
+                    json.dump({"session": {"hidden_toolbars": value}}, f)
+                self.window._settings = self.window._load_settings()
+            self.window._restore_session_settings()
+            self.assertEqual(self.window._tb_hidden, set())
+
+    def test_a_closed_window_is_freed(self):
+        window = cad.MainWindow()
+        kept = weakref.ref(window)
+        window._save_settings = lambda: True
+        window.close()
+        del window
+        for _ in range(2):
+            APP.sendPostedEvents(None, cad.QEvent.DeferredDelete)
+            APP.processEvents()                              # (timers of its start)
+            gc.collect()
+        self.assertIsNone(kept())
 
 
 def bars_of(window):

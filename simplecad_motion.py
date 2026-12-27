@@ -6,7 +6,7 @@ inertia of the parts, gravity and dampers).
 
 SimpleCAD shows the "Motion" button in the Assembly toolbar only while this file sits next to
 SimpleCAD.py (or is bundled into the executable). Motion is a mode of the Assembly window: the
-toolbar row swaps to the motion tools, the right panel gets a Motion tab (joints, couplings,
+assembly tools of the toolbar row give way to the motion tools, the right panel gets a Motion tab (joints, couplings,
 drivers, trace points, settings, results) and a time slider sits under the 3-D view.
 
   * Joints connect two parts and leave them some freedom: revolute (hinge), slider,
@@ -2557,35 +2557,23 @@ class MotionController(QObject):
         painter.end()
         return QIcon(pixmap)
 
-    @staticmethod
-    def _toolbar_item(toolbar, action):
-        """The toolbar item that shows `action` (its own, or the container of its button)."""
-        for item in toolbar.actions():
-            if item is action:
-                return item
-            widget = toolbar.widgetForAction(item)
-            if widget is not None and any(button.defaultAction() is action
-                                          for button in widget.findChildren(QToolButton)):
-                return item
-        return None
-
     def _tidy_separators(self):
-        """No doubled separators where a whole group of the toolbar is hidden."""
-        toolbar = self.dialog._toolbar
-        items = toolbar.actions()
-        previous_separator = True                  # (none at the start)
-        for index, item in enumerate(items):
-            if item.isSeparator():
-                later = any(not other.isSeparator() and other.isVisible() for other in items[index + 1:])
-                item.setVisible(not previous_separator and later)
-                if item.isVisible():
-                    previous_separator = True
-            elif item.isVisible():
-                previous_separator = False
+        """No doubled separators where a whole group of a toolbar is hidden."""
+        for toolbar in self.dialog._toolbars:
+            previous_separator = True                  # (none at the start)
+            items = toolbar.actions()
+            for index, item in enumerate(items):
+                if item.isSeparator():
+                    later = any(not other.isSeparator() and other.isVisible() for other in items[index + 1:])
+                    item.setVisible(not previous_separator and later)
+                    if item.isVisible():
+                        previous_separator = True
+                elif item.isVisible():
+                    previous_separator = False
 
     def _build(self):
         d = self.dialog
-        toolbar = d._toolbar
+        _main, toolbar, _views, extra = d._toolbars
         self.act_motion = QAction(self._icon("motion_general.png"), "Motion", d, checkable=True,
                                   toolTip="Motion — make the assembly move: joints, couplings and "
                                           "drivers, then play the motion (Assemble ⇄ Motion)")
@@ -2687,20 +2675,20 @@ class MotionController(QObject):
         self._motion_actions = (self.act_joint, self.act_coupling, self.act_driver, self.act_spring,
                                 self.act_trace, self.act_remove_item, self.act_compute, self.act_reset,
                                 self.act_apply, self.act_export_motion)
-        # Motion mode swaps the toolbar row: the motion tools stand where the assembly tools
-        # are (after Undo / Redo); the Motion switch comes last
-        before = self._toolbar_item(toolbar, d.act_measure)
+        # Motion mode swaps the toolbar "Assembly tools": the motion tools take their place; the
+        # Motion switch is in a toolbar of its own
+        before = toolbar.actions()[0]
         for act in (self.act_joint, self.act_coupling, self.act_driver, self.act_spring,
                     self.act_trace, self.act_remove_item, None, self.act_compute, self.act_reset, self.act_apply,
                     self.act_export_motion, None):
             if act is None:
-                toolbar.insertSeparator(before) if before is not None else toolbar.addSeparator()
+                toolbar.insertSeparator(before)
             else:
                 act.setVisible(False)
-                toolbar.insertAction(before, act) if before is not None else toolbar.addAction(act)
-        toolbar.addSeparator()
-        toolbar.addAction(self.act_motion)
-        cad.enlarge_toolbar_icons(toolbar)                # the same large buttons as the others
+                toolbar.insertAction(before, act)
+        extra.addAction(self.act_motion)
+        for bar in (toolbar, extra):
+            cad.enlarge_toolbar_icons(bar)                # the same large buttons as the others
         for button in toolbar.findChildren(QToolButton):
             if button.defaultAction() in (self.act_joint, self.act_coupling, self.act_spring,
                                           self.act_export_motion):

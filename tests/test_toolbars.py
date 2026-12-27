@@ -31,6 +31,20 @@ def hidden_buttons(toolbar):
             if not button.isVisible() or button.mapTo(toolbar, cad.QPoint(button.width(), 0)).x() > toolbar.width()]
 
 
+def drag(toolbar, x):
+    """drag a docked toolbar by its handle to this place in its row (px of the window)"""
+    window, at = toolbar.parentWidget(), cad.QPoint(6, toolbar.height() // 2)
+    to = window.mapToGlobal(cad.QPoint(x, toolbar.y() + at.y()))
+    for kind, place, button in ((cad.QEvent.MouseButtonPress, toolbar.mapToGlobal(at), Qt.LeftButton),
+                                (cad.QEvent.MouseButtonRelease, to, Qt.LeftButton)):
+        APP.sendEvent(toolbar, QMouseEvent(kind, cad.QPointF(toolbar.mapFromGlobal(place)), cad.QPointF(place), button,
+                                           Qt.NoButton, Qt.NoModifier))
+    window._tb_drag_end.stop()
+    window._on_toolbar_dropped()
+    for _ in range(10):
+        APP.processEvents()
+
+
 def drop(toolbar, place):
     """the end of a drag of a floating toolbar"""
     event = QMouseEvent(cad.QEvent.MouseButtonRelease, cad.QPointF(5, 5), cad.QPointF(place), Qt.LeftButton,
@@ -121,11 +135,60 @@ class MainWindowToolbars(ToolbarCase):
         self.assertTrue(elements.isVisible())
 
 
+def bars_of(window):
+    return window._workspace._toolbars
+
+
 class WindowToolbars(ToolbarCase):
+    def test_sections_of_the_assembly_window(self):
+        window = self.open("assembly")
+        main, tools, views, extra = bars_of(window)
+        self.assertEqual(self.names(main)[0], "New assembly")
+        self.assertEqual(self.names(tools)[:2], ["Align", "Measure"])
+        self.assertEqual((self.names(views)[0], self.names(views)[-1]), ("Isometric", "Show all"))
+        self.assertEqual(self.names(extra), ["Motion"])
+        for width in (1900, 1250, 1000):
+            window.resize(width, 800)
+            self.settle()
+            self.assertEqual(len({bar.y() for bar in bars_of(window)}), 1, width)       # one row, in their order
+            self.assertEqual([bar.x() for bar in bars_of(window)], sorted(bar.x() for bar in bars_of(window)))
+            self.assertEqual([hidden_buttons(bar) for bar in bars_of(window)], [[]] * 4, width)
+
+    def test_a_section_goes_where_it_is_dropped_in_its_row(self):
+        for bars, window in ((lambda: bars_of(assembly), "assembly"), (lambda: self.window._tb_model_row, "main")):
+            if window == "assembly":
+                assembly = self.open("assembly")
+            else:
+                self.window.resize(1300, 760)
+                self.window.show()
+                self.settle()
+            start = bars()
+            order = lambda: [start.index(bar) for bar in sorted(start, key=lambda bar: bar.x())]
+            spot = lambda index, part: int(start[index].x() + part * start[index].width())
+            for moved, over, part, wanted in ((2, 0, 0.1, [2, 0, 1, 3]), (2, 1, 0.9, [0, 1, 2, 3]), (0, 3, 0.9, [1, 2, 3, 0]),
+                                              (0, 0, 0.1, [1, 2, 3, 0]), (3, 2, 0.3, [1, 3, 2, 0]), (0, 1, 0.2, [0, 1, 3, 2])):
+                drag(start[moved], spot(over, part))
+                self.assertEqual(order(), wanted, (window, moved, over))
+                self.assertEqual(len({bar.y() for bar in start}), 1)
+                self.assertEqual([hidden_buttons(bar) for bar in start], [[]] * 4)
+
+    def test_one_section_is_moved(self):
+        window = self.open("assembly")
+        window._workspace.insertToolBar(bars_of(window)[0], bars_of(window)[2])          # View comes first
+        window._workspace.addToolBar(Qt.BottomToolBarArea, bars_of(window)[1])
+        self.settle()
+        window.hide()
+        self.assertEqual(len(self.saves), 1)
+        main, tools, views, extra = bars_of(self.open("assembly"))
+        self.assertTrue(views.x() < main.x() < extra.x())
+        self.assertGreater(tools.y(), main.y() + 100)
+        for bar in (main, tools, views, extra):
+            self.assertEqual(hidden_buttons(bar), [], bar.windowTitle())
+
     def test_the_place_is_kept(self):
         for kind in ("assembly", "simulation", "cam"):
             window = self.open(kind)
-            bar, space = window._toolbar, window._workspace
+            bar, space = bars_of(window)[0], window._workspace
             self.assertTrue(bar.isMovable() and bar.isFloatable(), kind)
             window.hide()
             self.assertEqual(self.saves, [], kind)                      # never moved: nothing to keep
@@ -135,19 +198,19 @@ class WindowToolbars(ToolbarCase):
             window.hide()
             self.assertEqual(len(self.saves), 1, kind)
             again = self.open(kind)
-            self.assertEqual(again._workspace.toolBarArea(again._toolbar), Qt.BottomToolBarArea, kind)
-            self.assertEqual(hidden_buttons(again._toolbar), [], kind)
+            self.assertEqual(again._workspace.toolBarArea(bars_of(again)[0]), Qt.BottomToolBarArea, kind)
+            self.assertEqual(hidden_buttons(bars_of(again)[0]), [], kind)
             self.saves.clear()
 
     def test_a_floating_toolbar_goes_with_its_window(self):
         window = self.open("cam")
-        bar, space = window._toolbar, window._workspace
+        bar, space = bars_of(window)[0], window._workspace
         bar.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint)          # (what Qt does when it is dragged off)
         bar.move(300, 300)
         bar.show()
         self.settle()
         self.assertTrue(bar.isFloating())
-        space._fit()
+        space._fit_toolbars()
         self.assertEqual(hidden_buttons(bar), [])
         window.hide()
         self.assertFalse(bar.isVisible())
@@ -164,10 +227,11 @@ class WindowToolbars(ToolbarCase):
         window.resize(1250, 800)
         self.settle()
         motion = next(action for action in window.findChildren(cad.QAction) if action.text() == "Motion")
-        for _ in range(2):
+        for tool in ("Joint", "Align"):
             motion.trigger()
             self.settle()
-            self.assertEqual(hidden_buttons(window._toolbar), [])
+            self.assertEqual([hidden_buttons(bar) for bar in bars_of(window)], [[]] * 4)
+            self.assertEqual(self.names(bars_of(window)[1])[0], tool)
 
     def test_settings_keep_only_texts(self):
         with mock.patch.object(cad.json, "load", return_value={"session": {"window_toolbars": {"cam": "00ff", "x": 3}}}), \

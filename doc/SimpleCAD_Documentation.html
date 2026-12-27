@@ -643,6 +643,7 @@ python build.py --platform linux --venv</code></pre>
 <h2><img src="../icons/assembly.png" alt="" width="28"> Assembly</h2>
 <p>The Assembly window has its own 3-D view, a component explorer and an <b>Alignments</b> panel.</p>
 <ul>
+  <li><b>Toolbars</b>: the main toolbar (files, import / export, undo), the assembly tools, the view and <b>Motion</b> are sections of their own. Each one can be <a href="#ui-toolbars">moved</a> by itself.</li>
   <li><b>Import</b>: STEP / STL / OBJ files (a SimpleCAD <code>.obj</code> project contributes each of its parent solids), a <b>PCB</b> (see below), or parts of the open project. Parts are snapshots. They cannot be edited here, only placed.</li>
   <li><b>Placing</b>: arrows move along X / Y / Z, and rings rotate (snapping every 15°, hold <kbd>Ctrl</kbd> for free rotation, <kbd>Shift</kbd> for whole mm). The XYZ fields work too.</li>
   <li><b>Align</b> <img src="../icons/assembly_align.png" alt="" width="18">: click a surface, corner, edge midpoint or hole rim on the part to move, then the same on another part (<kbd>Alt</kbd>+click on a surface = object centre). Two surfaces become parallel and coplanar, two points coincide. Alignments follow the target. <i>Apply</i> re-establishes them, and unticking releases them.</li>
@@ -666,7 +667,7 @@ python build.py --platform linux --venv</code></pre>
 
 <h3 id="motion">Motion (add-on)</h3>
 <div class="note">Optional: available when <code>simplecad_motion.py</code> is next to <code>SimpleCAD.py</code> (or bundled). It needs no extra packages; GIF export uses Pillow, MP4 export needs <code>ffmpeg</code> on the PATH.</div>
-<p>The <b>Motion</b> button <img src="../icons/gear.png" alt="" width="18"> at the end of the Assembly toolbar switches to Motion mode: the toolbar row shows the motion tools, the right panel gets a <b>Motion</b> tab and a time slider appears under the view. The assembled placement never changes by itself; <b>Reset</b> shows it again and <b>Apply position</b> takes over the shown frame on purpose (Undo takes it back). Motion studies are saved with the assembly, several per assembly (e.g. "open" and "close").</p>
+<p>The <b>Motion</b> button <img src="../icons/gear.png" alt="" width="18"> at the end of the Assembly toolbars switches to Motion mode: the motion tools take the place of the assembly tools, the right panel gets a <b>Motion</b> tab and a time slider appears under the view. The assembled placement never changes by itself; <b>Reset</b> shows it again and <b>Apply position</b> takes over the shown frame on purpose (Undo takes it back). Motion studies are saved with the assembly, several per assembly (e.g. "open" and "close").</p>
 <ol>
   <li><b>Joint ▾</b>: choose the kind, click a reference on the <i>base</i> part (it carries the joint), then on the <i>moving</i> part — both on the same hole or shaft. A hole rim or circular edge gives a point and an axis, a flat face its normal, a straight edge its direction, a corner a point. The joint is made in the assembled position, so nothing jumps. The first joint gets a driver automatically.<br>
   <b>Bearing</b> (turns in place) and <b>Guide</b> (slides in place) need only one click on the part: it is held in space, without a frame part. On a gear or rack made with the Gear tool any face will do — the axis comes from the gear.<br>

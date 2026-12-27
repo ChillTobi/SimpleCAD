@@ -20894,90 +20894,189 @@ def fit_toolbars(toolbars, room=None):
                 toolbar.resize(toolbar.sizeHint())
 
 
-class ToolbarWorkspace(QMainWindow):
-    """Inside of a window with one movable toolbar: it is dragged by its handle to the top or the bottom edge, or off
-    the window, as the sketch toolbars of the main window. Its place is kept in .settings under `name`. Its buttons
-    get smaller when the window is too narrow for all of them (see fit_toolbars)."""
+class ToolbarRows:
+    """Movable toolbars of a QMainWindow (listed first among its bases): the buttons of every row of docked toolbars
+    are as large as the window allows (see fit_toolbars), wherever the toolbars were dragged to."""
+    def _fitted_toolbars(self):
+        """The toolbars whose buttons may get smaller; others in their row keep their width."""
+        raise NotImplementedError
+
+    def _watch_toolbars(self):
+        self._tb_shared = None             # the row whose widths were set last, see _share_toolbar_row
+        self._tb_dragged = False
+        self._tb_drop = None               # (toolbar, {toolbars of its row before the drag: middle}, place on the screen)
+        self._tb_fit_timer, self._tb_drag_end = QTimer(self), QTimer(self)
+        for timer, wait, slot in ((self._tb_fit_timer, 0, self._fit_toolbars),
+                                  (self._tb_drag_end, 400, self._on_toolbar_dropped)):
+            timer.setSingleShot(True)      # (400 ms: Qt moves a dropped toolbar into its place for about 0.2 s)
+            timer.setInterval(wait)
+            timer.timeout.connect(slot)
+        for bar in self._fitted_toolbars():
+            bar.installEventFilter(self)
+
+    def _toolbar_event(self, bar, e):
+        """For the eventFilter of the window"""
+        if e.type() == QEvent.MouseButtonPress:
+            handle = bar.style().pixelMetric(QStyle.PM_ToolBarHandleExtent) + bar.style().pixelMetric(QStyle.PM_ToolBarItemMargin)
+            self._tb_dragged = True
+            self._tb_drop = (bar, self._row_of(bar), None) if e.x() <= handle + ui_px(4) else None
+            self._tb_drag_end.stop()
+        elif e.type() == QEvent.MouseButtonRelease:
+            if self._tb_drop is not None:
+                self._tb_drop = (*self._tb_drop[:2], e.globalPos())
+            self._tb_drag_end.start()
+        elif e.type() in (QEvent.LayoutRequest, QEvent.Move, QEvent.Resize, QEvent.Show, QEvent.Hide):
+            self._tb_fit_timer.start()
+
+    def _on_toolbar_dropped(self):
+        self._tb_dragged = False
+        (bar, before, place), self._tb_drop = self._tb_drop or (None, None, None), None
+        if place is not None and not bar.isFloating():
+            self._order_toolbar(bar, before, self.mapFromGlobal(place).x())
+        self._fit_toolbars()
+
+    def _row_of(self, bar):
+        """{toolbar: its middle} of the row a docked toolbar is in, from left to right"""
+        row = [other for other in self.findChildren(QToolBar) if other.isVisible() and not other.isFloating() and
+               self.toolBarArea(other) == self.toolBarArea(bar) and other.y() == bar.y()]
+        return {other: other.geometry().center().x() for other in sorted(row, key=lambda other: other.x())}
+
+    def _order_toolbar(self, bar, before, x):
+        """Put a docked toolbar where it was dropped in its row. (Qt itself only pushes the others along and makes them
+        shorter meanwhile: `before` tells where they were.)"""
+        now = self._row_of(bar)
+        row, middle = list(now), before if set(before) == set(now) else now
+        others = [other for other in row if other is not bar]
+        place = sum(middle[other] < x for other in others)
+        if place == row.index(bar):
+            return
+        # (a toolbar can only be inserted before another one: to get to the end, those behind it go before it)
+        for moved, following in [(bar, others[place])] if place < len(others) else \
+                [(other, bar) for other in others[row.index(bar):]]:
+            self.removeToolBar(moved)
+            self.insertToolBar(following, moved)
+            moved.show()
+
+    def _fit_toolbars(self):
+        """Every row of docked toolbars as large as the window allows."""
+        if self._tb_dragged:                                  # (its row is not known yet)
+            return
+        rows, own = {}, self._fitted_toolbars()
+        for bar in self.findChildren(QToolBar):
+            if bar.isVisible():
+                rows.setdefault(id(bar) if bar.isFloating() else (int(self.toolBarArea(bar)), bar.y()), []).append(bar)
+        for bars in rows.values():
+            fitted = [bar for bar in bars if bar in own]
+            others = sum(bar.width() for bar in bars if bar not in own)        # (sketch toolbars)
+            fit_toolbars(fitted, None if bars[0].isFloating() else self.width() - others)
+            if len(bars) > 1:
+                self._share_toolbar_row(sorted(bars, key=lambda bar: bar.x()))
+
+    def _share_toolbar_row(self, bars):
+        """Qt keeps the widths toolbars once had: one can stay too short for its buttons although the row has room.
+        Inserted again, each toolbar gets the width it needs."""
+        self.layout().activate()
+        wanted = [bar.sizeHint().width() for bar in bars]
+        if sum(wanted) <= self.width() and any(bar.width() < width for bar, width in zip(bars, wanted)) and \
+                self._tb_shared != (bars, wanted):
+            self._tb_shared = (bars, wanted)                 # (tried once, whatever comes of it)
+            for bar, following in reversed(list(zip(bars, bars[1:]))):
+                self.removeToolBar(bar)              # (inserted without this, it can land after `following`)
+                self.insertToolBar(following, bar)
+                bar.show()
+            self.layout().activate()
+        elif all(bar.width() >= width for bar, width in zip(bars, wanted)):
+            self._tb_shared = None
+
+
+class ToolbarWorkspace(ToolbarRows, QMainWindow):
+    """Inside of a window with movable toolbars (one, or a list from left to right): they are dragged by their handle
+    to another place in the row, to the top or the bottom edge, or off the window, as those of the main window. Their
+    places are kept in .settings under `name`. Several toolbars need object names of their own."""
     STATE_VERSION = 1
 
-    def __init__(self, parent, owner, name, toolbar, centre):
+    def __init__(self, parent, owner, name, toolbars, centre):
         super().__init__(parent)
         self.setWindowFlags(Qt.Widget)
-        self.setContextMenuPolicy(Qt.NoContextMenu)      # (Qt's menu could hide the toolbar for good)
-        self._owner, self._name, self._toolbar, self._fitting = owner, name, toolbar, False
-        toolbar.setObjectName(f"tb_{name}")
-        toolbar.setMovable(True)
-        toolbar.setFloatable(True)
-        toolbar.setAllowedAreas(Qt.TopToolBarArea | Qt.BottomToolBarArea)
-        self.addToolBar(Qt.TopToolBarArea, toolbar)
+        self.setContextMenuPolicy(Qt.NoContextMenu)      # (Qt's menu could hide a toolbar for good)
+        self._owner, self._name = owner, name
+        self._toolbars = [toolbars] if isinstance(toolbars, QToolBar) else list(toolbars)
+        for toolbar in self._toolbars:
+            if not toolbar.objectName():
+                toolbar.setObjectName(f"tb_{name}")
+            toolbar.setMovable(True)
+            toolbar.setFloatable(True)
+            toolbar.setAllowedAreas(Qt.TopToolBarArea | Qt.BottomToolBarArea)
+            self.addToolBar(Qt.TopToolBarArea, toolbar)
+            toolbar.topLevelChanged.connect(lambda _floating: self._tb_fit_timer.start())
+        self._watch_toolbars()
         self.setCentralWidget(centre)
-        toolbar.installEventFilter(self)
-        toolbar.topLevelChanged.connect(lambda _floating: self._fit())
         self._saved = self._layouts().get(name, "")
         if self._saved:
             try:
                 self.restoreState(QByteArray.fromHex(self._saved.encode("ascii")), self.STATE_VERSION)
             except (UnicodeEncodeError, ValueError):
                 pass
-            if toolbar.isFloating() and not any(screen.availableGeometry().intersects(toolbar.geometry())
-                                                for screen in QApplication.screens()):
-                self.addToolBar(Qt.TopToolBarArea, toolbar)          # (its screen is gone)
-            toolbar.setVisible(not toolbar.isFloating())             # (a floating one appears with the window)
+            for toolbar in self._toolbars:
+                if toolbar.isFloating() and not any(screen.availableGeometry().intersects(toolbar.geometry())
+                                                    for screen in QApplication.screens()):
+                    self.addToolBar(Qt.TopToolBarArea, toolbar)          # (its screen is gone)
+                toolbar.setVisible(not toolbar.isFloating())             # (a floating one appears with the window)
+
+    def _fitted_toolbars(self):
+        return self._toolbars
 
     def _layouts(self):
         return self._owner._settings["session"].setdefault("window_toolbars", {}) \
             if hasattr(self._owner, "_settings") else {}
 
-    def _fit(self):
-        if self._fitting:
-            return
-        self._fitting = True
-        try:
-            fit_toolbars([self._toolbar], None if self._toolbar.isFloating() else self.width())
-        finally:
-            self._fitting = False
-
     def resizeEvent(self, e):
         super().resizeEvent(e)
-        self._fit()
+        self._fit_toolbars()
 
     def eventFilter(self, obj, e):
-        if obj is self._toolbar and e.type() == QEvent.LayoutRequest:      # buttons were shown or hidden
-            self._fit()
-        elif obj is self._toolbar and e.type() == QEvent.MouseButtonRelease and obj.isFloating():
-            place = e.globalPos()
-            QTimer.singleShot(0, lambda: sip.isdeleted(self) or self._dock(place))           # (after Qt has ended the drag)
+        if isinstance(obj, QToolBar):
+            self._toolbar_event(obj, e)
+            if e.type() == QEvent.MouseButtonRelease and obj.isFloating():
+                place = e.globalPos()                    # (docked after Qt has ended the drag)
+                QTimer.singleShot(0, lambda: sip.isdeleted(self) or self._dock(obj, place))
         return super().eventFilter(obj, e)
 
-    def _dock(self, place):
+    def _dock(self, toolbar, place):
         """Dock a toolbar that was dropped at the top or bottom edge. (Qt itself wants the last 10 px of an edge
         without other toolbars.)"""
         point, reach = self.mapFromGlobal(place), ui_px(40)
-        if self._toolbar.isFloating() and 0 <= point.x() <= self.width():
+        if toolbar.isFloating() and 0 <= point.x() <= self.width():
             for edge, area in ((0, Qt.TopToolBarArea), (self.height(), Qt.BottomToolBarArea)):
                 if abs(point.y() - edge) <= reach:
-                    self.addToolBar(area, self._toolbar)
-                    self._toolbar.show()
+                    self.addToolBar(area, toolbar)          # (at the end of the row, see _order_toolbar)
+                    toolbar.show()
                     break
 
     def showEvent(self, e):
         super().showEvent(e)
         if not e.spontaneous():
-            self._toolbar.show()
+            for toolbar in self._toolbars:
+                toolbar.show()
 
     def hideEvent(self, e):
         super().hideEvent(e)
         if not e.spontaneous():
             self.save_layout()
-            if self._toolbar.isFloating():           # a window of its own: it would stay on the screen
-                self._toolbar.hide()
+            for toolbar in self._toolbars:
+                if toolbar.isFloating():           # a window of its own: it would stay on the screen
+                    toolbar.hide()
+
+    def _moved(self):
+        """Whether the toolbars are not in one row at the top, in their order"""
+        bars = self._toolbars
+        return any(bar.isFloating() or self.toolBarArea(bar) != Qt.TopToolBarArea or bar.y() != bars[0].y() for bar in bars) or \
+            [bar.x() for bar in bars] != sorted(bar.x() for bar in bars) or bars[0].x() > 2
 
     def save_layout(self):
-        """Keep the place of the toolbar; nothing is written while it has never been moved."""
-        bar = self._toolbar
-        moved = bar.isFloating() or self.toolBarArea(bar) != Qt.TopToolBarArea or bar.x() > 2
+        """Keep the places of the toolbars; nothing is written while none has ever been moved."""
         state = bytes(self.saveState(self.STATE_VERSION).toHex()).decode("ascii")
-        if state == self._saved or not (moved or self._saved) or sip.isdeleted(self._owner):
+        if state == self._saved or not (self._saved or self._moved()) or sip.isdeleted(self._owner):
             return
         self._saved = self._layouts()[self._name] = state
         if hasattr(self._owner, "_save_settings"):
@@ -41679,11 +41778,19 @@ class AssemblyDialog(QDialog):
             }
             return panel, state
 
-        toolbar = QToolBar("Assembly tools", self)
-        toolbar.setIconSize(QSize(ui_px(32), ui_px(32)))
-        toolbar.setToolButtonStyle(Qt.ToolButtonIconOnly)
-        toolbar.setStyleSheet("QToolButton:checked{background:#315f94;border:1px solid #548ac2;"
+        # sections that can be moved one by one, as in the main window
+        self._toolbars = []
+        for caption, name in (("Main toolbar", "main"), ("Assembly tools", "tools"), ("View", "views"),
+                              ("Additional tools", "extra")):
+            if name == "extra" and load_addon("simplecad_motion") is None:
+                continue                                 # (only its button is there)
+            bar = QToolBar(caption, self)
+            bar.setObjectName(f"tb_assembly_{name}")
+            bar.setIconSize(QSize(ui_px(32), ui_px(32)))
+            bar.setToolButtonStyle(Qt.ToolButtonIconOnly)
+            bar.setStyleSheet("QToolButton:checked{background:#315f94;border:1px solid #548ac2;"
                               "border-radius:3px;}")
+            self._toolbars.append(bar)
         self.act_new = action("new_file.png", "New assembly", "New — start an empty assembly",
                               self._new_file)
         self.act_open = action("open.png", "Open assembly", "Open an .asby assembly file",
@@ -41759,14 +41866,6 @@ class AssemblyDialog(QDialog):
         self.act_origin = origin_toggle_action(self, lambda: getattr(self, "view", None))
         self.act_show_all = action("show_all_objects.png", "Show all",
                                    "Show all components and fit them into the view", self._show_all)
-        # the same order as the Thermal window: file | import / export | undo / redo | tools
-        for act in (self.act_new, self.act_open, self.act_save, self.act_save_as, None,
-                    self.act_import, self.act_export, None, self.act_undo, self.act_redo, None,
-                    self.act_measure, self.act_remove, None,
-                    self.act_align, self.act_exploded, self.act_fit_together, self.act_section,
-                    self.act_fit_check, None,
-                    *self._view_actions, self.act_origin, self.act_show_all, None):
-            toolbar.addSeparator() if act is None else toolbar.addAction(act)
         self.act_update_selected = action(
             "update_selected.png", "Update selected",
             "Update Selected — re-read the source of the selected component.",
@@ -41775,8 +41874,14 @@ class AssemblyDialog(QDialog):
             "update_all.png", "Update all",
             "Update All — re-read the sources of all components.",
             lambda: self._update_components(list(self.assembly["components"])))
-        toolbar.addAction(self.act_update_selected)
-        toolbar.addAction(self.act_update_all)
+        for bar, acts in zip(self._toolbars, (
+                (self.act_new, self.act_open, self.act_save, self.act_save_as, None,
+                 self.act_import, self.act_export, None, self.act_undo, self.act_redo),
+                (self.act_align, self.act_measure, self.act_exploded, self.act_fit_together, self.act_section,
+                 self.act_fit_check, None, self.act_update_selected, self.act_update_all, self.act_remove),
+                (*self._view_actions, self.act_origin, self.act_show_all))):
+            for act in acts:
+                bar.addSeparator() if act is None else bar.addAction(act)
 
         # menu bar: the same actions as the toolbar (checked / enabled states stay in sync)
         menu_bar = QMenuBar(self)
@@ -42048,14 +42153,14 @@ class AssemblyDialog(QDialog):
 
         root = QVBoxLayout(self)
         self._root_layout = root
-        self._toolbar = toolbar
         self._tools_menu = tools_menu
         root.setMenuBar(menu_bar)
-        enlarge_toolbar_icons(toolbar)                   # icons as large as the buttons allow
-        for button in toolbar.findChildren(QToolButton):     # Import opens its source menu
+        for bar in self._toolbars:
+            enlarge_toolbar_icons(bar)                   # icons as large as the buttons allow
+        for button in self._toolbars[0].findChildren(QToolButton):     # Import opens its source menu
             if button.defaultAction() is self.act_import:
                 button.setPopupMode(QToolButton.InstantPopup)
-        self._workspace = ToolbarWorkspace(self, self._window, "assembly", toolbar, split)
+        self._workspace = ToolbarWorkspace(self, self._window, "assembly", self._toolbars, split)
         root.addWidget(self._workspace, 1)
         root.addLayout(bottom)
 
@@ -43963,7 +44068,7 @@ class AssemblyDialog(QDialog):
                          f"{main['name']} ({main_kind}) — added to the alignments")
 
 
-class MainWindow(QMainWindow):
+class MainWindow(ToolbarRows, QMainWindow):
     def __init__(self):
         super().__init__()
         install_decimal_point_keys(QApplication.instance())   # also when started from elsewhere
@@ -44250,50 +44355,12 @@ class MainWindow(QMainWindow):
     def _on_toolbar_toggled(self, bar, shown):
         (self._tb_hidden.discard if shown else self._tb_hidden.add)(bar)
 
-    def _on_toolbar_dropped(self):
-        self._tb_dragged = False
-        self._fit_toolbars()
-
-    def _fit_toolbars(self):
-        """Every row of docked toolbars as large as the window allows."""
-        if self._tb_dragged:                                  # (its row is not known yet)
-            return
-        rows, own = {}, (self._tb_main, *self._tb_model_row)
-        for bar in self.findChildren(QToolBar):
-            if bar.isVisible():
-                rows.setdefault(id(bar) if bar.isFloating() else (int(self.toolBarArea(bar)), bar.y()), []).append(bar)
-        for bars in rows.values():
-            fitted = [bar for bar in bars if bar in own]
-            others = sum(bar.width() for bar in bars if bar not in own)        # (sketch toolbars)
-            fit_toolbars(fitted, None if bars[0].isFloating() else self.width() - others)
-            if len(bars) > 1:
-                self._share_toolbar_row(sorted(bars, key=lambda bar: bar.x()))
-
-    def _share_toolbar_row(self, bars):
-        """Qt keeps the widths toolbars once had: one can stay too short for its buttons although the row has room.
-        Inserted again, each toolbar gets the width it needs."""
-        self.layout().activate()
-        wanted = [bar.sizeHint().width() for bar in bars]
-        if sum(wanted) <= self.width() and any(bar.width() < width for bar, width in zip(bars, wanted)) and \
-                self._tb_shared != (bars, wanted):
-            self._tb_shared = (bars, wanted)                 # (tried once, whatever comes of it)
-            for bar, following in reversed(list(zip(bars, bars[1:]))):
-                self.removeToolBar(bar)              # (inserted without this, it can land after `following`)
-                self.insertToolBar(following, bar)
-                bar.show()
-            self.layout().activate()
-        elif all(bar.width() >= width for bar, width in zip(bars, wanted)):
-            self._tb_shared = None
+    def _fitted_toolbars(self):
+        return (self._tb_main, *self._tb_model_row)
 
     def eventFilter(self, obj, e):
         if isinstance(obj, QToolBar):
-            if e.type() == QEvent.MouseButtonPress:
-                self._tb_dragged = True
-                self._tb_drag_end.stop()
-            elif e.type() == QEvent.MouseButtonRelease:
-                self._tb_drag_end.start()
-            elif e.type() in (QEvent.LayoutRequest, QEvent.Move, QEvent.Resize, QEvent.Show, QEvent.Hide):
-                self._tb_fit_timer.start()
+            self._toolbar_event(obj, e)
         return super().eventFilter(obj, e)
 
     def _command_docks(self):
@@ -44436,8 +44503,6 @@ class MainWindow(QMainWindow):
         toolbar_gap.setStyleSheet("QToolBar#tb_toolbar_gap{background:#202329;border:0;padding:0;}")
         self.addToolBar(toolbar_gap)
         self.addToolBarBreak()
-        self._tb_shared = None             # the row whose widths were set last, see _share_toolbar_row
-        self._tb_dragged = False
         self._tb_hidden = set()            # of them, those switched off in the View menu
         self._tb_model_row = []            # hidden while sketching: the sketch toolbars take their place
         for caption, name in (("Modelling tools", "tb_model"), ("Machine elements", "tb_elements"),
@@ -44454,16 +44519,7 @@ class MainWindow(QMainWindow):
             self.addToolBar(bar)
             self._tb_model_row.append(bar)
         tb_model, tb_elements, tb_views, tb_tools = self._tb_model_row
-        self._tb_fit_timer = QTimer(self)
-        self._tb_fit_timer.setSingleShot(True)
-        self._tb_fit_timer.setInterval(0)
-        self._tb_fit_timer.timeout.connect(self._fit_toolbars)
-        self._tb_drag_end = QTimer(self)
-        self._tb_drag_end.setSingleShot(True)
-        self._tb_drag_end.setInterval(400)            # (Qt moves a dropped toolbar into its place for about 0.2 s)
-        self._tb_drag_end.timeout.connect(self._on_toolbar_dropped)
-        for bar in (tb, *self._tb_model_row):
-            bar.installEventFilter(self)
+        self._watch_toolbars()
         self.act_new_sketch=QAction(QIcon(os.path.join(icon_dir, "sketch.png")), "New Sketch", self,
                                     triggered=self._start_sketch,
                                     toolTip="New Sketch — start a sketch on a plane or solid face")

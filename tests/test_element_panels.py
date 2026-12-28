@@ -1172,6 +1172,45 @@ class EditFastener(Case):
         self.assertAlmostEqual(screw["position"][2], 15.6, 3)
         self.assertAlmostEqual(nut["position"][2], -21.6, 3)
 
+    def test_one_plate_turned_over(self):
+        """the joint stays as it is, whichever plate has the hole that was clicked"""
+        for clicked in range(3):
+            with self.subTest(clicked):
+                self.put([])
+                plates = [self.add_block(name, (60, 40, 10), -5, 6.6) for name in ("Low", "Middle", "Top")]
+                for index, plate in enumerate(plates):
+                    self.move(plate, 10.0 * index)
+                _body, parts = self.place(True, True, body=plates[clicked])
+                before = self.places(parts)
+                self.window._edit_element(parts[0]); self.move(plates[clicked], turn=180.0); self.apply_now()
+                np.testing.assert_allclose([p for p, _turn in self.places(parts)], [p for p, _turn in before], atol=1e-6)
+
+    def test_tube_made_higher(self):
+        """the nut goes to its outer face, not into the tube"""
+        m3 = fasteners.manifold3d
+
+        def tube(low, high):
+            solid = m3.Manifold.cube([40, 80, high - low]).translate([-20, -40, low])
+            solid -= m3.Manifold.cube([34, 90, high - low - 6]).translate([-17, -45, low + 3])
+            solid -= m3.Manifold.cylinder(high - low + 2, 3.3, 3.3, 48).translate([0, 0, low - 1])
+            mesh = solid.to_mesh()
+            V = np.asarray(mesh.vert_properties, float)[:, :3].tolist()
+            T = [tuple(int(i) for i in t) for t in np.asarray(mesh.tri_verts)]
+            return dict(solid=(V, T), triangles=T, mesh_vertices=V, faces=fasteners.sim.segment_faces(V, T))
+        for washer in (False, True):
+            with self.subTest(washer=washer):
+                self.put([])
+                body = self.add_block("Plate", (60, 40, 8), 40, 6.6)
+                part = self.add_block("Tube", (40, 80, 40), 0, 6.6)
+                part.update(tube(0, 40)); self.keep_faces(part); self.window._cache_normals(part)
+                _body, parts = self.place(washer, True, True, body=body)
+                nut = next(o for o in parts if o["fastener"]["kind"] == "nut")
+                self.assertAlmostEqual(nut["position"][2], -1.6 * washer, 4)
+                part.update(tube(-5, 40)); self.keep_faces(part); self.window._cache_normals(part)
+                self.window._mark_dirty()
+                self.window._edit_element(parts[0]); self.apply_now()
+                self.assertAlmostEqual(nut["position"][2], -5.0 - 1.6 * washer, 4)
+
     def test_nut_on_a_narrow_sleeve(self):
         """narrower than the washer: it still carries the nut"""
         body = self.add_block("Plate", (60, 40, 10), 0, 6.6)

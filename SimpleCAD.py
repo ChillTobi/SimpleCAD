@@ -35924,11 +35924,12 @@ def _spans_along(V, T, base, up, u, v, points):
     return lines
 
 
-def fastener_nut_rests(solids, under, up, radii, reach):
+def fastener_nut_rests(solids, under, up, radii, reach, end=None):
     """Where a nut (or its washer) that stood at the point `under` comes to rest on the `solids`
     [(solid entry, shown)]: there, if a part still has its face there; at the end of what was put in
-    front of it; else at the next face towards the head, less than `reach` away. `radii`: of the
-    hole, of the circle the nut bears on and of its outer edge. A hidden solid counts, unless it is
+    front of it; else at the point `end` of the parts stacked on the hole when that is further out
+    now (a tube that became higher), else at the next face towards the head, less than `reach` away.
+    `radii`: of the hole, of the circle the nut bears on and of its outer edge. A hidden solid counts, unless it is
     in the same place as one that is shown (an older version of it). Gives (the point, the solid it
     rests on), or (None, None) when there is no face."""
     up = np.asarray(up, float)
@@ -35979,7 +35980,8 @@ def fastener_nut_rests(solids, under, up, radii, reach):
             here = next((low for low, _high in outer if abs(low - height) < 0.05), None)
             slope = None if here is None else next((low - here for low, _high in inner if low > here), None)
             if slope is not None and 0.3 < slope / (circles[-1] - circles[-2]) < 3.0:
-                starts += [low for low, _high in rim if 0.0 < here - low < 4.0 * (edge - bears)][-1:]
+                cone = 1.3 * slope / (circles[-1] - circles[-2]) * (edge - bears) + 0.05
+                starts += [low for low, _high in rim if 0.0 < here - low < cone][-1:]    # (else a wall beside it)
         return sorted(starts)[2] if len(starts) >= 3 else height
 
     def result(height):
@@ -36000,6 +36002,10 @@ def fastener_nut_rests(solids, under, up, radii, reach):
             if sum(any(height - 0.6 < high < height - 0.01 for _low, high in line) for line in lines) < 3:
                 return result(height)
         return None, None
+    out = 0.0 if end is None else float((np.asarray(end, float) - under) @ up)
+    outer = next((height for height in faces if out < -0.04 and abs(height - out) < 0.1), None)
+    if outer is not None:
+        return result(outer)
     return next((result(height) for height in faces if 0.0 < height < reach), (None, None))
 
 
@@ -48470,16 +48476,49 @@ class MainWindow(ToolbarRows, QMainWindow):
             if best is not None:
                 return dict(edit, data=main["fastener"], title=main["name"], host_there=clamps(main),
                             host_then=mesh_sample(best[1]["host"][0]),
+                            parts=self._joint_parts(best[1]["host"][0], best[1]["fit"], best[1]["nut_at"]),
                             home_counted=best[1]["counted"], roles=tuple(best[1]["members"]), **best[1])
         return dict(edit, data=entry["fastener"], title=entry["name"], members={"main": entry},
                     roles=("main",), host=None, fit=None, flip=False, washer=False, nut=False, counted=None,
-                    home_counted=None, nut_at=None, host_then=None, host_there=clamps(entry))
+                    home_counted=None, nut_at=None, host_then=None, parts=[],
+                    host_there=clamps(entry))
 
-    def _nut_rests(self, nut, under, up, reach):
+    def _nut_rests(self, nut, under, up, reach, end=None):
         """fastener_nut_rests with the parts of the project; `nut`: its "radii"."""
         return fastener_nut_rests([(o, entry_visible(o)) for o in self.state["objects"]
                                    if _assembly_is_solid(o) and not o.get("fastener") and not o.get("preview")],
-                                  under, up, nut["radii"], reach)
+                                  under, up, nut["radii"], reach, end)
+
+    def _joint_parts(self, host, fit, nut):
+        """The parts an edited fastener goes through, to see later how they were moved: those shown
+        and the one under its nut."""
+        axis, start, near = fit["axis"], fit["start"], 0.8 * fit["diameter"] + 0.3
+        low, high = -fit["depth"] - fit["behind"] - 0.3, fit["clamped"] + 0.3
+        parts = []
+        for o in self.state["objects"]:
+            if not _assembly_is_solid(o) or o.get("fastener") or o.get("preview"):
+                continue
+            if o is host or (nut is not None and o is nut["on"][0]):
+                parts.append(mesh_sample(o))
+            elif entry_visible(o):
+                rel = np.asarray(o["solid"][0], float).reshape(-1, 3) - start
+                t = rel @ axis
+                inside = (t > low) & (t < high)
+                if np.any(np.linalg.norm(rel[inside] - np.outer(t[inside], axis), axis=1) < near):
+                    parts.append(mesh_sample(o))
+        return parts
+
+    def _joint_head(self, edit, up):
+        """The direction `up` of an edited joint now that parts were moved with the panel open: it
+        turns with the part that has the hole, but not when only that one was turned over."""
+        turned = self._host_movement(edit)[0] @ up
+        if float(turned @ up) > -0.999:
+            return turned
+        for part in edit["parts"]:
+            movement = mesh_movement(part) if any(o is part[0] for o in self.state["objects"]) else None
+            if movement is not None and float((movement[0] @ up) @ up) > 0.0:
+                return up
+        return turned
 
     @staticmethod
     def _host_movement(edit):
@@ -48493,26 +48532,28 @@ class MainWindow(ToolbarRows, QMainWindow):
         if fit is None or edit is None or edit["moved"] or edit["host_then"] is None:
             return fit
         nut, host = edit["nut_at"], self._host_movement(edit)
-        if fit["flipped"] and float(fit["axis"] @ host[0] @ edit["fit"]["axis"]) < 0.0:
+        if fit["flipped"] and float(fit["axis"] @ self._joint_head(edit, edit["fit"]["axis"])) < 0.0:
             fit = dict(fit["flipped"], flipped=dict(fit, flipped=None))      # (parts have gone from one side)
         if nut is None:
             return fit
-        head = host[0] @ nut["up"]
+        head = self._joint_head(edit, nut["up"])
         end = next((end for end in (fit, fit.get("flipped")) if end is not None and float(end["axis"] @ head) > 0.5), None)
         if end is None:
             return fit
         up, start = end["axis"], end["start"]
-        movements = [host]
+        movements = [host, (np.eye(3), np.zeros(3))]
         if any(o is nut["on"][0] for o in self.state["objects"]):
             movements.insert(0, mesh_movement(nut["on"]))
         under = start + up * (end["clamped"] - nut["grip"])  # (as far from the head as it was)
         for R, t in (movement for movement in movements if movement is not None):
             point = R @ nut["under"] + t
             on_axis = start + float((point - start) @ up) * up
-            if float(np.linalg.norm(point - on_axis)) < 0.05 and float((start - on_axis) @ up) > 0.1:
+            if float(R @ nut["up"] @ up) > 0.9 and float(np.linalg.norm(point - on_axis)) < 0.05 and \
+                    float((start - on_axis) @ up) > 0.1:
                 under = on_axis
                 break
-        point, solid = self._nut_rests(nut, under, up, float((start - under) @ up) + end["clamped"])
+        point, solid = self._nut_rests(nut, under, up, float((start - under) @ up) + end["clamped"],
+                                       start - up * (end["depth"] + end["behind"]))
         return fastener_fit_apart(fit, up, point, None if solid is None else solid.get("material"))
 
     def _fastener_seats(self, entry, objects):
@@ -48593,7 +48634,7 @@ class MainWindow(ToolbarRows, QMainWindow):
             usual = any(float(np.linalg.norm(end - nut["under"])) < 0.02 for end in ends)
             reach = max([nut["grip"]] + [float((end["start"] - nut["under"]) @ up) for end in
                                          (fit, fit["flipped"]) if end is not None and float(end["axis"] @ up) > 0.9999])
-            under, on = self._nut_rests(nut, nut["under"], up, reach)
+            under, on = self._nut_rests(nut, nut["under"], up, reach, ends[0] if ends else None)
             if under is None or (usual and float(np.linalg.norm(under - nut["under"])) > 1e-6):
                 nut = None                                   # (just where the tool puts it)
             else:

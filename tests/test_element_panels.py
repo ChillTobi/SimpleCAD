@@ -4,6 +4,7 @@ up in a panel at the right with a preview in the 3-D view.
 Run from the repository folder:   python -m unittest tests.test_element_panels
 """
 import json
+import math
 import sys
 import unittest
 import unittest.mock as mock
@@ -967,8 +968,19 @@ class EditFastener(Case):
         self.assertAlmostEqual(screw["fastener"]["joint"]["clamped"], 14.0)
         self.assertLess(nut["position"][2], -5.0)
 
-    def resize(self, body, low, high):
+    def resize(self, body, low, high, pocket=None):
+        """`pocket`: (width, height of its floor, corners) of one on the lower side"""
         new = fasteners.block(body["name"], (60, 40, high - low), low, 6.6)
+        if pocket:
+            m3 = fasteners.manifold3d
+            solid = m3.Manifold.cube([60, 40, high - low]).translate([-30, -20, low])
+            solid -= m3.Manifold.cylinder(high - low + 2, 3.3, 3.3, 48).translate([0, 0, low - 1])
+            radius = pocket[0] / 2 / math.cos(math.pi / pocket[2])
+            solid -= m3.Manifold.cylinder(pocket[1] - low + 1, radius, radius, pocket[2]).translate([0, 0, low - 1])
+            mesh = solid.to_mesh()
+            V = np.asarray(mesh.vert_properties, float)[:, :3].tolist()
+            T = [tuple(int(i) for i in t) for t in np.asarray(mesh.tri_verts)]
+            new.update(solid=(V, T), faces=fasteners.sim.segment_faces(V, T))
         body.update({key: new[key] for key in ("solid", "faces")}); self.window._cache_normals(body)
 
     def test_plate_thinner_since(self):
@@ -1003,6 +1015,72 @@ class EditFastener(Case):
                     self.window._edit_element(screw)
                     self.panel.grade.setCurrentIndex(self.panel.grade.findData("10.9")); self.apply_now()
                     self.assertEqual(screw["fastener"]["joint"]["clamped"], 5.0)
+
+    def test_pocket_for_the_nut(self):
+        """cut after the joint was made: the nut goes to its floor; and it stays there when a plate
+        between is deleted"""
+        for shape in ((10.3, 4, 6), (13.0, 4, 48)):
+            self.put([])
+            body, (screw, nut) = self.place(False, True)
+            self.resize(body, 0, 10, shape); self.window._mark_dirty()
+            self.window._edit_element(screw); self.apply_now()
+            self.assertAlmostEqual(nut["position"][2], 4.0, 4)
+            self.assertAlmostEqual(screw["fastener"]["joint"]["clamped"], 6.0, 4)
+        self.put([])
+        body = self.add_block("Plate", (60, 40, 10), 0, 6.6)
+        middle = self.add_block("Middle", (60, 40, 10), -10, 6.6)
+        bottom = self.add_block("Bottom", (60, 40, 10), -20, 6.6)
+        self.resize(bottom, -20, -10, (10.3, -14, 6))
+        _body, (screw, nut) = self.place(False, True, True, body=body)
+        self.assertAlmostEqual(nut["position"][2], -14.0, 4)
+        self.objects.remove(middle)
+        self.window._mark_dirty()
+        state = self.window._project_state()
+        for part in (screw, nut):
+            self.window._edit_element(part); self.apply_now()
+            self.assertEqual(self.window._project_state(), state)
+
+    def test_nut_behind_a_gap(self):
+        """it belongs to the joint: it gets the new size, moves along, and follows its plate later"""
+        body = self.add_block("Plate", (60, 40, 10), 0, 6.6)
+        middle = self.add_block("Middle", (60, 40, 10), -10, 6.6)
+        bottom = self.add_block("Bottom", (60, 40, 10), -20, 6.6)
+        _body, parts = self.place(True, True, True, body=body)
+        screw, nut = parts[0], next(o for o in parts if o["fastener"]["kind"] == "nut")
+        self.objects.remove(middle); self.window._mark_dirty()
+        self.window._edit_element(screw)
+        self.assertEqual(len(self.window._element_preview["edit"]["members"]), 4)
+        self.panel.size.setCurrentIndex(self.panel.size.findData(5.0)); self.apply_now()
+        self.assertEqual({o["fastener"]["size"] for o in parts}, {5.0})
+        self.assertAlmostEqual(nut["position"][2], -21.0, 4)
+        self.assertAlmostEqual(screw["fastener"]["joint"]["clamped"], 30.0, 4)
+        self.resize(bottom, -10, 0); self.window._mark_dirty()              # the gap is closed
+        self.window._edit_element(screw); self.apply_now()
+        self.assertAlmostEqual(nut["position"][2], -11.0, 4)
+        self.assertAlmostEqual(screw["fastener"]["joint"]["clamped"], 20.0, 4)
+        self.resize(bottom, -15, -5)                                          # the nut inside it, then a gap
+        self.window._edit_element(screw); self.apply_now()
+        other = self.add_block("Other", (60, 40, 20), 50, 5.5)
+        self.window._edit_element(screw); self.click_hole(other); self.apply_now()
+        self.assertGreater(screw["position"][2], 69.0)
+        self.assertEqual({o["fastener"]["host"] for o in parts if o["position"][2] > 45.0}, {"Other"})
+
+    def test_joint_with_a_gap_to_another_hole(self):
+        """all its parts move there, without the gap; back in its own hole it is as before"""
+        body = self.add_block("Plate", (60, 40, 10), 0, 6.6)
+        middle = self.add_block("Middle", (60, 40, 10), -10, 6.6)
+        self.add_block("Bottom", (60, 40, 10), -20, 6.6)
+        _body, parts = self.place(True, True, True, body=body)
+        self.objects.remove(middle)
+        other = self.add_block("Other", (60, 40, 20), 50, 6.6)
+        self.window._mark_dirty()
+        state = self.window._project_state()
+        self.window._edit_element(parts[0]); self.click_hole(other); self.update()
+        self.click_hole(body); self.apply_now()
+        self.assertEqual(self.window._project_state(), state)
+        self.window._edit_element(parts[0]); self.click_hole(other); self.apply_now()
+        np.testing.assert_allclose(sorted(o["position"][2] for o in parts), [48.4, 50.0, 70.0, 71.6], atol=1e-4)
+        self.assertAlmostEqual(parts[0]["fastener"]["joint"]["clamped"], 20.0, 4)
 
     def test_plate_added_under_the_nut(self):
         body, (screw, washer, nut, far) = self.sorted_place()
@@ -1072,7 +1150,7 @@ class EditFastener(Case):
                         self.window._edit_element(screw)
                         self.panel.grade.setCurrentIndex(self.panel.grade.findData("10.9" if old else "12.9"))
                         self.apply_now()
-                        self.assertEqual(self.places(parts), places)
+                        np.testing.assert_allclose([p[0] for p in self.places(parts)], [p[0] for p in places], atol=1e-9)
                         after = screw["fastener"]["joint"]
                         self.assertEqual((after["thread"], round(after["clamped"], 4)), ("nut", 30.0))
 

@@ -36184,10 +36184,13 @@ class FastenerPanel(ElementPanel):
             return before if joint is None else joint
 
         def by_hand(key):
+            if key == "clamped" and self._edit.get("grip") == before.get(key):
+                return False                                 # (the parts stood just that far apart)
             a, b = before.get(key), given.get(key)
             return abs(a - b) > 0.0051 if isinstance(a, float) and isinstance(b, float) else a != b  # (OK rounds)
-        # another hole, or now with a nut instead of a thread: what was set by hand was for the old one
-        anew = given is None or self._edit["moved"] or given.get("thread") != joint["thread"]
+        # another hole, or the nut was put on or taken off here: what was set by hand was for the old one
+        anew = given is None or self._edit["moved"] or \
+            (given.get("thread") != joint["thread"] and self.nut.isChecked() != self._edit["nut"])
         return dict(before, **{key: joint[key] for key in JOINT_PLACEMENT if anew or not by_hand(key)})
 
 
@@ -46597,8 +46600,10 @@ class MainWindow(ToolbarRows, QMainWindow):
         """A part ("name") or fan ("set") gets a new name, for _follow_step_names; called before
         anything follows it. `shared`: another one has the old or the new name, so only what names
         it by now is meant."""
-        self._step_names.append((what, old, new, [item for item, key in self._open_names(what)
-                                                  if item.get(key) == old] if shared else None))
+        names = [(item, item.get(key)) for item, key in self._open_names(what)]
+        shared = shared or any(name == new for _item, name in names)     # (of a deleted part)
+        self._step_names.append((what, old, new, [item for item, name in names if name == old]
+                                 if shared else None))
 
     def _open_names(self, what):
         """[(dict, key)] of what names parts or fans in the open assembly and the open study."""
@@ -46614,7 +46619,7 @@ class MainWindow(ToolbarRows, QMainWindow):
     def _follow_step_names(self, left, now):
         """After undo / redo: the open assembly and the open study are no part of the restored
         project. Names that were given in this step (or are taken back by it) are followed there."""
-        for before, after, names in self._renamed_steps:
+        for before, after, names in reversed(self._renamed_steps):
             if (before, after) == (hash(left), hash(now)):
                 changes = [(what, old, new, only) for what, old, new, only in names]
             elif (after, before) == (hash(left), hash(now)):
@@ -48236,7 +48241,10 @@ class MainWindow(ToolbarRows, QMainWindow):
                                                for key in ("position", "rotation")] for o in (a, b))
                 off = float(np.linalg.norm(at - at_b))
                 named = [o["name"] == f"{data['set']} {o[kind]['role']}" for o in (a, b)]
+                listed = [by_role[o[kind]["role"]] for o in (a, b)]
+                count = [next(i for i, x in enumerate(parts) if x is o) for parts, o in zip(listed, (a, b))]
                 return (off > 1e-6 or not np.allclose(turn, turn_b), named[0] != named[1], round(off, 6),
+                        abs(count[0] - count[1]) if len(listed[0]) == len(listed[1]) else 0,
                         abs(same[id(a)][1] - same[id(b)][1]))
             by_role = {}
             for o, _index in same.values():
@@ -48307,7 +48315,7 @@ class MainWindow(ToolbarRows, QMainWindow):
                     rank = (*found.pop("rank"), own, counted is shown)
                     if best is None or rank > best[0]:
                         best = rank, dict(found, host=host, counted=counted)
-                if best is not None and best[0][2] == 0 and best[0][3] and best[0][0] == len(mates):
+                if best is not None and best[0][:3] == (len(mates), len(mates), 0) and best[0][3]:
                     break                            # (everything there is in this hole)
             if best is not None:
                 return dict(edit, data=main["fastener"], title=main["name"], host_there=clamps(main),
@@ -48358,6 +48366,12 @@ class MainWindow(ToolbarRows, QMainWindow):
         alone = sum(o["fastener"]["kind"] in FASTENER_SCREWS for o in mates) == 1
         seat, up = fastener_frame(main)
         own = main["fastener"].get("host")
+        placed_at = {}                      # where the nut's side was when the joint was placed
+        for stored in (main["fastener"].get("placed"), main["fastener"].get("joint")):
+            if screw and not placed_at and (stored or {}).get("thread") == "nut":
+                height = fastener_data(main["fastener"])["washer"][2] if stored["washer"] else 0.0
+                under = seat - up * (height + stored["clamped"])
+                placed_at = {"far washer": under, "nut": under - up * height, "grip": stored["clamped"]}
         best = None
         for flip in (False, True) if fit.get("flipped") else (False,):
             side = fit["flipped"] if flip else fit
@@ -48366,7 +48380,7 @@ class MainWindow(ToolbarRows, QMainWindow):
                     plan = fastener_roles(fastener_plan(main["fastener"], side, washer, nut)["parts"])
                     if washer and "washer" not in plan:
                         continue
-                    members, exact = {}, 0
+                    members, exact, grip = {}, 0, None
                     for role, (part, origin, direction) in plan.items():
                         fits = [(o, float(np.linalg.norm(point - origin))) for o, point, theirs in frames
                                 if o["fastener"]["kind"] == part["kind"] and float(theirs @ direction) > 0.9999
@@ -48374,8 +48388,13 @@ class MainWindow(ToolbarRows, QMainWindow):
                                 and not any(o is m for m in members.values())]
                         there = [o for o, off in fits if off < 0.02]
                         exact += bool(there)
+                        if not there and role in placed_at:
+                            # the thickness has changed since: they are where the old face was
+                            there = [o for o, point, _theirs in frames if any(o is x for x, _off in fits)
+                                     and float(np.linalg.norm(point - placed_at[role])) < 0.02]
+                            grip = placed_at["grip"] if there else grip
                         if not there and role in ("nut", "far washer") and alone:
-                            # the plate has become thicker since: it is inside the plate now
+                            # (not known where it was:) it is inside the plate, which became thicker
                             far = [o for o, point, _theirs in frames if any(o is x for x, _off in fits)
                                    and own and o["fastener"].get("host") == own
                                    and float((point - seat) @ up) < 0.0 < float((point - origin) @ up)]
@@ -48389,7 +48408,7 @@ class MainWindow(ToolbarRows, QMainWindow):
                     rank = (len(members), exact, len(members) - len(plan))
                     if best is None or rank > best["rank"]:
                         best = {"members": members, "washer": washer, "nut": nut, "flip": flip, "fit": fit,
-                                "rank": rank}
+                                "grip": grip, "rank": rank}
         return best
 
     def _apply_element_edit(self, p):
@@ -57843,7 +57862,9 @@ class MainWindow(ToolbarRows, QMainWindow):
                             e["fastener"]["joint"] = joint_settings(od["fastener"]["joint"])
                         if isinstance(od["fastener"].get("placed"), dict):
                             placed = joint_settings(od["fastener"]["placed"])
-                            e["fastener"]["placed"] = {key: placed[key] for key in JOINT_PLACEMENT}
+                            placed = {key: placed[key] for key in JOINT_PLACEMENT}
+                            if placed == od["fastener"]["placed"]:       # (a damaged one is as good as none)
+                                e["fastener"]["placed"] = placed
                     except ValueError:
                         pass
                 if e["source_format"] == "bridge":

@@ -705,6 +705,19 @@ class Edit(Case):
             named = next(o for o in self.objects if o["name"] == component["source_name"])
             self.assertEqual(named["spring"]["free_length"], 31.0)
 
+    def test_name_of_a_deleted_part(self):
+        """a part gets the name of a deleted one: undo gives each component its own part back"""
+        first, second = self.make("bearing")[0], self.make("spring")[0]
+        names = [first["name"], second["name"]]
+        components = [{"name": name, "kind": "project", "source_name": name} for name in names]
+        self.window._assembly["components"].extend(components)
+        self.addCleanup(self.window._assembly["components"].clear)
+        self.put([second])
+        self.window._rename_entry(second, names[0])
+        self.assertEqual(components[1]["source_name"], names[0])
+        self.window._undo(); self.window._undo()
+        self.assertEqual([c["source_name"] for c in components], names)
+
     def test_deleted_source_stays_missing(self):
         """a new part that gets the old name of a deleted one is not taken for it"""
         bearing = self.make("bearing")[0]
@@ -726,10 +739,13 @@ class Edit(Case):
                 part["name"] = f"{side} {part['magnet']['role']}"
                 part["magnet"]["set"] = "Plunger solenoid 1"
                 part["position"] = [60.0 * (side == "Right"), 0.0, 2.0 * (part["magnet"]["role"] == "armature")]
-        for parts in sets:
-            for part in parts:
-                found = self.window._element_edit(part, "magnet")["members"].values()
-                self.assertEqual({id(o) for o in found}, {id(o) for o in parts})
+        for together in (False, True):
+            for part in sets[0] + sets[1]:
+                part["position"] = [0.0, 0.0, 0.0] if together else part["position"]
+            for parts in sets:
+                for part in parts:
+                    found = self.window._element_edit(part, "magnet")["members"].values()
+                    self.assertEqual({id(o) for o in found}, {id(o) for o in parts})
 
     def test_other_part_of_the_same_name(self):
         """the assembly means the first of two parts called the same: it does not follow the second"""
@@ -843,8 +859,8 @@ class EditFastener(Case):
         self.update(); self.window.btn_element_ok.click()
         self.assertIsNone(self.window._element_preview)
 
-    def sorted_place(self):
-        body, parts = self.place(True, True)
+    def sorted_place(self, flip=False):
+        body, parts = self.place(True, True, flip)
         kinds = [o["fastener"]["kind"] for o in parts]
         return body, (parts[0], parts[1], parts[kinds.index("nut")],
                       next(o for o in parts[2:] if o["fastener"]["kind"] == "washer"))
@@ -950,6 +966,86 @@ class EditFastener(Case):
         self.assertAlmostEqual(far["position"][2], -4.0)
         self.assertAlmostEqual(screw["fastener"]["joint"]["clamped"], 14.0)
         self.assertLess(nut["position"][2], -5.0)
+
+    def resize(self, body, low, high):
+        new = fasteners.block(body["name"], (60, 40, high - low), low, 6.6)
+        body.update({key: new[key] for key in ("solid", "faces")}); self.window._cache_normals(body)
+
+    def test_plate_thinner_since(self):
+        """the nut's side has moved up: its parts follow, and values set by hand stay"""
+        for lower_plate in (False, True):
+            for file in (False, True):          # (a project from before "placed" was kept)
+                with self.subTest(lower_plate=lower_plate, file=file):
+                    self.put([])
+                    if lower_plate:
+                        below = self.add_block("Below", (60, 40, 5), -5, 6.6)
+                    body, (screw, washer, nut, far) = self.sorted_place(flip=lower_plate)
+                    self.assertGreater(screw["position"][2], 10.0)
+                    screw["fastener"]["joint"]["clamped_material"] = "Steel"
+                    if file:
+                        del screw["fastener"]["placed"]
+                    if lower_plate:
+                        self.objects.remove(below)
+                    else:
+                        self.resize(body, 2, 10)
+                    self.window._mark_dirty()
+                    self.window._edit_element(screw)
+                    self.assertEqual(len(self.window._element_preview["edit"]["members"]), 4)
+                    self.panel.grade.setCurrentIndex(self.panel.grade.findData("12.9")); self.apply_now()
+                    face = 0.0 if lower_plate else 2.0
+                    self.assertAlmostEqual(far["position"][2], face)
+                    self.assertAlmostEqual(nut["position"][2], face - 1.6, 4)
+                    joint = screw["fastener"]["joint"]
+                    self.assertEqual((joint["thread"], joint["clamped_material"]), ("nut", "Steel"))
+                    self.assertAlmostEqual(joint["clamped"], 10.0 - face)
+                    joint["clamped"] = 5.0                              # now by hand: it stays
+                    self.window._mark_dirty()
+                    self.window._edit_element(screw)
+                    self.panel.grade.setCurrentIndex(self.panel.grade.findData("10.9")); self.apply_now()
+                    self.assertEqual(screw["fastener"]["joint"]["clamped"], 5.0)
+
+    def test_two_joints_on_one_axis(self):
+        """each screw keeps its own nut when its plate gets thicker or thinner"""
+        for low in (-4, 2):
+            with self.subTest(low):
+                self.put([])
+                other = self.add_block("Other", (60, 40, 10), 100, 6.6)
+                _other, theirs = self.place(True, True, body=other)
+                body = self.add_block("Plate", (60, 40, 10), 0, 6.6)
+                before = {id(o) for o in self.objects}
+                self.place(True, True, body=body)
+                own = [o for o in self.objects if "fastener" in o and id(o) not in before]
+                self.resize(body, low, 10)
+                self.window._mark_dirty()
+                places = self.places(theirs)
+                self.window._edit_element(own[0])
+                found = self.window._element_preview["edit"]["members"].values()
+                self.assertEqual({id(o) for o in found}, {id(o) for o in own})
+                self.panel.grade.setCurrentIndex(self.panel.grade.findData("12.9")); self.apply_now()
+                self.assertEqual(self.places(theirs), places)
+                self.assertAlmostEqual(own[0]["fastener"]["joint"]["clamped"], 10.0 - low)
+                self.assertAlmostEqual(min(o["position"][2] for o in own), low - 1.6, 4)
+
+    def test_deleted_nut_keeps_settings(self):
+        body, (screw, _washer, nut, far) = self.sorted_place()
+        screw["fastener"]["joint"]["clamped_material"] = "Steel"
+        self.put([o for o in self.objects if o is not nut and o is not far])
+        self.window._edit_element(screw)
+        self.panel.grade.setCurrentIndex(self.panel.grade.findData("12.9")); self.apply_now()
+        self.assertEqual(screw["fastener"]["joint"]["clamped_material"], "Steel")
+
+    def test_damaged_record(self):
+        """a file in which what the placement gave is damaged: as if it was not there"""
+        self.sorted_place()
+        for damaged in ({}, {"clamped": 3.0}, {"clamped": "x", "thread": 5}, [], None):
+            data = json.loads(json.dumps(self.window._project_data()))
+            text = json.dumps(data)
+            objects = self.window._objects_from_data(data)
+            good = next(o["fastener"]["placed"] for o in objects if o.get("fastener", {}).get("placed"))
+            text = text.replace(json.dumps(good), json.dumps(damaged))
+            self.assertNotEqual(text, json.dumps(data))
+            objects = self.window._objects_from_data(json.loads(text))
+            self.assertFalse(any((o.get("fastener") or {}).get("placed") for o in objects))
 
     def test_moved_to_another_hole(self):
         """with its own size, length, side and parts; another face of its hole changes nothing"""

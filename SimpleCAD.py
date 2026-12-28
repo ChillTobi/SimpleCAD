@@ -35073,6 +35073,7 @@ class BearingDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle(title)
         self.panel = BearingPanel(diameter=diameter)
+        self.panel.body.setContentsMargins(0, 0, 0, 0)       # (the window has its own)
         self.panel.info.setMinimumWidth(ui_px(430))
         layout = QVBoxLayout(self)
         layout.addWidget(self.panel)
@@ -35082,8 +35083,16 @@ class BearingDialog(QDialog):
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
         self.bearing, self.seat = self.panel.bearing, self.panel.seat
-        self.panel.changed.connect(self.panel.refresh)
+        self.panel.changed.connect(self._changed)
         self.panel.refresh()
+
+    def _changed(self):
+        """Another bearing: the window grows with a longer text."""
+        self.panel.refresh()
+        QTimer.singleShot(0, self._grow)                     # (once the layout knows the new text)
+
+    def _grow(self):
+        self.resize(self.width(), max(self.height(), self.layout().totalHeightForWidth(self.width())))
 
 
 class SpringPanel(ElementPanel):
@@ -35887,7 +35896,7 @@ class FastenerPanel(ElementPanel):
         p = fastener_parameters(parameters)
         super().__init__(p)
         self.fit = None
-        self._no_hole = False               # the face clicked last belongs to no hole
+        self._no_hole = ""                  # why the face clicked last is no hole
         self._auto_length = False
         self.target = QLabel()
         self.target.setWordWrap(True)
@@ -35941,7 +35950,7 @@ class FastenerPanel(ElementPanel):
     def set_fit(self, fit):
         """Another hole (or none): size, length, nut and side start from it."""
         self.fit = fit
-        self._no_hole = False
+        self._no_hole = ""
         self._auto_length = fit is not None
         for box in (self.size, self.nut, self.flip):
             box.blockSignals(True)
@@ -35954,9 +35963,9 @@ class FastenerPanel(ElementPanel):
             box.blockSignals(False)
         self._edited()
 
-    def set_no_hole(self, no_hole):
-        if self._no_hole != no_hole:
-            self._no_hole = no_hole
+    def set_no_hole(self, reason):
+        if self._no_hole != reason:
+            self._no_hole = reason
             self.show_rows(self.parameters())
 
     def active_fit(self):
@@ -35987,8 +35996,7 @@ class FastenerPanel(ElementPanel):
                     f"{fit['depth']:.2f} mm deep")
             if fit["clamped"] > 1e-6:
                 text += f"; {fit['clamped']:.2f} mm of parts clamped on top"
-        self.target.setText(text + ("<br>⚠ The face you clicked is not the inside of a hole."
-                                    if self._no_hole else ""))
+        self.target.setText(text + (f"<br>⚠ {html.escape(self._no_hole)}" if self._no_hole else ""))
         if screw and self._auto_length:
             try:
                 length = self.plan()["length"]
@@ -47964,7 +47972,7 @@ class MainWindow(ToolbarRows, QMainWindow):
         self._set_measure_mode(False)
         panel = ELEMENT_PANELS[kind](self._last_elements.get(kind))
         self._element_preview = {"kind": kind, "panel": panel, "entries": [], "key": None, "results": None,
-                                 "host": None, "size_kind": None}
+                                 "host": None, "size_kind": None, "in_view": False}
         self._expand_element_dock()
         self._dock_element.setWindowTitle(panel.TITLE)
         self._element_scroll.setMinimumWidth(0)
@@ -48014,7 +48022,7 @@ class MainWindow(ToolbarRows, QMainWindow):
             p = panel.parameters()
             key = panel.shape_key(p)
             if preview["key"] != key:
-                in_view = self._element_in_view()
+                in_view = self._element_in_view() if preview["entries"] else preview["in_view"]
                 self._show_element_parts(panel.build(p))
                 preview["key"] = key
                 if in_view and not self._element_in_view():  # (grown out of it)
@@ -48036,15 +48044,21 @@ class MainWindow(ToolbarRows, QMainWindow):
             return
         self._element_results_timer.stop()
         panel = preview["panel"]
-        if panel.refresh():
+        try:
+            worked = panel.refresh()
+        except Exception as ex:                       # (extreme values the formulas cannot take)
+            self._element_failed(f"These values cannot be worked out: {ex}")
+            return
+        if worked:
             preview["results"] = panel.parameters()
         else:
-            self._drop_element_parts()
-            self.btn_element_ok.setEnabled(False)
+            self._element_failed(panel.message.text().replace("⚠ ", "", 1))
 
     def _element_failed(self, message):
         """No such part: nothing to show and nothing to create until a value changes."""
         self._element_results_timer.stop()
+        if self._element_preview["entries"]:
+            self._element_preview["in_view"] = self._element_in_view()
         self._drop_element_parts()
         self._element_preview["panel"].show_error(message)
         self.btn_element_ok.setEnabled(False)
@@ -48558,10 +48572,8 @@ class MainWindow(ToolbarRows, QMainWindow):
             return
         preview = self._element_preview
         chosen, host = self._fastener_face(), preview["host"]
-        if chosen is None:
-            return
-        if host is not None and host[0] is chosen[0] and host[1] == chosen[1]:
-            preview["panel"].set_no_hole(False)
+        if chosen is None or (host is not None and host[0] is chosen[0] and host[1] == chosen[1]):
+            preview["panel"].set_no_hole("")
             return
         rx, rz = math.radians(self.view3d.rot_x), math.radians(self.view3d.rot_z)
         Rz = np.array([[math.cos(rz), -math.sin(rz), 0], [math.sin(rz), math.cos(rz), 0], [0, 0, 1]])
@@ -48569,17 +48581,27 @@ class MainWindow(ToolbarRows, QMainWindow):
         view_dir = (Rx @ Rz).T @ np.array([0.0, 0.0, 1.0])
         fit = self._fastener_fit_at(*chosen, view_dir)
         if fit is not None:
-            preview["host"] = (*chosen, view_dir)
+            preview["host"] = (*chosen, view_dir, self._turned(chosen[0]))
             preview["panel"].set_fit(fit)
+        elif len(chosen[0].get("faces", [])) == 1:           # (a mesh without faces of its own)
+            preview["panel"].set_no_hole(f"The surface of {chosen[0]['name']} is one single face: "
+                                         "its holes cannot be recognised.")
         else:
-            preview["panel"].set_no_hole(True)
+            preview["panel"].set_no_hole("The face you clicked is not the inside of a hole.")
+
+    @staticmethod
+    def _turned(entry):
+        """How a part is turned in the project now, as a matrix."""
+        return _import_rotation_matrix(entry.get("rotation") or entry.get("gear_rotation") or (0.0, 0.0, 0.0))
 
     def _refit_element_host(self):
         """The hole as it is now: its part may have been moved or renamed since it was chosen."""
         host = self._element_preview["host"]
         if host is None:
             return
-        panel, fit = self._element_preview["panel"], self._fastener_fit_at(*host)
+        entry, face, view_dir, turned = host
+        view_dir = self._turned(entry) @ turned.T @ view_dir            # (the head stays on its side)
+        panel, fit = self._element_preview["panel"], self._fastener_fit_at(entry, face, view_dir)
         if fit is None:
             self._element_preview["host"] = None
             panel.set_fit(None)

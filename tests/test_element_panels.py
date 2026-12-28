@@ -167,6 +167,18 @@ class Tools(Case):
         self.assertTrue(self.window.btn_element_ok.isEnabled())
         self.assertIn("Free flow", panel.info.text())
 
+    def test_values_the_formulas_cannot_take(self):
+        """the results fail after the shape was built: Create is off and the reason is shown"""
+        panel = self.open("turbine")
+        self.window._element_results_timer.stop()
+        with mock.patch.object(type(panel), "results", side_effect=OverflowError("too large")):
+            self.window._update_element_results()
+        self.assertEqual(self.objects, [])
+        self.assertFalse(self.window.btn_element_ok.isEnabled())
+        self.assertIn("too large", panel.message.text())
+        self.update()
+        self.assertTrue(self.objects and self.window.btn_element_ok.isEnabled())
+
     def test_create_takes_the_last_change(self):
         """also when it comes before the preview was updated"""
         panel = self.open("wing")
@@ -365,6 +377,26 @@ class Fastener(Case):
         self.window._undo()
         self.assertEqual([o["position"][0] for o in self.objects], [40.0])
 
+    def test_head_stays_on_its_side(self):
+        """of a part that is turned over; and a surface that is one face has no holes to choose"""
+        plate = self.add_block("Plate", (30, 30, 10), 0, 6.6)
+        self.click_hole(plate)
+        self.open("fastener")
+        top = self.window._element_preview["entries"][0]["position"][2]
+        turn = cad._import_rotation_matrix([180.0, 0.0, 0.0])
+        plate["solid"] = ((np.asarray(plate["solid"][0]) @ turn.T).tolist(), plate["solid"][1])
+        plate["rotation"] = [180.0, 0.0, 0.0]
+        self.update()
+        self.assertAlmostEqual(self.window._element_preview["entries"][0]["position"][2], -top, places=3)
+        plate["faces"] = [{"kind": "mesh", "planar": False, "tris": range(len(plate["triangles"]))}]
+        self.window._deselect()
+        self.window._cancel_element()
+        panel = self.open("fastener")
+        self.window._select_face(plate, 0)
+        self.assertIn("cannot be recognised", panel.target.text())
+        self.window._deselect()
+        self.assertNotIn("⚠", panel.target.text())
+
     def test_click_goes_through_the_preview(self):
         plate = self.add_block("Plate", (30, 30, 10), 0, 6.6)
         self.click_hole(plate)
@@ -387,6 +419,19 @@ class BearingWindow(unittest.TestCase):
         self.assertEqual(dialog.bearing()["type"], "plain")
         self.assertFalse(dialog.panel.load.isEnabled())
         self.assertIn(dialog.bearing()["name"], dialog.panel.info.text())
+
+    def test_window_grows_with_the_text(self):
+        dialog = cad.BearingDialog(None, "Bearing seat", diameter=25.0, button_text="Apply")
+        dialog.show()
+        APP.processEvents()
+        height, info = dialog.height(), dialog.panel.info
+        with mock.patch.object(dialog.panel, "results", return_value=(["a longer text "] * 40, [])):
+            dialog.panel.kind.setCurrentIndex(1)
+            for _ in range(3):
+                APP.processEvents()
+        self.assertGreater(dialog.height(), height)
+        self.assertGreaterEqual(info.height(), info.heightForWidth(info.width()))
+        dialog.close()
 
 
 if __name__ == "__main__":

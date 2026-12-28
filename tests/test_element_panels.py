@@ -1004,6 +1004,15 @@ class EditFastener(Case):
                     self.panel.grade.setCurrentIndex(self.panel.grade.findData("10.9")); self.apply_now()
                     self.assertEqual(screw["fastener"]["joint"]["clamped"], 5.0)
 
+    def test_plate_added_under_the_nut(self):
+        body, (screw, washer, nut, far) = self.sorted_place()
+        self.add_block("Below", (60, 40, 5), -5, 6.6)
+        self.window._mark_dirty()
+        self.window._edit_element(screw); self.apply_now()
+        self.assertAlmostEqual(far["position"][2], -5.0)
+        self.assertAlmostEqual(nut["position"][2], -6.6, 4)
+        self.assertAlmostEqual(screw["fastener"]["joint"]["clamped"], 15.0)
+
     def test_two_joints_on_one_axis(self):
         """each screw keeps its own nut when its plate gets thicker or thinner"""
         for low in (-4, 2):
@@ -1026,6 +1035,47 @@ class EditFastener(Case):
                 self.assertAlmostEqual(own[0]["fastener"]["joint"]["clamped"], 10.0 - low)
                 self.assertAlmostEqual(min(o["position"][2] for o in own), low - 1.6, 4)
 
+    def test_nut_that_still_rests_on_a_plate(self):
+        """a plate between gets thinner or is deleted, or the nut was put on a plate further away: the
+        nut is right where it is, and so are the settings"""
+        for case in ("thinner", "deleted", "by hand"):
+            for washer in (False, True):
+                with self.subTest(case=case, washer=washer):
+                    self.put([])
+                    body = self.add_block("Plate", (60, 40, 10), 0, 6.6)
+                    if case != "by hand":
+                        middle = self.add_block("Middle", (60, 40, 10), -10, 6.6)
+                        self.add_block("Bottom", (60, 40, 10), -20, 6.6)
+                    _body, parts = self.place(washer, True, case != "by hand", body=body)
+                    screw = parts[0]
+                    self.assertGreater(screw["position"][2], 9.9)
+                    joint = screw["fastener"]["joint"]
+                    if case == "thinner":
+                        self.resize(middle, -9, 0)
+                    elif case == "deleted":
+                        self.objects.remove(middle)
+                    else:
+                        self.add_block("Bottom", (60, 40, 10), -20, 6.6)
+                        for part in parts:
+                            if part["position"][2] < 5.0:
+                                part["position"][2] -= 20.0
+                        joint["clamped"] = 30.0
+                    self.assertAlmostEqual(joint["clamped"], 30.0)
+                    for old in (False, True):
+                        if old:
+                            screw["fastener"].pop("placed", None)
+                        self.window._mark_dirty()
+                        state, places = self.window._project_state(), self.places(parts)
+                        for part in parts:
+                            self.window._edit_element(part); self.apply_now()
+                            self.assertEqual(self.window._project_state(), state)
+                        self.window._edit_element(screw)
+                        self.panel.grade.setCurrentIndex(self.panel.grade.findData("10.9" if old else "12.9"))
+                        self.apply_now()
+                        self.assertEqual(self.places(parts), places)
+                        after = screw["fastener"]["joint"]
+                        self.assertEqual((after["thread"], round(after["clamped"], 4)), ("nut", 30.0))
+
     def test_deleted_nut_keeps_settings(self):
         body, (screw, _washer, nut, far) = self.sorted_place()
         screw["fastener"]["joint"]["clamped_material"] = "Steel"
@@ -1037,7 +1087,8 @@ class EditFastener(Case):
     def test_damaged_record(self):
         """a file in which what the placement gave is damaged: as if it was not there"""
         self.sorted_place()
-        for damaged in ({}, {"clamped": 3.0}, {"clamped": "x", "thread": 5}, [], None):
+        for damaged in ({}, {"clamped": 3.0}, {"clamped": "x", "thread": 5}, [], None,
+                        {"thread": [1], "clamped_material": {}}):
             data = json.loads(json.dumps(self.window._project_data()))
             text = json.dumps(data)
             objects = self.window._objects_from_data(data)

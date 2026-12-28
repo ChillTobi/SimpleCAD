@@ -35878,10 +35878,10 @@ def fastener_fit(hole, objects, view_dir=None, counted=None):
     return result
 
 
-def fastener_fit_apart(fit, up, under):
+def fastener_fit_apart(fit, up, under, material=None):
     """A fastener_fit for a joint whose nut side is at the point `under` instead of at the end of
     the parts stacked on the hole: a part behind a gap is clamped too, or a hidden one. `up`: the
-    direction the head points."""
+    direction the head points, `material`: of the part the nut rests on."""
     if fit is None or under is None or not fit.get("flipped"):
         return fit
     ends = [dict(end) for end in (fit, fit["flipped"])]
@@ -35894,6 +35894,8 @@ def fastener_fit_apart(fit, up, under):
         return fit
     for x in ends:
         x["behind" if x is end else "clamped"] += distance
+        if x is not end and x["clamped_material"] is None:
+            x["clamped_material"] = material
     return dict(ends[0], flipped=ends[1])
 
 
@@ -35922,41 +35924,72 @@ def _spans_along(V, T, base, up, u, v, points):
     return lines
 
 
-def fastener_nut_rests(solids, under, up, radius, reach):
+def fastener_nut_rests(solids, under, up, radii, reach):
     """Where a nut (or its washer) that stood at the point `under` comes to rest on the `solids`
     [(solid entry, shown)]: there, if a part still has its face there; at the end of what was put in
-    front of it; else at the next face towards the head, less than `reach` away. `radius`: a circle
-    on which it bears. A hidden solid counts, unless it is in the same place as one that is shown
-    (an older version of it). None when it finds no face."""
+    front of it; else at the next face towards the head, less than `reach` away. `radii`: of the
+    hole, of the circle the nut bears on and of its outer edge. A hidden solid counts, unless it is
+    in the same place as one that is shown (an older version of it). Gives (the point, the solid it
+    rests on), or (None, None) when there is no face."""
     up = np.asarray(up, float)
     u = _unit(np.cross(up, np.eye(3)[int(np.argmin(np.abs(up)))]))
     v = np.cross(up, u)
+    hole, bears, edge = radii
+    # circles from the edge of the hole outwards: a sleeve may be narrower than the nut
+    circles = [hole + share * (bears - hole) for share in (0.1, 0.4, 0.7, 1.0)] if hole < bears else [bears]
     angles = np.arange(12) * math.pi / 6.0 + 0.2
-    points = radius * np.column_stack((np.cos(angles), np.sin(angles)))
-    lines = [[] for _ in points]
+    points = np.concatenate([radius * np.column_stack((np.cos(angles), np.sin(angles)))
+                             for radius in (*circles, edge)])
+
+    def merged(spans, tolerance=0.02):
+        result = []
+        for low, high in sorted(spans):
+            if result and low < result[-1][1] + tolerance:
+                result[-1][1] = max(result[-1][1], high)
+            else:
+                result.append([low, high])
+        return result
+    lines, single, owners = [[] for _ in angles], [[] for _ in points], []
     for entry, shown in sorted(solids, key=lambda item: not item[1]):
         spans = _spans_along(*entry["solid"][:2], under, up, u, v, points)
-        if not shown and sum(any(min(b, d) - max(a, c) > 0.3 for a, b in own for c, d in line)
-                             for own, line in zip(spans, lines)) >= 3:
+        own = [merged(span for circle in range(len(circles)) for span in spans[12 * circle + index])
+               for index in range(12)]
+        if not shown and sum(any(min(b, d) - max(a, c) > 0.3 for a, b in mine for c, d in line)
+                             for mine, line in zip(own, lines)) >= 3:
             continue
-        for line, own in zip(lines, spans):
-            line.extend(own)
-    for index, line in enumerate(lines):
-        merged = []
-        for low, high in sorted(line):
-            if merged and low < merged[-1][1] + 0.02:
-                merged[-1][1] = max(merged[-1][1], high)
-            else:
-                merged.append([low, high])
-        lines[index] = merged
+        for line, mine in zip(lines, own):
+            line.extend(mine)
+        for line, mine in zip(single, spans):
+            line.extend(mine)
+        owners.append((entry, own))
+    lines = [merged(line) for line in lines]
+    single = [merged(line) for line in single]
 
-    def material(height):
-        return sum(any(low < height < high for low, high in line) for line in lines)
+    def material(height, of=lines):
+        return sum(any(low < height < high for low, high in line) for line in of)
 
     def is_face(height):
         return material(height + 0.04) >= 3 and material(height - 0.04) < 3
+
+    def on_edge(height):
+        """a countersink wider than that circle holds the nut at its outer edge"""
+        starts = []
+        for index in range(12) if len(circles) > 1 else ():
+            inner, outer, rim = (single[12 * circle + index] for circle in (-3, -2, -1))
+            here = next((low for low, _high in outer if abs(low - height) < 0.05), None)
+            slope = None if here is None else next((low - here for low, _high in inner if low > here), None)
+            if slope is not None and 0.3 < slope / (circles[-1] - circles[-2]) < 3.0:
+                starts += [low for low, _high in rim if 0.0 < here - low < 4.0 * (edge - bears)][-1:]
+        return sorted(starts)[2] if len(starts) >= 3 else height
+
+    def result(height):
+        counts = [(sum(any(abs(low - height) < 0.1 for low, _high in line) for line in own), entry)
+                  for entry, own in owners]
+        entry = max(counts, key=lambda item: item[0])[1]
+        height = on_edge(height)
+        return (under if abs(height) < 1e-6 else under + up * height), entry
     if is_face(0.0):
-        return under
+        return result(0.0)
     faces = []
     for low in sorted(low for line in lines for low, _high in line):
         if not faces or low > faces[-1] + 0.04:
@@ -35965,9 +35998,34 @@ def fastener_nut_rests(solids, under, up, radius, reach):
     if material(-0.04) >= 3:                                 # something is in front of it
         for height in reversed([height for height in faces if height < 0.0]):
             if sum(any(height - 0.6 < high < height - 0.01 for _low, high in line) for line in lines) < 3:
-                return under + up * height
+                return result(height)
+        return None, None
+    return next((result(height) for height in faces if 0.0 < height < reach), (None, None))
+
+
+def mesh_sample(entry):
+    """Some corners of a solid's mesh, to find out later how it was moved (see mesh_movement)."""
+    V = np.asarray(entry["solid"][0], float).reshape(-1, 3)
+    index = np.unique(np.linspace(0, len(V) - 1, min(len(V), 400)).astype(int))
+    return entry, len(V), index, V[index].copy()
+
+
+def mesh_movement(sample):
+    """(R, t): the solid has been turned and moved since, x → R·x + t; None when its shape is
+    another one now."""
+    entry, count, index, then = sample
+    V = np.asarray(entry["solid"][0], float).reshape(-1, 3)
+    if len(V) != count or count < 4:
         return None
-    return next((under + up * height for height in faces if 0.0 < height < reach), None)
+    now = V[index]
+    if float(np.abs(now - then).max()) < 1e-9:
+        return np.eye(3), np.zeros(3)
+    a, b = then.mean(0), now.mean(0)
+    U, _s, Vt = np.linalg.svd((then - a).T @ (now - b))
+    R = Vt.T @ np.diag([1.0, 1.0, np.sign(np.linalg.det(Vt.T @ U.T))]) @ U.T
+    if float(np.abs((then - a) @ R.T + b - now).max()) > 0.005:
+        return None
+    return R, b - R @ a
 
 
 def fastener_plan(parameters, fit, washer=False, nut=False):
@@ -48407,43 +48465,55 @@ class MainWindow(ToolbarRows, QMainWindow):
                     rank = (*found.pop("rank"), own, counted is shown)
                     if best is None or rank > best[0]:
                         best = rank, dict(found, host=host, counted=counted)
-                if best is not None and best[0][:5] == (len(mates), True, len(mates), 0, True):
+                if best is not None and best[0][:6] == (len(mates), True, len(mates), 0, True, True):
                     break                            # (everything there is in this hole)
             if best is not None:
                 return dict(edit, data=main["fastener"], title=main["name"], host_there=clamps(main),
+                            host_then=mesh_sample(best[1]["host"][0]),
                             home_counted=best[1]["counted"], roles=tuple(best[1]["members"]), **best[1])
         return dict(edit, data=entry["fastener"], title=entry["name"], members={"main": entry},
                     roles=("main",), host=None, fit=None, flip=False, washer=False, nut=False, counted=None,
-                    home_counted=None, nut_at=None, host_there=clamps(entry))
+                    home_counted=None, nut_at=None, host_then=None, host_there=clamps(entry))
 
-    def _nut_under(self, nut, fit):
-        """Where the nut of an edited joint rests now: `nut` = {"under" (where it or its washer
-        stood), "up" (to the head), "seat" (the head), "radius" (it bears on)}. When the hole has
-        been moved aside or turned since (`fit`), it is looked for as far from the head as it was."""
-        under, up = nut["under"], nut["up"]
-        reach = float((nut["seat"] - under) @ up)
-        if fit is not None:
-            for end in (fit, fit.get("flipped")):
-                if end is not None and float(end["axis"] @ nut["up"]) > 0.0:
-                    off = under - end["start"]
-                    off = off - (off @ end["axis"]) * end["axis"]
-                    if float(end["axis"] @ up) < 0.9999 or float(np.linalg.norm(off)) > 0.05:
-                        up = end["axis"]
-                        under = end["start"] + up * (end["clamped"] - reach)
-                    reach = max(reach, float((end["start"] - under) @ up))
-                    break
-        solids = [(o, entry_visible(o)) for o in self.state["objects"]
-                  if _assembly_is_solid(o) and not o.get("fastener") and not o.get("preview")]
-        return fastener_nut_rests(solids, under, up, nut["radius"], reach)
+    def _nut_rests(self, nut, under, up, reach):
+        """fastener_nut_rests with the parts of the project; `nut`: its "radii"."""
+        return fastener_nut_rests([(o, entry_visible(o)) for o in self.state["objects"]
+                                   if _assembly_is_solid(o) and not o.get("fastener") and not o.get("preview")],
+                                  under, up, nut["radii"], reach)
+
+    @staticmethod
+    def _host_movement(edit):
+        """(R, t): how the part of an edited joint was moved with the panel open."""
+        return (mesh_movement(edit["host_then"]) if edit["host_then"] is not None else None) or \
+            (np.eye(3), np.zeros(3))
 
     def _fastener_fit_edited(self, fit, edit):
-        """The hole of an edited joint with its nut where it rests now."""
-        nut = edit["nut_at"] if edit is not None and not edit["moved"] else None
-        if fit is None or nut is None:
+        """The hole of an edited joint with its nut where it rests now: it follows the part it was
+        on, else the part with the hole."""
+        if fit is None or edit is None or edit["moved"] or edit["host_then"] is None:
             return fit
-        up = next((end["axis"] for end in (fit, fit.get("flipped"))
-                   if end is not None and float(end["axis"] @ nut["up"]) > 0.0), nut["up"])
-        return fastener_fit_apart(fit, up, self._nut_under(nut, fit))
+        nut, host = edit["nut_at"], self._host_movement(edit)
+        if fit["flipped"] and float(fit["axis"] @ host[0] @ edit["fit"]["axis"]) < 0.0:
+            fit = dict(fit["flipped"], flipped=dict(fit, flipped=None))      # (parts have gone from one side)
+        if nut is None:
+            return fit
+        head = host[0] @ nut["up"]
+        end = next((end for end in (fit, fit.get("flipped")) if end is not None and float(end["axis"] @ head) > 0.5), None)
+        if end is None:
+            return fit
+        up, start = end["axis"], end["start"]
+        movements = [host]
+        if any(o is nut["on"][0] for o in self.state["objects"]):
+            movements.insert(0, mesh_movement(nut["on"]))
+        under = start + up * (end["clamped"] - nut["grip"])  # (as far from the head as it was)
+        for R, t in (movement for movement in movements if movement is not None):
+            point = R @ nut["under"] + t
+            on_axis = start + float((point - start) @ up) * up
+            if float(np.linalg.norm(point - on_axis)) < 0.05 and float((start - on_axis) @ up) > 0.1:
+                under = on_axis
+                break
+        point, solid = self._nut_rests(nut, under, up, float((start - under) @ up) + end["clamped"])
+        return fastener_fit_apart(fit, up, point, None if solid is None else solid.get("material"))
 
     def _fastener_seats(self, entry, objects):
         """The holes around a fastener's axis: [(solid, face, view direction, its rotation)], its
@@ -48477,8 +48547,8 @@ class MainWindow(ToolbarRows, QMainWindow):
     def _fastener_members(self, main, host, mates, counted):
         """The joint when the screw sits in this hole as the tool places it, else None: its parts
         {role: object} (some may have been deleted), "washer", "nut" and "flip" as in the panel,
-        "fit", "nut_at" (see _nut_under) and "rank": (parts found, the hole is narrow enough to hold
-        them, those exactly in place, −missing ones)."""
+        "fit", "nut_at" (see _fastener_fit_edited) and "rank": (parts found, the hole is narrow enough to hold
+        them, those exactly in place, −missing ones, the nut is just where the tool puts it)."""
         solid, face, axis, _turned = host
         fit = self._fastener_fit_at(solid, face, axis, counted)
         if fit is None:
@@ -48501,16 +48571,18 @@ class MainWindow(ToolbarRows, QMainWindow):
                        float(np.linalg.norm(point - places[role])) < 0.02
                        for role, kind in (("nut", "nut"), ("far washer", "washer")) for o, point, theirs in frames)
         given, own_settings = main["fastener"].get("placed"), main["fastener"].get("joint")
-        placed_at, nut, grip_then = {}, None, None
+        placed_at, nut, grip_then, usual = {}, None, None, True
         for stored in (given, own_settings) if screw else ():
             if nut is None and stored and stored["thread"] == "nut":
                 places = nut_side(stored)
                 if not stands(places):
                     continue
-                nut = {"under": places["far washer"], "up": up, "seat": seat, "radius":
-                       0.45 * size["washer"][1] if stored["washer"] else 0.48 * size["nut"][0]}
+                washer = size["washer"][1]
+                nut = {"under": places["far washer"], "up": up, "grip": stored["clamped"], "radii":
+                       (0.5 * fit["diameter"], *((0.45 * washer, 0.5 * washer) if stored["washer"] else
+                                                 (0.48 * size["nut"][0], 0.57 * size["nut"][0])))}
                 if stored is own_settings and given:         # (a thickness by hand: only if it is right)
-                    under = self._nut_under(nut, None)
+                    under, _on = self._nut_rests(nut, nut["under"], up, stored["clamped"])
                     if under is None or float(np.linalg.norm(under - nut["under"])) > 1e-6:
                         nut = None
                         continue
@@ -48518,10 +48590,16 @@ class MainWindow(ToolbarRows, QMainWindow):
         if nut is not None:
             ends = [end["start"] - end["axis"] * (end["depth"] + end["behind"]) for end in (fit, fit["flipped"])
                     if end is not None and float(end["axis"] @ up) > 0.9999]
-            if any(float(np.linalg.norm(end - nut["under"])) < 0.02 for end in ends):
+            usual = any(float(np.linalg.norm(end - nut["under"])) < 0.02 for end in ends)
+            reach = max([nut["grip"]] + [float((end["start"] - nut["under"]) @ up) for end in
+                                         (fit, fit["flipped"]) if end is not None and float(end["axis"] @ up) > 0.9999])
+            under, on = self._nut_rests(nut, nut["under"], up, reach)
+            if under is None or (usual and float(np.linalg.norm(under - nut["under"])) > 1e-6):
                 nut = None                                   # (just where the tool puts it)
             else:
-                fit = fastener_fit_apart(fit, up, self._nut_under(nut, fit))
+                if not usual:
+                    fit = fastener_fit_apart(fit, up, under, on.get("material"))
+                nut.update(on=mesh_sample(on), under=under, grip=float((places["far washer"] - under) @ up) + nut["grip"])
         wide = float(fit["diameter"]) > (size["washer"][1] if any(
             (x or {}).get("washer") for x in (given, own_settings)) else size["nut"][0])
         best = None
@@ -48557,7 +48635,7 @@ class MainWindow(ToolbarRows, QMainWindow):
                             break
                     if "main" not in members:
                         continue
-                    rank = (len(members), not (screw and wide), exact, len(members) - len(plan))
+                    rank = (len(members), not (screw and wide), exact, len(members) - len(plan), usual)
                     if best is None or rank > best["rank"]:
                         best = {"members": members, "washer": washer, "nut": with_nut, "flip": flip, "fit": fit,
                                 "grip": grip, "nut_at": nut, "rank": rank}
@@ -49364,7 +49442,12 @@ class MainWindow(ToolbarRows, QMainWindow):
                 panel.set_no_hole("")                        # (another face of the hole it is in)
                 return
             home = self._fastener_fit_at(*chosen, direction, edit["home_counted"])
-            if edit["host"] is not None and chosen[0] is edit["host"][0] and is_hole(home, edit["fit"]):
+            if edit["host"] is not None and chosen[0] is edit["host"][0]:
+                R, t = self._host_movement(edit)
+                was = {"axis": R @ edit["fit"]["axis"], "start": R @ edit["fit"]["start"] + t}
+            else:
+                was = None
+            if is_hole(home, was):
                 edit["counted"] = edit["home_counted"]
                 preview["host"] = (*chosen, direction, self._turned(chosen[0]))
                 edit["moved"] = False

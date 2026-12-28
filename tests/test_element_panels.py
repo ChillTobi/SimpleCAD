@@ -55,8 +55,20 @@ class Case(unittest.TestCase):
         if self.window._element_results_timer.isActive():
             self.window._update_element_results()
 
+    def keep_faces(self, body):
+        """as an import does, for a move and for undo"""
+        V, T = np.asarray(body["solid"][0], float), np.asarray(body["solid"][1], int)
+        for face in body["faces"]:
+            a, b, c = V[T[list(face["tris"])[0]]]
+            u = (b - a) / np.linalg.norm(b - a)
+            n = np.cross(b - a, c - a) / np.linalg.norm(np.cross(b - a, c - a))
+            face.setdefault("frame", [a.tolist(), u.tolist(), np.cross(n, u).tolist(), n.tolist()])
+            face.setdefault("boundary", [])
+        body["mesh_faces"] = body["faces"]
+
     def add_block(self, *args, **kwargs):
         body = fasteners.block(*args, **kwargs)
+        self.keep_faces(body)
         self.window._cache_normals(body)
         self.objects.append(body)
         self.window._rebuild_tree()
@@ -981,7 +993,11 @@ class EditFastener(Case):
             V = np.asarray(mesh.vert_properties, float)[:, :3].tolist()
             T = [tuple(int(i) for i in t) for t in np.asarray(mesh.tri_verts)]
             new.update(solid=(V, T), faces=fasteners.sim.segment_faces(V, T))
-        body.update({key: new[key] for key in ("solid", "faces")}); self.window._cache_normals(body)
+        V, T = new["solid"]
+        body.update(solid=(V, T), triangles=T, mesh_vertices=V, faces=new["faces"],
+                    position=[0, 0, 0], rotation=[0, 0, 0])
+        self.keep_faces(body)
+        self.window._cache_normals(body)
 
     def test_plate_thinner_since(self):
         """the nut's side has moved up: its parts follow, and values set by hand stay"""
@@ -1117,6 +1133,69 @@ class EditFastener(Case):
                 self.window._mark_dirty(); self.apply_now()
                 self.assertAlmostEqual(nut["position"][2], low - 1.6, 4)
                 self.assertAlmostEqual(screw["position"][2], (15 if name == "Plate" else 10) + 1.6, 4)
+
+    def move(self, body, z=None, turn=None):
+        """with the fields of the properties, as the user does"""
+        self.window._select_entry(body); self.window._update_info()
+        if turn is not None:
+            self.window.import_rotation[0].setValue(turn)
+        if z is not None:
+            self.window.import_position[2].setValue(z)
+
+    def test_stack_moved_while_the_panel_is_open(self):
+        """a hidden plate or a gap in it: the nut goes along with the plate it is on"""
+        for hidden in ("Middle", "Bottom", None):
+            for z, turn in ((-25.0, None), (None, 180.0)):
+                with self.subTest(hidden=hidden, z=z, turn=turn):
+                    self.put([])
+                    body, middle, bottom, screw, nut = self.stack()
+                    plates = [body, middle, bottom]
+                    if hidden is None:
+                        self.objects.remove(middle); plates.remove(middle)
+                    else:
+                        next(o for o in plates if o["name"] == hidden)["visible"] = False
+                    self.window._mark_dirty(); self.window._edit_element(screw)
+                    for plate in plates:
+                        self.move(plate, z, turn)
+                    self.apply_now()
+                    ends = [f(np.asarray(o["solid"][0])[:, 2]) for o, f in
+                            ((body, max if turn is None else min), (bottom, min if turn is None else max))]
+                    side = 1.0 if turn is None else -1.0
+                    self.assertAlmostEqual(screw["position"][2], ends[0] + 1.6 * side, 3)
+                    self.assertAlmostEqual(nut["position"][2], ends[1] - 1.6 * side, 3)
+                    self.assertAlmostEqual(screw["fastener"]["joint"]["clamped"], 30.0, 3)
+
+    def test_plate_moved_away_does_not_turn_the_joint(self):
+        body, _middle, _bottom, screw, nut = self.stack()
+        self.window._edit_element(screw)
+        self.move(body, 4.0); self.apply_now()
+        self.assertAlmostEqual(screw["position"][2], 15.6, 3)
+        self.assertAlmostEqual(nut["position"][2], -21.6, 3)
+
+    def test_nut_on_a_narrow_sleeve(self):
+        """narrower than the washer: it still carries the nut"""
+        body = self.add_block("Plate", (60, 40, 10), 0, 6.6)
+        sleeve = self.add_block("Sleeve", (8, 8, 10), -10, 6.6)
+        _body, parts = self.place(True, True, True, body=body)
+        screw, nut = parts[0], next(o for o in parts if o["fastener"]["kind"] == "nut")
+        self.assertAlmostEqual(nut["position"][2], -11.6, 4)
+        new = fasteners.block("Sleeve", (8, 8, 8), -8, 6.6)
+        sleeve.update({key: new[key] for key in ("solid", "faces")}); self.window._cache_normals(sleeve)
+        self.window._mark_dirty()
+        self.window._edit_element(screw); self.apply_now()
+        self.assert_nut_side(screw, nut, -8)
+
+    def test_material_under_the_head_of_a_hidden_plate(self):
+        """turned round, the head is on the hidden plate: the joint check takes its material"""
+        body = self.add_block("Plate", (60, 40, 10), 0, 6.6)
+        below = self.add_block("Below", (60, 40, 10), -10, 6.6)
+        body["material"], below["material"] = "Steel", "ABS"
+        _body, parts = self.place(False, True, True, body=body)
+        below["visible"] = False
+        self.window._mark_dirty()
+        self.window._edit_element(parts[0]); self.panel.flip.click(); self.apply_now()
+        self.assertAlmostEqual(parts[0]["position"][2], -10.0, 4)
+        self.assertEqual(parts[0]["fastener"]["joint"]["clamped_material"], "ABS")
 
     def test_much_smaller_size_and_back(self):
         """the hole is then wider than the nut, and the joint is still one"""

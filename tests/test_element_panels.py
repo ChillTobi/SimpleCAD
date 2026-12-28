@@ -1519,14 +1519,15 @@ class EditFastener(Case):
         right = screw["solid"]
         V, T = np.asarray(right[0], float), np.asarray(right[1])
         mesh = manifold3d.Manifold(manifold3d.Mesh64(V, T.astype(np.uint64)))
-        funnel = manifold3d.Manifold.cylinder(6.0, 3.0, 5.0, 48).translate([0, 0, -6.0])
+        funnel = manifold3d.Manifold.cylinder(6.0, 3.0, 5.0, 48).translate([0, 0, 14.0])     # (the head sits on 20)
         cut = mesh.trim_by_plane([0.0, 1.0, 0.0], 0.0)
         for shape, repaired in ((mesh + funnel, True), (cut, False)):
             with self.subTest(repaired=repaired):
                 made = shape.to_mesh64()
                 points = np.asarray(made.vert_properties)[:, :3].tolist()
                 triangles = [tuple(int(i) for i in t) for t in made.tri_verts]
-                screw.update(solid=(points, triangles), triangles=triangles, mesh_vertices=points)
+                own = (np.asarray(points) - screw["position"]).tolist()
+                screw.update(solid=(points, triangles), triangles=triangles, mesh_vertices=own)
                 volume = cad.mesh_volume(points, triangles)
                 self.window._edit_element(screw); self.apply_now()
                 self.assertAlmostEqual(cad.mesh_volume(*screw["solid"][:2]),

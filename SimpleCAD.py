@@ -24193,7 +24193,7 @@ def _has_funnel_shank(entry, right):
     if not entry.get("fastener") or not entry.get("solid") or not right.get("solid"):
         return False
     (V, T), (W, U) = entry["solid"][:2], right["solid"][:2]
-    if not len(V) or not np.allclose([np.min(V, 0), np.max(V, 0)], [np.min(W, 0), np.max(W, 0)], atol=1e-3):
+    if not len(V) or not np.allclose([np.min(V, 0), np.max(V, 0)], [np.min(W, 0), np.max(W, 0)], atol=0.05):
         return False
     return 1.001 < mesh_volume(V, T) / max(mesh_volume(W, U), 1e-9) < 1.15
 

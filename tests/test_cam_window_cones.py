@@ -722,7 +722,7 @@ class ConeWindowCase(base.WindowCase):
             cad._apply_dark_theme(self.app)
             window = cad.MainWindow()
             simulation = cad.load_addon("simplecad_simulation")
-            for root in (window, cad.AssemblyDialog(window), simulation.ThermalDialog(window), cad.FanDialog(window)):
+            for root in (window, cad.AssemblyDialog(window), simulation.ThermalDialog(window), cad.FanPanel()):
                 spins = root.findChildren(cam.QAbstractSpinBox)
                 self.assertGreater(len(spins), 3)
                 for spin in spins:

@@ -247,6 +247,42 @@ class Placement(unittest.TestCase):
         (part, origin, _axis), = cad.fastener_plan({"kind": "insert", "size": 3}, fit)["parts"]
         self.assertEqual((part["kind"], round(float(origin[2]), 3)), ("insert", 10.0))
 
+    def test_countersunk_length(self):
+        """the head counts once: through the nut, and not into the floor of a blind hole"""
+        plate = block("Plate", (60, 40, 12), 0, 6.6, sink=13.44)
+        fit = cad.fastener_fit(cad.fastener_hole(plate, hole_face(plate, 3.3), [plate]), [plate], np.array([0, 0, 1.0]))
+        fit = fit if fit["axis"][2] > 0 else fit["flipped"]
+        plan = cad.fastener_plan({"kind": "countersunk", "size": 6}, fit, nut=True)
+        self.assertEqual(plan["length"], 20.0)               # (12 of plate, 5.2 of nut, 2 threads)
+        for length, short in ((20, False), (18, False), (17, True)):
+            notes = cad.fastener_plan({"kind": "countersunk", "size": 6, "length": length}, fit, nut=True)["notes"]
+            self.assertEqual(any("too short for the nut" in note for note in notes), short, length)
+        base = block("Base", (40, 40, 20), 0, 6.0, hole_from=11, material="Steel")
+        sheet = block("Sheet", (40, 40, 4), 20, 6.6, sink=13.44)
+        thread = {"type": "feature", "name": "thread", "parent": base, "visible": True,
+                  "feat": {"type": "thread", "kind": "internal", "nominal": 6.0, "pitch": 1.0,
+                           "standard": "ISO", "axis": [0, 0, 1], "point": [0, 0, 20], "radius": 3.0}}
+        objects = [base, sheet, thread]
+        fit = cad.fastener_fit(cad.fastener_hole(base, hole_face(base, 3.0), objects), objects)
+        plan = cad.fastener_plan({"kind": "countersunk", "size": 6}, fit)
+        self.assertEqual(plan["length"], 10.0)               # (4 of sheet, 6 in the steel)
+        self.assertAlmostEqual(plan["longest"], 4 + 9 - 0.5, delta=0.05)
+
+    def test_bodies_far_away_cost_nothing(self):
+        """they are not cut, and meshes that have gone are not kept"""
+        plate = block("Plate", (60, 40, 10), 0, 6.6)
+        far = [block(f"Far {k}", (10, 10, 10), 0, 4.0) for k in range(5)]
+        for k, entry in enumerate(far):
+            entry["solid"] = ((np.asarray(entry["solid"][0]) + [100.0 + 20 * k, 0, 0]).tolist(), entry["solid"][1])
+        objects = [plate, *far]
+        self.assertEqual(self.heights(objects, plate), ([10.0, 0.0], 10.0))
+        self.assertEqual([len(cad.mesh_near_axis(o, np.zeros(3), np.array([0, 0, 1.0]), 25.0)) > 0 for o in objects],
+                         [True] + 5 * [False])
+        for _ in range(3):                                   # (as when a part is moved again and again)
+            plate["solid"] = (list(plate["solid"][0]), plate["solid"][1])
+            self.heights([plate], plate)
+        self.assertEqual(len(cad._MESH_ARRAYS), 1)
+
     def test_wall_beside_the_hole(self):
         """it does not lift the head"""
         plate = block("Plate", (60, 40, 10), 0, 6.6, chamfer=0.5)

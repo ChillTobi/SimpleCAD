@@ -24230,27 +24230,37 @@ _MESH_ARRAYS = {}        # meshes as arrays while a fastener is placed (dropped 
 
 
 def mesh_arrays(entry):
-    """(vertices N×3, triangles M×3) of a solid as arrays. Those of the last solids are kept: a
-    preview asks for them at every change of a value."""
+    """(vertices N×3, triangles M×3, centre and radius of a sphere around it) of a solid as arrays.
+    They are kept: a preview asks for them at every change of a value."""
     V, T = entry["solid"][:2]
     kept = _MESH_ARRAYS.get(id(V))
     if kept is None or kept[0] is not V or kept[1] is not T:
-        if len(_MESH_ARRAYS) >= 200:
-            _MESH_ARRAYS.clear()
-        kept = V, T, np.array(V, float).reshape(-1, 3), np.array(T, int).reshape(-1, 3), {}
+        points = np.array(V, float).reshape(-1, 3)
+        centre = 0.5 * (points.min(0) + points.max(0)) if len(points) else np.zeros(3)
+        radius = float(np.linalg.norm(points - centre, axis=1).max()) if len(points) else 0.0
+        kept = V, T, (points, np.array(T, int).reshape(-1, 3), centre, radius), {}
         if isinstance(V, list):                              # (an array may be changed in place)
             _MESH_ARRAYS[id(V)] = kept
-    return kept[2], kept[3]
+    return kept[2]
+
+
+def mesh_is_near(entry, point, axis, radius):
+    """Can a solid come within `radius` of an axis?"""
+    _V, _T, centre, size = mesh_arrays(entry)
+    rel = centre - point
+    return float(np.linalg.norm(rel - float(rel @ axis) * axis)) <= size + radius
 
 
 def mesh_near_axis(entry, point, axis, radius):
     """The triangles (M×3×3) of a solid that come near an axis (at least all within `radius`)."""
-    V, T = mesh_arrays(entry)
+    V, T = mesh_arrays(entry)[:2]
+    if not mesh_is_near(entry, point, axis, 1.5 * radius):
+        return np.zeros((0, 3, 3))
     foot = point - float(point @ axis) * axis
     line = axis if float(axis[int(np.argmax(np.abs(axis)))]) > 0.0 else -axis
     key = (*np.round(foot, 6), *np.round(line, 9), radius)
     kept = _MESH_ARRAYS.get(id(entry["solid"][0]))
-    near = {} if kept is None else kept[4]
+    near = {} if kept is None else kept[3]
     if key not in near:
         u = _unit(np.cross(line, np.eye(3)[int(np.argmin(np.abs(line)))]))
         flat = (V - foot) @ np.column_stack((u, np.cross(line, u)))
@@ -24286,7 +24296,7 @@ def fastener_hole(entry, face_index, objects):
     feats = [o for o in objects if o.get("type") == "feature" and o.get("parent") is entry
              and (o.get("feat") or {}).get("type") == "thread" and o["feat"].get("kind") == "internal"
              and o.get("visible", True)]
-    V, T = mesh_arrays(entry)
+    V, T = mesh_arrays(entry)[:2]
     face = entry["faces"][face_index]
     tri_ids = np.asarray(list(face.get("tris", ())), int)
     if not len(tri_ids):
@@ -24352,7 +24362,8 @@ def fastener_stack(hole, objects, outward, reach=None, counted=None, older=False
     found = []
     for other in objects:
         if other is hole["entry"] or not _assembly_is_solid(other) or other.get("fastener") or \
-                not (other.get("visible", True) if counted is None else id(other) in counted):
+                not (other.get("visible", True) if counted is None else id(other) in counted) or \
+                not mesh_is_near(other, start, axis, 1.6 * hole["radius"] + 0.3):
             continue
         t, rho = around(other)
         if len(t) >= 6:
@@ -35890,8 +35901,11 @@ def fastener_fit(hole, objects, view_dir=None, counted=None, older=False):
     screw fits), "through", "outward" (+1 / −1 along the hole axis: the side the head is on),
     "start" (centre of the hole's end on that side), "axis" (pointing out of the hole),
     "depth", "clamped", "clamped_material", "behind" (parts stacked on the far side),
-    "host", "host_material", "diameter", "solids" and "rests" (see fastener_seat)}. `older`: as versions before placed it, at the bottom of
-    the hole's chamfers."""
+    "host", "host_material", "diameter", "solids" and "rests" (see fastener_seat)}.
+    `older`: as versions before placed it, at the bottom of the hole's chamfers."""
+    there = {id(o["solid"][0]) for o in objects if o.get("solid")}
+    for key in [key for key in _MESH_ARRAYS if key not in there]:
+        del _MESH_ARRAYS[key]                                # (moved, changed or deleted since)
     feat = hole["thread"]
     low_open, high_open = hole["open"]
     through = low_open and high_open
@@ -35929,7 +35943,8 @@ def fastener_fit(hole, objects, view_dir=None, counted=None, older=False):
                 "depth": hole["high"] - hole["low"], "clamped": stacks[side][0],
                 "clamped_material": stacks[side][1], "behind": stacks[-side][0],
                 "host": hole["entry"]["name"], "host_material": hole["entry"].get("material"),
-                "diameter": diameter, "solids": [] if older else solids, "rests": {}}
+                "diameter": diameter, "solids": [] if older else solids, "rests": {},
+                "older": older}
     result = fit(outward)
     result["flipped"] = fit(-outward) if through else None
     return result
@@ -35961,6 +35976,8 @@ def _spans_along(entry, base, up, u, v, points):
     """Where the lines through `points` (N×2, along u and v from `base`) in the direction `up` run
     inside a solid: per line [(from, to)], heights above `base`."""
     rel = mesh_near_axis(entry, base, up, max(25.0, 1.01 * float(np.abs(points).max()))) - base
+    if not len(rel):
+        return [[] for _point in points]
     corners, heights = np.stack((rel @ u, rel @ v), axis=-1), rel @ up
     near = np.all(corners.min(1) <= points.max(0), axis=1) & np.all(corners.max(1) >= points.min(0), axis=1)
     corners, heights = corners[near], heights[near]
@@ -36009,6 +36026,8 @@ def fastener_nut_rests(solids, under, up, radii, reach, end=None, around=3):
     lines, single, owners = [[] for _ in angles], [[] for _ in points], []
     for entry, shown in sorted(solids, key=lambda item: not item[1]):
         spans = _spans_along(entry, under, up, u, v, points)
+        if not any(spans):
+            continue
         own = [merged(span for circle in range(len(circles)) for span in spans[12 * circle + index])
                for index in range(12)]
         if not shown and sum(any(min(b, d) - max(a, c) > 0.3 for a, b in mine for c, d in line)
@@ -36163,7 +36182,8 @@ def fastener_plan(parameters, fit, washer=False, nut=False):
         grip = clamped + washer_h
         needed = grip + min(fastener_engagement(host_material) * d, fit["depth"])
         longest = grip + fit["depth"] - (0.0 if fit["through"] else 0.5 * P)
-    head = data["k"] if kind == "countersunk" else 0.0       # a countersunk head lies in the part
+    # (a countersunk head lies in the part, within the grip; older versions put it below the countersink)
+    head = data["k"] if kind == "countersunk" and fit["older"] else 0.0
     length = fastener_standard_length(needed + head, None if longest is None else longest + head)
     seat = start + axis * (clamped + washer_h)
     parts.append((dict(p), seat, axis))

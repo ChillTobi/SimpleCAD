@@ -339,7 +339,7 @@ class Panel(unittest.TestCase):
         self.assertTrue(panel._inputs["angle_out"].isVisibleTo(panel))
         panel._inputs["inlet_d"].setValue(5.0)                               # smaller than the hub
         self.assertFalse(panel.refresh())
-        self.assertTrue(panel.info.text().startswith("⚠"))
+        self.assertTrue(panel.message.text().startswith("⚠"))
         del app
 
 

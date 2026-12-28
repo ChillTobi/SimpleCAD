@@ -405,8 +405,9 @@ python build.py --platform linux --venv</code></pre>
 <p>The tools <b>Bearing</b>, <a href="#f-spring">Spring</a>, <a href="#f-fastener">Fastener</a>, <a href="#f-magnet">Electromagnet</a>, <a href="#f-fan">Fan / propeller</a>, <a href="#f-turbine">Turbine</a> and <a href="#f-wing">Wing</a> open a panel on the right, like the gear, thread and pump tools. The 3-D view shows a <b>preview</b> that follows every value, and you can turn, move and zoom the view meanwhile.</p>
 <ul>
   <li><b>✔ Create</b> turns the preview into parts of the project, one undo step. <b>Cancel</b> or Esc (with the main window active) removes it.</li>
-  <li>Values that make no such part show the reason with a ⚠ in the panel; the preview is gone and Create is off until they fit again.</li>
-  <li>The preview is not part of the project: it is not saved, and measuring and other tools leave it out.</li>
+  <li>Values that make no such part show the reason with a ⚠ above the buttons; the preview is gone and Create is off until they fit again. Warnings stand there too.</li>
+  <li>The preview is not part of the project: it is not saved, and the explorer, measuring and other tools leave it out. A part that would hide it is drawn transparent until the panel closes.</li>
+  <li>The mouse wheel over the panel scrolls it. It changes a value only in the field you have clicked.</li>
   <li>The next time a tool is opened, it starts with the values it created its last part with.</li>
 </ul>
 
@@ -437,7 +438,7 @@ python build.py --platform linux --venv</code></pre>
 <tr><td>Heat-set insert</td><td>typical sizes</td><td>the panel names the hole it needs; check it against your inserts</td></tr>
 </table></div>
 <ol>
-  <li><b>Click the face of a hole</b> (or select the hole's Thread feature), before you start the tool or while its panel is open: the preview shows the parts in the hole, and a click on another hole moves them there. Without a hole the part is made at the origin.</li>
+  <li><b>Click the face of a hole</b> (or select the hole's Thread feature), before you start the tool or while its panel is open: the preview shows the parts in the hole, and a click on another hole moves them there. In an imported part (STEP, STL, OBJ) a hole can only be clicked while the panel is open. Without a hole the part is made at the origin.</li>
   <li><b>A threaded hole</b> sets size and pitch. The screw goes in from the open end; parts lying on top of the hole (their bores on the same axis) count as clamped, and the <b>length</b> is suggested from their thickness plus the thread engagement (1 × d in steel, 1.5 × d in aluminium, 2.5 × d in plastic), rounded up to a standard length and limited by the hole depth.</li>
   <li><b>A plain through hole</b> takes the largest screw that passes it, with a <b>nut on the far side</b>; <i>Head on the other side</i> turns the joint round. <b>Washer</b> adds one under the head (and under the nut).</li>
   <li>Property classes 4.8, 8.8, 10.9, 12.9 and A2-70; the panel shows the proof and breaking load and warns when size, length or engagement do not fit the hole.</li>

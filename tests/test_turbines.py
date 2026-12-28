@@ -221,7 +221,7 @@ class Panel(unittest.TestCase):
         self.assertIn("Kaplan", panel.info.text())
         panel._inputs["hub_d"].setValue(195.0)
         self.assertFalse(panel.refresh())
-        self.assertIn("hub", panel.info.text().lower())
+        self.assertIn("hub", panel.message.text().lower())
 
 
 if __name__ == "__main__":

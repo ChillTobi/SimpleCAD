@@ -14894,6 +14894,7 @@ class View3D(QGLWidget):
         self.setFocusPolicy(Qt.StrongFocus)
         screen = QApplication.primaryScreen().availableGeometry()     # a tool panel fits beside it
         self.setMinimumSize(min(ui_px(600), screen.width() // 4), min(ui_px(500), screen.height() // 2))
+        self.see_through = set()                 # ids of the parts drawn transparent for a preview
 
     BLINK_MS = 5000
 
@@ -16119,7 +16120,8 @@ class View3D(QGLWidget):
         objs = [o for o in self.state.get("objects", [])
                 if o["type"] in ("extrusion", "imported") and entry_visible(o) and "solid" in o]
         def opacity(entry):
-            return max(0.0, min(1.0, float(entry.get("opacity", 1.0))))
+            shown = max(0.0, min(1.0, float(entry.get("opacity", 1.0))))
+            return min(shown, 0.3) if id(entry) in self.see_through else shown
 
         def transparent_depth(entry):
             mesh = entry["solid"]
@@ -34830,6 +34832,12 @@ class ElementPanel(QWidget):
         self.info.setWordWrap(True)
         self.info.setStyleSheet("font-size:9pt;")
         self.body.addWidget(self.info)
+        self.message = QLabel()             # what is wrong (the dock shows it above its buttons)
+        self.message.setTextFormat(Qt.PlainText)
+        self.message.setWordWrap(True)
+        self.message.setStyleSheet("color:#ffc46b;font-size:9pt;")
+        self.message.hide()
+        self.body.addWidget(self.message)
         note = QLabel(self.NOTE)
         note.setWordWrap(True)
         note.setStyleSheet("color:#aab2bd;font-size:9pt;")
@@ -34837,8 +34845,18 @@ class ElementPanel(QWidget):
         self.body.addStretch(1)
         for box in self.findChildren(QCheckBox):
             _style_checkbox_like_explorer(box)
+        for field in self.findChildren((QComboBox, QAbstractSpinBox)):
+            field.setFocusPolicy(Qt.StrongFocus)
+            field.installEventFilter(self)
         self.fit_fields()
         self.show_rows(self.parameters())
+
+    def eventFilter(self, field, event):
+        """The wheel that scrolls the panel changes a value only in the field that has the focus."""
+        if event.type() == QEvent.Wheel and not field.hasFocus():
+            event.ignore()                                   # goes on to the scroll area
+            return True
+        return super().eventFilter(field, event)
 
     def fit_fields(self):
         fields = self.findChildren((QComboBox, QAbstractSpinBox))
@@ -34911,12 +34929,18 @@ class ElementPanel(QWidget):
         except ValueError as ex:
             self.show_error(ex)
             return False
-        self.info.setText("\n".join([*lines, "", *(f"⚠ {text}" for text in warnings)]).rstrip())
+        self.info.setText("\n".join(lines).rstrip())
+        self._show_message(warnings)
         return True
 
     def show_error(self, text):
-        self.info.setText(f"⚠ {text}")
+        self.info.clear()
+        self._show_message([text])
         self._clear_curve()
+
+    def _show_message(self, texts):
+        self.message.setText("\n".join(f"⚠ {text}" for text in texts))
+        self.message.setVisible(bool(texts))
 
     def _clear_curve(self):
         if self.curve is not None:
@@ -35863,6 +35887,7 @@ class FastenerPanel(ElementPanel):
         p = fastener_parameters(parameters)
         super().__init__(p)
         self.fit = None
+        self._no_hole = False               # the face clicked last belongs to no hole
         self._auto_length = False
         self.target = QLabel()
         self.target.setWordWrap(True)
@@ -35916,6 +35941,7 @@ class FastenerPanel(ElementPanel):
     def set_fit(self, fit):
         """Another hole (or none): size, length, nut and side start from it."""
         self.fit = fit
+        self._no_hole = False
         self._auto_length = fit is not None
         for box in (self.size, self.nut, self.flip):
             box.blockSignals(True)
@@ -35927,6 +35953,11 @@ class FastenerPanel(ElementPanel):
         for box in (self.size, self.nut, self.flip):
             box.blockSignals(False)
         self._edited()
+
+    def set_no_hole(self, no_hole):
+        if self._no_hole != no_hole:
+            self._no_hole = no_hole
+            self.show_rows(self.parameters())
 
     def active_fit(self):
         if self.fit is not None and self.flip.isChecked() and self.fit.get("flipped"):
@@ -35948,15 +35979,16 @@ class FastenerPanel(ElementPanel):
         self.nut.setVisible(screw and fit is not None and fit["through"] and not fit["threaded"])
         self.flip.setVisible(self.fit is not None and self.fit.get("flipped") is not None)
         if fit is None:
-            self.target.setText("No hole chosen: the part is made at the origin. To place it, "
-                                "click the face of a hole in the 3-D view.")
+            text = ("No hole chosen: the part is made at the origin. To place it, "
+                    "click the face of a hole in the 3-D view.")
         else:
             what = "threaded hole" if fit["threaded"] else "through hole" if fit["through"] else "blind hole"
             text = (f"<b>{html.escape(fit['host'])}</b>: {what} Ø {fit['diameter']:.2f} mm, "
                     f"{fit['depth']:.2f} mm deep")
             if fit["clamped"] > 1e-6:
                 text += f"; {fit['clamped']:.2f} mm of parts clamped on top"
-            self.target.setText(text)
+        self.target.setText(text + ("<br>⚠ The face you clicked is not the inside of a hole."
+                                    if self._no_hole else ""))
         if screw and self._auto_length:
             try:
                 length = self.plan()["length"]
@@ -36008,7 +36040,8 @@ class FastenerPanel(ElementPanel):
             taken.add(entry["name"])
         made = ", ".join(entry["name"] for entry in entries)
         if self.fit is None:
-            return f"{made}: made at the origin. Click the face of a hole to place a fastener in it"
+            return (f"{made}: made at the origin. To place a fastener in a hole, click the "
+                    "face of the hole while the Fastener panel is open")
         return f"{made} placed in {self.fit['host']}" + (
             " · right-click the screw → Joint check for torque, preload and safety factors"
             if p["kind"] in FASTENER_SCREWS else "")
@@ -44619,8 +44652,8 @@ class MainWindow(ToolbarRows, QMainWindow):
         self.act_fastener=QAction(QIcon(os.path.join(icon_dir, "fastener.png")),
                                   "Fastener", self, triggered=self._create_fastener,
                                   toolTip="Fastener - Screw, nut, washer or heat-set insert in a "
-                                          "standard size. Click the face of a hole first: the size "
-                                          "follows the hole and the screw is placed in it")
+                                          "standard size. Click the face of a hole while its panel is "
+                                          "open: the size follows the hole and the screw is placed in it")
         self.act_extrude=QAction(QIcon(os.path.join(icon_dir, "extrusion.png")), "Extrusion", self,
                                  triggered=self._open_extrude_panel,
                                  toolTip="Extrusion — Extrude the selected sketch")
@@ -47843,11 +47876,13 @@ class MainWindow(ToolbarRows, QMainWindow):
         self._last_elements = {}            # the values each tool was last used with
         self._element_timer = QTimer(self); self._element_timer.setSingleShot(True)
         self._element_timer.setInterval(150)
-        self._element_timer.timeout.connect(self._update_element_preview)
+        self._element_timer.timeout.connect(
+            lambda: self._when_released(self._element_timer, self._update_element_preview))
         # the curves take up to a second: they wait until the shape is on the screen
         self._element_results_timer = QTimer(self); self._element_results_timer.setSingleShot(True)
         self._element_results_timer.setInterval(120)
-        self._element_results_timer.timeout.connect(self._update_element_results)
+        self._element_results_timer.timeout.connect(
+            lambda: self._when_released(self._element_results_timer, self._update_element_results))
         self._dock_element = QDockWidget("Machine element", self)
         self._dock_element.setObjectName("dock_element")
         self._dock_element.setFeatures(QDockWidget.DockWidgetMovable)
@@ -47856,17 +47891,27 @@ class MainWindow(ToolbarRows, QMainWindow):
         self._element_scroll = QScrollArea()
         self._element_scroll.setWidgetResizable(True)
         self._element_scroll.setFrameShape(QFrame.NoFrame)
+        self._element_scroll.setFocusPolicy(Qt.NoFocus)
         self._element_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         layout.addWidget(self._element_scroll, 1)
         self.btn_element_ok = QPushButton("✔ Create")
         self.btn_element_ok.clicked.connect(self._confirm_element)
-        cancel = QPushButton("Cancel"); cancel.clicked.connect(self._cancel_element)
-        buttons = _right_aligned_buttons([self.btn_element_ok, cancel], 2)    # (below the scrolled part)
+        self.btn_element_cancel = QPushButton("Cancel")
+        self.btn_element_cancel.clicked.connect(self._cancel_element)
+        buttons = _right_aligned_buttons([self.btn_element_ok, self.btn_element_cancel], 2)
         buttons.setContentsMargins(8, 0, 8, 0)
-        layout.addLayout(buttons)
+        layout.addLayout(buttons)                            # (they stay below the scrolled part)
         self._dock_element.setWidget(widget)
         self.addDockWidget(Qt.RightDockWidgetArea, self._dock_element)
         self._dock_element.hide()
+
+    @staticmethod
+    def _when_released(timer, update):
+        """A slow part must not hold up the arrow button being pressed: it would step twice."""
+        if QApplication.mouseButtons() != Qt.NoButton:
+            timer.start()
+        else:
+            update()
 
     def _create_bearing(self, _checked=False):
         """Bearing tool (Phase 5): a standard bearing from the library as a part of its own at
@@ -47910,6 +47955,7 @@ class MainWindow(ToolbarRows, QMainWindow):
     def _open_element_tool(self, kind):
         preview = self._element_preview
         if preview is not None and preview["kind"] == kind:
+            self._expand_element_dock()
             self._show_compact_dock(self._dock_element); return
         if self._busy():
             return
@@ -47919,15 +47965,28 @@ class MainWindow(ToolbarRows, QMainWindow):
         panel = ELEMENT_PANELS[kind](self._last_elements.get(kind))
         self._element_preview = {"kind": kind, "panel": panel, "entries": [], "key": None, "results": None,
                                  "host": None, "size_kind": None}
+        self._expand_element_dock()
         self._dock_element.setWindowTitle(panel.TITLE)
         self._element_scroll.setMinimumWidth(0)
         self._element_scroll.setWidget(panel)
+        panel.message.setContentsMargins(8, 0, 8, 0)
+        self._dock_element.widget().layout().insertWidget(1, panel.message)       # (always in sight)
         panel.fit_fields()                                   # (now in the window's style)
+        fields = [field for kind_ in (QComboBox, QAbstractSpinBox, QCheckBox, QPlainTextEdit)
+                  for field in panel.findChildren(kind_)]
+        last = max(fields, key=lambda field: panel.form.indexOf(field))
+        QWidget.setTabOrder(last, self.btn_element_ok)
+        QWidget.setTabOrder(self.btn_element_ok, self.btn_element_cancel)
+        self._st(f"{panel.TITLE}: the preview follows the values; Create makes the parts, Esc cancels")
         self._pick_element_host()
         panel.changed.connect(self._queue_element_preview)
         self._fit_element_panel()
         self._show_compact_dock(self._dock_element)
         self._update_element_preview()
+
+    def _expand_element_dock(self):
+        if self._dock_collapse_states[self._dock_element]["collapsed"]:
+            self._dock_collapse_buttons[self._dock_element].click()
 
     def _fit_element_panel(self):
         """The panel is as wide as its widest row was so far, so it does not jump with the rows shown."""
@@ -47955,8 +48014,11 @@ class MainWindow(ToolbarRows, QMainWindow):
             p = panel.parameters()
             key = panel.shape_key(p)
             if preview["key"] != key:
+                in_view = self._element_in_view()
                 self._show_element_parts(panel.build(p))
                 preview["key"] = key
+                if in_view and not self._element_in_view():  # (grown out of it)
+                    preview["size_kind"] = None
         except Exception as ex:                       # (bad values, or manifold3d missing / failing)
             self._element_failed(f"Preview unavailable: {ex}" if not isinstance(ex, ValueError) else ex)
             return
@@ -47964,6 +48026,7 @@ class MainWindow(ToolbarRows, QMainWindow):
         if preview["host"] is None and preview["size_kind"] != (panel.size_kind(p),):
             preview["size_kind"] = (panel.size_kind(p),)
             self._show_element_in_view()
+        self._see_through_to_element()
         self.view3d.update()
         self._element_results_timer.start()
 
@@ -48016,25 +48079,56 @@ class MainWindow(ToolbarRows, QMainWindow):
             self.view3d.release_buffers(entry)
         self.state["objects"][:] = [e for e in self.state["objects"]
                                     if not any(e is t for t in preview["entries"])]
+        if any(self.state.get("selected") is t for t in preview["entries"]):
+            self.state["selected"] = None
         preview["entries"], preview["key"], preview["results"] = [], None, None
+        self.view3d.see_through = set()
         self.view3d.update()
+
+    def _see_through_to_element(self):
+        """Parts that would hide the preview inside them are drawn transparent meanwhile."""
+        preview, hiding = self._element_preview, set()
+        if preview is not None and preview["entries"] and preview["host"] is None:
+            bounds = [entry_bounds(entry) for entry in preview["entries"]]
+            lo, hi = np.min([b[0] for b in bounds], axis=0), np.max([b[1] for b in bounds], axis=0)
+            for other in self.state["objects"]:
+                box = None if other.get("preview") or not entry_visible(other) else entry_bounds(other)
+                if box is not None:
+                    common = np.clip(np.minimum(hi, box[1]) - np.maximum(lo, box[0]), 0.0, None)
+                    if np.prod(common) > 0.5 * np.prod(hi - lo):
+                        hiding.add(id(other))
+        self.view3d.see_through = hiding
+
+    def _element_in_view(self):
+        """Whether the whole preview is in the view now."""
+        points = self._element_on_screen()
+        return points is not None and (points >= 0.0).all() and \
+            (points <= (self.view3d.width(), self.view3d.height())).all()
+
+    def _element_on_screen(self):
+        """Where the corners of the preview's box are in the view; None without preview or view."""
+        entries, view = self._element_preview["entries"], self.view3d
+        if not entries or view._mvp is None:
+            return None
+        bounds = [entry_bounds(entry) for entry in entries]
+        lo, hi = np.min([b[0] for b in bounds], axis=0), np.max([b[1] for b in bounds], axis=0)
+        points, valid = view._project([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1])
+                                       for z in (lo[2], hi[2])])
+        return points if valid.all() else None
 
     def _show_element_in_view(self):
         """Brings the preview into the view when it is out of it or, with nothing else to see, too
         small. (With a model in the view the zoom stays: the hole for a fastener is picked there.)"""
         preview, view = self._element_preview, self.view3d
-        entries, bounds = preview["entries"], [entry_bounds(entry) for entry in preview["entries"]]
+        entries = preview["entries"]
         others = [o for o in self.state["objects"] if not o.get("preview") and entry_visible(o)
                   and entry_bounds(o) is not None]
         if others and preview["kind"] == "fastener":
             return
-        if view._mvp is not None:
-            lo, hi = np.min([b[0] for b in bounds], axis=0), np.max([b[1] for b in bounds], axis=0)
-            corners = np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])])
-            points, valid = view._project(corners)
-            seen = valid.all() and (points >= 0.0).all() and (points <= (view.width(), view.height())).all()
-            large = float(np.ptp(points, axis=0).max()) > 0.25 * min(view.width(), view.height())
-            if seen and (others or large):
+        if self._element_in_view():
+            large = float(np.ptp(self._element_on_screen(), axis=0).max()) > \
+                0.25 * min(view.width(), view.height())
+            if others or large:
                 return
         self._fit_entries(others + entries)
 
@@ -48042,6 +48136,7 @@ class MainWindow(ToolbarRows, QMainWindow):
         preview = self._element_preview
         if preview is None or not self.btn_element_ok.isEnabled():
             return
+        self._flush_import_position_history()                # (a part just moved: a step of its own)
         preview["panel"].setFocus()                          # (a value still being typed counts)
         self._update_element_preview()
         if self.btn_element_ok.isEnabled() and preview["results"] != preview["panel"].parameters():
@@ -48082,7 +48177,10 @@ class MainWindow(ToolbarRows, QMainWindow):
 
     def _close_element_tool(self):
         self._element_timer.stop(); self._element_results_timer.stop()
+        message = self._element_preview["panel"].message
+        message.hide(); message.deleteLater()                # (the rest goes with the next panel)
         self._element_preview = None
+        self.view3d.see_through = set()
         self._dock_element.hide()
 
     def _create_gear_pump(self, _checked=False):
@@ -48460,7 +48558,10 @@ class MainWindow(ToolbarRows, QMainWindow):
             return
         preview = self._element_preview
         chosen, host = self._fastener_face(), preview["host"]
-        if chosen is None or (host is not None and host[0] is chosen[0] and host[1] == chosen[1]):
+        if chosen is None:
+            return
+        if host is not None and host[0] is chosen[0] and host[1] == chosen[1]:
+            preview["panel"].set_no_hole(False)
             return
         rx, rz = math.radians(self.view3d.rot_x), math.radians(self.view3d.rot_z)
         Rz = np.array([[math.cos(rz), -math.sin(rz), 0], [math.sin(rz), math.cos(rz), 0], [0, 0, 1]])
@@ -48470,6 +48571,8 @@ class MainWindow(ToolbarRows, QMainWindow):
         if fit is not None:
             preview["host"] = (*chosen, view_dir)
             preview["panel"].set_fit(fit)
+        else:
+            preview["panel"].set_no_hole(True)
 
     def _refit_element_host(self):
         """The hole as it is now: its part may have been moved or renamed since it was chosen."""
@@ -48480,6 +48583,7 @@ class MainWindow(ToolbarRows, QMainWindow):
         if fit is None:
             self._element_preview["host"] = None
             panel.set_fit(None)
+            self._st("The hole is no longer there: the parts are at the origin now")
         else:
             panel.fit = fit
             panel.show_rows(panel.parameters())
@@ -52554,8 +52658,8 @@ class MainWindow(ToolbarRows, QMainWindow):
         for entry in objects:
             if entry["type"] not in ("sketch", "imported", "surface", "technical_drawing",
                                      "assembly", "thermal", "cam") or \
-                    entry.get("parent") is not None:
-                continue
+                    entry.get("parent") is not None or entry.get("preview"):
+                continue                                     # (a tool's preview is no part yet)
             pair_id = profile_pairs.get(id(entry))
             if pair_id is None:
                 add(entry, None)
@@ -54051,6 +54155,7 @@ class MainWindow(ToolbarRows, QMainWindow):
             self._mesh_position_timer = QTimer(self); self._mesh_position_timer.setSingleShot(True)
             self._mesh_position_timer.timeout.connect(self._record_import_position_history)
         self._dirty=True; self._update_title()
+        self._queue_element_preview()                        # (a fastener follows its part)
         self._mesh_position_timer.start(400)
 
     def _record_import_position_history(self):

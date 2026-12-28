@@ -12,7 +12,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import numpy as np  # noqa: E402
 import test_fasteners as fasteners  # noqa: E402
 from test_fasteners import cad  # noqa: E402
-from PyQt5.QtCore import Qt  # noqa: E402
+from PyQt5.QtCore import QPoint, QPointF, Qt  # noqa: E402
+from PyQt5.QtGui import QWheelEvent  # noqa: E402
 from PyQt5.QtTest import QTest  # noqa: E402
 from PyQt5.QtWidgets import QApplication, QDialog  # noqa: E402
 
@@ -157,7 +158,7 @@ class Tools(Case):
         self.update()
         self.assertEqual(self.objects, [])
         self.assertFalse(self.window.btn_element_ok.isEnabled())
-        self.assertTrue(panel.info.text().startswith("⚠"))
+        self.assertTrue(panel.message.text().startswith("⚠"))
         self.window._confirm_element()
         self.assertEqual(self.objects, [])
         panel._inputs["hub_d"].setValue(40.0)
@@ -201,6 +202,87 @@ class Tools(Case):
             self.open("bearing"); self.window._confirm_element()
             self.assertEqual(self.objects[-1]["name"], expected)
 
+    def tree_names(self):
+        tree = self.window.obj_tree
+        return [tree.topLevelItem(i).text(0).split(" ", 1)[1] for i in range(tree.topLevelItemCount())]
+
+    def test_explorer_leaves_the_preview_out(self):
+        """also when it is built anew while the panel is open (it kept rows of a cancelled preview)"""
+        plate = self.add_block("Plate", (30, 30, 10), 0, 6.6)
+        for kind in KINDS:
+            with self.subTest(kind):
+                self.open(kind)
+                self.window._rename_entry(plate, f"Plate {kind}")
+                self.assertEqual(self.tree_names(), [f"Plate {kind}"])
+                self.window.state["selected"] = next(o for o in self.objects if o.get("preview"))
+                self.window._cancel_element()
+                self.assertIsNone(self.window.state["selected"])
+                self.window._rebuild_tree()
+                self.assertEqual(self.tree_names(), [f"Plate {kind}"])
+
+    def test_reason_stays_in_sight(self):
+        """errors and warnings stand above the buttons, not at the end of the scrolled fields"""
+        panel = self.open("fan")
+        self.update()
+        self.assertFalse(panel.isAncestorOf(panel.message))
+        self.assertFalse(panel.message.isHidden())                   # (a warning with the first values)
+        panel._inputs["blades"].setValue(12)
+        self.update()
+        self.assertTrue(panel.message.text().startswith("⚠"))
+        self.assertFalse(panel.message.isHidden())
+        panel = (self.window._cancel_element(), self.open("wing"))[1]
+        self.assertTrue(panel.message.isHidden())
+
+    def test_wheel_scrolls_the_panel(self):
+        panel = self.open("wing")
+        for key in ("span", "fluid"):
+            box = panel._inputs[key]
+            before = box.value() if key == "span" else box.currentIndex()
+            event = QWheelEvent(QPointF(5, 5), QPointF(5, 5), QPoint(0, -120), QPoint(0, -120), Qt.NoButton,
+                                Qt.NoModifier, Qt.NoScrollPhase, False)
+            QApplication.sendEvent(box, event)
+            self.assertEqual(box.value() if key == "span" else box.currentIndex(), before)
+
+    def test_part_around_the_preview_is_transparent(self):
+        self.add_block("Around", (200, 200, 100), -50, 5.0)
+        aside = self.add_block("Aside", (20, 20, 20), 300, 5.0)
+        view = self.window.view3d
+        self.open("bearing")
+        self.assertEqual(view.see_through, {id(self.objects[0])})
+        self.assertNotIn(id(aside), view.see_through)
+        self.assertEqual(self.objects[0].get("opacity", 1.0), 1.0)   # (only drawn so)
+        self.window._cancel_element()
+        self.assertEqual(view.see_through, set())
+
+    def test_collapsed_panel_opens_again(self):
+        window = self.window
+        self.open("bearing")
+        window._dock_collapse_buttons[window._dock_element].click()
+        window._cancel_element()
+        self.open("spring")
+        self.assertFalse(window._dock_collapse_states[window._dock_element]["collapsed"])
+
+    def test_tab_goes_from_the_last_field_to_create(self):
+        for kind in KINDS:
+            with self.subTest(kind):
+                panel, window = self.open(kind), self.window
+                before = window.btn_element_ok.previousInFocusChain()
+                while not before.focusPolicy() & Qt.TabFocus or before.isHidden():
+                    before = before.previousInFocusChain()
+                self.assertTrue(panel.isAncestorOf(before))
+                self.assertIs(window.btn_element_ok.nextInFocusChain(), window.btn_element_cancel)
+                window._cancel_element()
+
+    def test_pressed_button_is_not_held_up(self):
+        """a slow part built while an arrow is pressed would let it step twice"""
+        panel = self.open("spring")
+        panel._inputs["turns"].setValue(20.0)
+        with mock.patch.object(QApplication, "mouseButtons", return_value=Qt.LeftButton), \
+                mock.patch.object(self.window, "_update_element_preview") as update:
+            self.window._element_timer.timeout.emit()
+            update.assert_not_called()
+        self.assertTrue(self.window._element_timer.isActive())
+
 
 class Fastener(Case):
     def test_hole_chosen_before_and_after(self):
@@ -233,8 +315,10 @@ class Fastener(Case):
         self.assertIn("click the face of a hole", panel.target.text())
         self.window._select_face(plate, next(i for i, f in enumerate(plate["faces"]) if f.get("planar")))
         self.assertIsNone(panel.fit)
+        self.assertIn("not the inside of a hole", panel.target.text())
         self.click_hole(plate)
         self.assertEqual(panel.fit["host"], "Plate")
+        self.assertNotIn("not the inside of a hole", panel.target.text())
         self.window._deselect()                                      # the hole stays chosen
         self.assertEqual(panel.fit["host"], "Plate")
 
@@ -257,6 +341,29 @@ class Fastener(Case):
         self.assertIsNone(panel.fit)
         self.window._confirm_element()
         self.assertNotIn("host", self.objects[0]["fastener"])
+
+    def test_part_moved_in_the_properties(self):
+        """the preview goes along at once, and moving is an undo step of its own"""
+        plate = self.add_block("Plate", (30, 30, 10), 0, 6.6)
+        for face in plate["faces"]:                                  # as an imported STEP part has them
+            if face.get("planar"):
+                face.update(frame=[[0.0, 0.0, 0.0], [1, 0, 0], [0, 1, 0], [0, 0, 1]], boundary=[])
+        plate.update(mesh_vertices=[list(v) for v in plate["solid"][0]], mesh_faces=plate["faces"],
+                     triangles=plate["solid"][1], position=[0.0] * 3, rotation=[0.0] * 3)
+        self.window._proj_hist.reset(self.window._project_state())
+        self.click_hole(plate)
+        self.open("fastener")
+        self.window._select_entry(plate)
+        self.window.import_position[0].setValue(40.0)
+        self.assertEqual(plate["position"][0], 40.0)
+        self.assertTrue(self.window._element_timer.isActive())
+        self.update()
+        for entry in (o for o in self.objects if o.get("preview")):
+            self.assertAlmostEqual(entry["position"][0], 40.0, places=3)
+        self.window._confirm_element()
+        self.assertEqual(len(self.objects), 3)
+        self.window._undo()
+        self.assertEqual([o["position"][0] for o in self.objects], [40.0])
 
     def test_click_goes_through_the_preview(self):
         plate = self.add_block("Plate", (30, 30, 10), 0, 6.6)

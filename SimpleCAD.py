@@ -35878,16 +35878,96 @@ def fastener_fit(hole, objects, view_dir=None, counted=None):
     return result
 
 
-def fastener_fit_apart(fit, apart):
-    """A fastener_fit whose nut (or head) side is further away than the parts stacked on the hole
-    reach, on a part behind a gap: `apart` = (distance, the direction the head points), or None."""
-    if fit is None or apart is None or not fit.get("flipped"):
+def fastener_fit_apart(fit, up, under):
+    """A fastener_fit for a joint whose nut side is at the point `under` instead of at the end of
+    the parts stacked on the hole: a part behind a gap is clamped too, or a hidden one. `up`: the
+    direction the head points."""
+    if fit is None or under is None or not fit.get("flipped"):
         return fit
-    distance, up = apart
     ends = [dict(end) for end in (fit, fit["flipped"])]
-    for end in ends:
-        end["behind" if float(end["axis"] @ up) > 0.0 else "clamped"] += distance
+    end = next((x for x in ends if float(x["axis"] @ up) > 0.9999), None)
+    if end is None:
+        return fit
+    far = end["start"] - end["axis"] * (end["depth"] + end["behind"])
+    distance = float((far - under) @ up)
+    if abs(distance) < 1e-6 or end["clamped"] + end["depth"] + end["behind"] + distance < 0.1:
+        return fit
+    for x in ends:
+        x["behind" if x is end else "clamped"] += distance
     return dict(ends[0], flipped=ends[1])
+
+
+def _spans_along(V, T, base, up, u, v, points):
+    """Where the lines through `points` (N×2, along u and v from `base`) in the direction `up` run
+    inside a closed mesh: per line [(from, to)], heights above `base`."""
+    rel = np.asarray(V, float).reshape(-1, 3) - base
+    flat, height = np.column_stack((rel @ u, rel @ v)), rel @ up
+    T = np.asarray(T, int).reshape(-1, 3)
+    corners = flat[T]
+    near = np.all(corners.min(1) <= points.max(0), axis=1) & np.all(corners.max(1) >= points.min(0), axis=1)
+    corners, heights = corners[near], height[T[near]]
+    e1, e2 = corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]
+    area = e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0]
+    solid = np.abs(area) > 1e-12
+    corners, heights, e1, e2, area = corners[solid], heights[solid], e1[solid], e2[solid], area[solid]
+    lines = []
+    for point in points:
+        d = point - corners[:, 0]
+        b = (d[:, 0] * e2[:, 1] - d[:, 1] * e2[:, 0]) / area
+        c = (e1[:, 0] * d[:, 1] - e1[:, 1] * d[:, 0]) / area
+        hit = (b >= 0) & (c >= 0) & (b + c <= 1)
+        at = np.sort(heights[hit, 0] + b[hit] * (heights[hit, 1] - heights[hit, 0]) +
+                     c[hit] * (heights[hit, 2] - heights[hit, 0]))
+        lines.append([(float(x), float(y)) for x, y in zip(at[::2], at[1::2]) if y - x > 1e-6])
+    return lines
+
+
+def fastener_nut_rests(solids, under, up, radius, reach):
+    """Where a nut (or its washer) that stood at the point `under` comes to rest on the `solids`
+    [(solid entry, shown)]: there, if a part still has its face there; at the end of what was put in
+    front of it; else at the next face towards the head, less than `reach` away. `radius`: a circle
+    on which it bears. A hidden solid counts, unless it is in the same place as one that is shown
+    (an older version of it). None when it finds no face."""
+    up = np.asarray(up, float)
+    u = _unit(np.cross(up, np.eye(3)[int(np.argmin(np.abs(up)))]))
+    v = np.cross(up, u)
+    angles = np.arange(12) * math.pi / 6.0 + 0.2
+    points = radius * np.column_stack((np.cos(angles), np.sin(angles)))
+    lines = [[] for _ in points]
+    for entry, shown in sorted(solids, key=lambda item: not item[1]):
+        spans = _spans_along(*entry["solid"][:2], under, up, u, v, points)
+        if not shown and sum(any(min(b, d) - max(a, c) > 0.3 for a, b in own for c, d in line)
+                             for own, line in zip(spans, lines)) >= 3:
+            continue
+        for line, own in zip(lines, spans):
+            line.extend(own)
+    for index, line in enumerate(lines):
+        merged = []
+        for low, high in sorted(line):
+            if merged and low < merged[-1][1] + 0.02:
+                merged[-1][1] = max(merged[-1][1], high)
+            else:
+                merged.append([low, high])
+        lines[index] = merged
+
+    def material(height):
+        return sum(any(low < height < high for low, high in line) for line in lines)
+
+    def is_face(height):
+        return material(height + 0.04) >= 3 and material(height - 0.04) < 3
+    if is_face(0.0):
+        return under
+    faces = []
+    for low in sorted(low for line in lines for low, _high in line):
+        if not faces or low > faces[-1] + 0.04:
+            faces.append(low)
+    faces = [height for height in faces if is_face(height)]
+    if material(-0.04) >= 3:                                 # something is in front of it
+        for height in reversed([height for height in faces if height < 0.0]):
+            if sum(any(height - 0.6 < high < height - 0.01 for _low, high in line) for line in lines) < 3:
+                return under + up * height
+        return None
+    return next((under + up * height for height in faces if 0.0 < height < reach), None)
 
 
 def fastener_plan(parameters, fit, washer=False, nut=False):
@@ -48327,25 +48407,49 @@ class MainWindow(ToolbarRows, QMainWindow):
                     rank = (*found.pop("rank"), own, counted is shown)
                     if best is None or rank > best[0]:
                         best = rank, dict(found, host=host, counted=counted)
-                if best is not None and best[0][:3] == (len(mates), len(mates), 0) and best[0][3]:
+                if best is not None and best[0][:5] == (len(mates), True, len(mates), 0, True):
                     break                            # (everything there is in this hole)
             if best is not None:
                 return dict(edit, data=main["fastener"], title=main["name"], host_there=clamps(main),
                             home_counted=best[1]["counted"], roles=tuple(best[1]["members"]), **best[1])
         return dict(edit, data=entry["fastener"], title=entry["name"], members={"main": entry},
                     roles=("main",), host=None, fit=None, flip=False, washer=False, nut=False, counted=None,
-                    home_counted=None, apart=None, host_there=clamps(entry))
+                    home_counted=None, nut_at=None, host_there=clamps(entry))
+
+    def _nut_under(self, nut, fit):
+        """Where the nut of an edited joint rests now: `nut` = {"under" (where it or its washer
+        stood), "up" (to the head), "seat" (the head), "radius" (it bears on)}. When the hole has
+        been moved aside or turned since (`fit`), it is looked for as far from the head as it was."""
+        under, up = nut["under"], nut["up"]
+        reach = float((nut["seat"] - under) @ up)
+        if fit is not None:
+            for end in (fit, fit.get("flipped")):
+                if end is not None and float(end["axis"] @ nut["up"]) > 0.0:
+                    off = under - end["start"]
+                    off = off - (off @ end["axis"]) * end["axis"]
+                    if float(end["axis"] @ up) < 0.9999 or float(np.linalg.norm(off)) > 0.05:
+                        up = end["axis"]
+                        under = end["start"] + up * (end["clamped"] - reach)
+                    reach = max(reach, float((end["start"] - under) @ up))
+                    break
+        solids = [(o, entry_visible(o)) for o in self.state["objects"]
+                  if _assembly_is_solid(o) and not o.get("fastener") and not o.get("preview")]
+        return fastener_nut_rests(solids, under, up, nut["radius"], reach)
+
+    def _fastener_fit_edited(self, fit, edit):
+        """The hole of an edited joint with its nut where it rests now."""
+        nut = edit["nut_at"] if edit is not None and not edit["moved"] else None
+        if fit is None or nut is None:
+            return fit
+        up = next((end["axis"] for end in (fit, fit.get("flipped"))
+                   if end is not None and float(end["axis"] @ nut["up"]) > 0.0), nut["up"])
+        return fastener_fit_apart(fit, up, self._nut_under(nut, fit))
 
     def _fastener_seats(self, entry, objects):
         """The holes around a fastener's axis: [(solid, face, view direction, its rotation)], its
         own part first."""
         seat, axis = fastener_frame(entry)
         size, name = entry["fastener"]["size"], entry["fastener"].get("host")
-        widest = 2.0 * size
-        if entry["fastener"]["kind"] in FASTENER_SCREWS:     # nut or washer would fall through a wider one
-            data = fastener_data(entry["fastener"])
-            washer = any((entry["fastener"].get(key) or {}).get("washer") for key in ("placed", "joint"))
-            widest = min(widest, 0.5 * (data["washer"][1] if washer else data["nut"][0]))
         found = []
         for solid in sorted((o for o in objects if _assembly_is_solid(o) and not o.get("fastener")),
                             key=lambda o: o["name"] != name):
@@ -48364,7 +48468,7 @@ class MainWindow(ToolbarRows, QMainWindow):
                     continue
                 around = rho[np.unique(T[ids])]
                 low, high = float(around.min()), float(around.max())
-                if high < widest and (high - low < 0.03 * high + 0.02 or threads):
+                if high < 2.0 * size and (high - low < 0.03 * high + 0.02 or threads):
                     faces.append((high, index))
             for _high, index in sorted(faces):
                 found.append((solid, index, axis, self._turned(solid)))
@@ -48373,7 +48477,8 @@ class MainWindow(ToolbarRows, QMainWindow):
     def _fastener_members(self, main, host, mates, counted):
         """The joint when the screw sits in this hole as the tool places it, else None: its parts
         {role: object} (some may have been deleted), "washer", "nut" and "flip" as in the panel,
-        "fit", and "rank": (parts found, those exactly in place, −missing ones)."""
+        "fit", "nut_at" (see _nut_under) and "rank": (parts found, the hole is narrow enough to hold
+        them, those exactly in place, −missing ones)."""
         solid, face, axis, _turned = host
         fit = self._fastener_fit_at(solid, face, axis, counted)
         if fit is None:
@@ -48395,50 +48500,36 @@ class MainWindow(ToolbarRows, QMainWindow):
             return any(o["fastener"]["kind"] == kind and float(theirs @ up) < -0.9999 and
                        float(np.linalg.norm(point - places[role])) < 0.02
                        for role, kind in (("nut", "nut"), ("far washer", "washer")) for o, point, theirs in frames)
-        rest = {}
-
-        def rests(places):
-            """whether a part has its face there, all round under the nut, with nothing in front"""
-            key = tuple(np.round(places["far washer"], 6)), tuple(np.round(places["nut"], 6))
-            if key not in rest:
-                radius = 0.45 * size["washer"][1] if key[0] != key[1] else 0.48 * size["nut"][0]
-                u = _unit(np.cross(up, np.eye(3)[int(np.argmin(np.abs(up)))]))
-                v = np.cross(up, u)
-                ring = [places["far washer"] + radius * (u * math.cos(a) + v * math.sin(a))
-                        for a in np.arange(6) * math.pi / 3.0 + 0.2]
-                behind, front = 0, 0
-                for o in self.state["objects"]:
-                    if not _assembly_is_solid(o) or o.get("fastener") or o.get("preview"):
-                        continue
-                    V = np.asarray(o["solid"][0], float).reshape(-1, 3)
-                    T = np.asarray(o["solid"][1], int).reshape(-1, 3)
-                    low, high = V.min(0) - 0.1, V.max(0) + 0.1
-                    for point in ring:
-                        if np.all(point > low) and np.all(point < high):
-                            behind += _drawing_point_inside(V, T, point + 0.04 * up)
-                            front += _drawing_point_inside(V, T, point - 0.04 * up)
-                rest[key] = behind >= 3 and front < 3
-            return rest[key]
         given, own_settings = main["fastener"].get("placed"), main["fastener"].get("joint")
-        sides = [nut_side(stored) for stored in (given, own_settings)
-                 if screw and stored and stored["thread"] == "nut"]
-        stored = given or own_settings or {}
-        placed_at = nut_side(stored) if screw and stored.get("thread") == "nut" else {}
-        apart = None                        # the nut rests on a part behind a gap: it belongs there
-        for side in (fit, fit.get("flipped")) if screw and fit["through"] and not fit["threaded"] else ():
-            if side is not None and float(side["axis"] @ up) > 0.9999:
-                far = side["start"] - side["axis"] * (side["depth"] + side["behind"])
-                for places in sides:
-                    distance = float((far - places["far washer"]) @ up)
-                    if apart is None and distance > 0.02 and stands(places) and rests(places):
-                        apart = distance, up
-        fit = fastener_fit_apart(fit, apart)
+        placed_at, nut, grip_then = {}, None, None
+        for stored in (given, own_settings) if screw else ():
+            if nut is None and stored and stored["thread"] == "nut":
+                places = nut_side(stored)
+                if not stands(places):
+                    continue
+                nut = {"under": places["far washer"], "up": up, "seat": seat, "radius":
+                       0.45 * size["washer"][1] if stored["washer"] else 0.48 * size["nut"][0]}
+                if stored is own_settings and given:         # (a thickness by hand: only if it is right)
+                    under = self._nut_under(nut, None)
+                    if under is None or float(np.linalg.norm(under - nut["under"])) > 1e-6:
+                        nut = None
+                        continue
+                placed_at, grip_then = places, stored["clamped"]
+        if nut is not None:
+            ends = [end["start"] - end["axis"] * (end["depth"] + end["behind"]) for end in (fit, fit["flipped"])
+                    if end is not None and float(end["axis"] @ up) > 0.9999]
+            if any(float(np.linalg.norm(end - nut["under"])) < 0.02 for end in ends):
+                nut = None                                   # (just where the tool puts it)
+            else:
+                fit = fastener_fit_apart(fit, up, self._nut_under(nut, fit))
+        wide = float(fit["diameter"]) > (size["washer"][1] if any(
+            (x or {}).get("washer") for x in (given, own_settings)) else size["nut"][0])
         best = None
         for flip in (False, True) if fit.get("flipped") else (False,):
             side = fit["flipped"] if flip else fit
             for washer in (True, False) if screw else (False,):
-                for nut in (True, False) if screw and side["through"] and not side["threaded"] else (False,):
-                    plan = fastener_roles(fastener_plan(main["fastener"], side, washer, nut)["parts"])
+                for with_nut in (True, False) if screw and side["through"] and not side["threaded"] else (False,):
+                    plan = fastener_roles(fastener_plan(main["fastener"], side, washer, with_nut)["parts"])
                     if washer and "washer" not in plan:
                         continue
                     members, exact, grip = {}, 0, None
@@ -48450,12 +48541,11 @@ class MainWindow(ToolbarRows, QMainWindow):
                         there = [o for o, off in fits if off < 0.02]
                         exact += bool(there)
                         if not there and role in placed_at:
-                            # the thickness has changed since: they are where the old face was
+                            # the parts have changed since: they are where the old face was
                             there = [o for o, point, _theirs in frames if any(o is x for x, _off in fits)
-                                     and float(np.linalg.norm(point - placed_at[role])) < 0.02
-                                     and not rests(placed_at)]
-                            grip = stored["clamped"] if there else grip
-                        if not there and role in ("nut", "far washer") and alone and not (placed_at and rests(placed_at)):
+                                     and float(np.linalg.norm(point - placed_at[role])) < 0.02]
+                            grip = grip_then if there else grip
+                        if not there and role in ("nut", "far washer") and alone and not placed_at:
                             # (not known where it was:) it is inside the plate, which became thicker
                             far = [o for o, point, _theirs in frames if any(o is x for x, _off in fits)
                                    and own and o["fastener"].get("host") == own
@@ -48467,10 +48557,10 @@ class MainWindow(ToolbarRows, QMainWindow):
                             break
                     if "main" not in members:
                         continue
-                    rank = (len(members), exact, len(members) - len(plan))
+                    rank = (len(members), not (screw and wide), exact, len(members) - len(plan))
                     if best is None or rank > best["rank"]:
-                        best = {"members": members, "washer": washer, "nut": nut, "flip": flip, "fit": fit,
-                                "grip": grip, "apart": apart, "rank": rank}
+                        best = {"members": members, "washer": washer, "nut": with_nut, "flip": flip, "fit": fit,
+                                "grip": grip, "nut_at": nut, "rank": rank}
         return best
 
     def _apply_element_edit(self, p):
@@ -49277,7 +49367,8 @@ class MainWindow(ToolbarRows, QMainWindow):
             if edit["host"] is not None and chosen[0] is edit["host"][0] and is_hole(home, edit["fit"]):
                 edit["counted"] = edit["home_counted"]
                 preview["host"] = (*chosen, direction, self._turned(chosen[0]))
-                panel.move_to(fastener_fit_apart(home, edit["apart"]), direction, False)
+                edit["moved"] = False
+                panel.move_to(self._fastener_fit_edited(home, edit), direction, False)
                 return
             fit = self._fastener_fit_at(*chosen, direction)
             if fit is not None and abs(float(fit["axis"] @ direction)) < 0.5:       # (a hole across)
@@ -49318,10 +49409,7 @@ class MainWindow(ToolbarRows, QMainWindow):
             self._st("The hole is no longer there: the parts are at the origin now" if edit is None else
                      "The hole is no longer there: the part stays where it was")
         else:
-            if edit is not None and edit["apart"] and not edit["moved"]:
-                distance, up = edit["apart"]
-                fit = fastener_fit_apart(fit, (distance, self._turned(entry) @ edit["host"][3].T @ up))
-            panel.fit = fit
+            panel.fit = self._fastener_fit_edited(fit, edit)
             panel.show_rows(panel.parameters())
 
     def _joint_check_entry(self, entry):

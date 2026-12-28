@@ -1065,6 +1065,68 @@ class EditFastener(Case):
         self.assertGreater(screw["position"][2], 69.0)
         self.assertEqual({o["fastener"]["host"] for o in parts if o["position"][2] > 45.0}, {"Other"})
 
+    def stack(self):
+        """three plates from 10 down to -20 on one joint with washers"""
+        body = self.add_block("Plate", (60, 40, 10), 0, 6.6)
+        middle = self.add_block("Middle", (60, 40, 10), -10, 6.6)
+        bottom = self.add_block("Bottom", (60, 40, 10), -20, 6.6)
+        _body, parts = self.place(True, True, True, body=body)
+        nut = next(o for o in parts if o["fastener"]["kind"] == "nut")
+        self.assertAlmostEqual(nut["position"][2], -21.6, 4)
+        return body, middle, bottom, parts[0], nut
+
+    def assert_nut_side(self, screw, nut, low):
+        self.assertAlmostEqual(nut["position"][2], low - 1.6, 4)
+        self.assertAlmostEqual(screw["fastener"]["joint"]["clamped"], 10.0 - low, 4)
+
+    def test_plate_behind_a_gap_changes(self):
+        """the nut follows it, and does not jump to the plate at the head"""
+        for low in (-19, -22):
+            for hidden in (False, True):
+                with self.subTest(low=low, hidden=hidden):
+                    self.put([])
+                    _body, middle, bottom, screw, nut = self.stack()
+                    if hidden:                               # it is still there, but not counted as a gap
+                        middle["visible"] = False
+                    else:
+                        self.objects.remove(middle)
+                    self.resize(bottom, low, -10); self.window._mark_dirty()
+                    self.window._edit_element(screw); self.apply_now()
+                    self.assert_nut_side(screw, nut, low)
+                    state = self.window._project_state()
+                    self.window._edit_element(nut); self.apply_now()
+                    self.assertEqual(self.window._project_state(), state)
+
+    def test_hidden_plate_at_the_nut_changes(self):
+        _body, _middle, bottom, screw, nut = self.stack()
+        bottom["visible"] = False
+        self.resize(bottom, -18, -10); self.window._mark_dirty()
+        self.window._edit_element(screw); self.apply_now()
+        self.assert_nut_side(screw, nut, -18)
+
+    def test_plate_moved_while_the_panel_is_open(self):
+        """with a gap: the nut stays on its plate, wherever that is"""
+        for name, low in (("Plate", -20), ("Bottom", -25)):
+            with self.subTest(name):
+                self.put([])
+                body, middle, bottom, screw, nut = self.stack()
+                self.objects.remove(middle); self.window._mark_dirty()
+                self.window._edit_element(screw)
+                moved = body if name == "Plate" else bottom
+                self.resize(moved, *((5, 15) if name == "Plate" else (-25, -15)))
+                self.window._mark_dirty(); self.apply_now()
+                self.assertAlmostEqual(nut["position"][2], low - 1.6, 4)
+                self.assertAlmostEqual(screw["position"][2], (15 if name == "Plate" else 10) + 1.6, 4)
+
+    def test_much_smaller_size_and_back(self):
+        """the hole is then wider than the nut, and the joint is still one"""
+        body, parts = self.place(False, True)
+        for size in (3.0, 6.0):
+            self.window._edit_element(parts[0])
+            self.assertEqual(len(self.window._element_preview["edit"]["members"]), 2)
+            self.panel.size.setCurrentIndex(self.panel.size.findData(size)); self.apply_now()
+            self.assertEqual({o["fastener"]["size"] for o in parts}, {size})
+
     def test_joint_with_a_gap_to_another_hole(self):
         """all its parts move there, without the gap; back in its own hole it is as before"""
         body = self.add_block("Plate", (60, 40, 10), 0, 6.6)

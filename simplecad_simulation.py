@@ -1094,6 +1094,10 @@ def study_refresh_component(component, objects, window=None):
             body["print"] = copy.deepcopy(old.get("print"))
         bodies.append(body)
     component["bodies"] = bodies
+    if isinstance(component.get("wing_of"), dict):          # the wind tunnel compares with the wing as it is
+        wing = (cad.assembly_find_source(component.get("source_name"), objects) or {}).get("wing")
+        if wing:
+            component["wing_of"] = cad.wing_parameters(wing)
 
 
 # ── face conditions and probes ────────────────────────────────────────────────

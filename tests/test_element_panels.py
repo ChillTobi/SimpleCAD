@@ -3,6 +3,7 @@ up in a panel at the right with a preview in the 3-D view.
 
 Run from the repository folder:   python -m unittest tests.test_element_panels
 """
+import json
 import sys
 import unittest
 import unittest.mock as mock
@@ -60,6 +61,13 @@ class Case(unittest.TestCase):
         self.window._rebuild_tree()
         self.window._mark_dirty()
         return body
+
+    def put(self, objects):
+        """these are the project's objects now"""
+        self.window.state.update(selected=None, selected_entry_ids=set(), sel_face=None, sel_faces=[])
+        self.window.state["objects"][:] = objects
+        self.window._rebuild_tree()
+        self.window._mark_dirty()
 
     def click_hole(self, body):
         face = next(i for i, f in enumerate(body["faces"]) if not f.get("planar"))
@@ -407,6 +415,287 @@ class Fastener(Case):
             self.assertTrue(hit is None or hit[1] is plate)
         self.window._confirm_element()
         self.assertIsNot(view._pick_face(np.array([4.0, 0.0, 50.0]), down)[1], plate)
+
+
+class Edit(Case):
+    """A finished part opens its panel again; its parts are changed in place."""
+
+    def make(self, kind, change=None):
+        before = list(self.objects)
+        self.open(kind)
+        if change is not None:
+            change(self.panel)
+        self.update()
+        self.window.btn_element_ok.click()
+        self.assertIsNone(self.window._element_preview)
+        return [o for o in self.objects if not any(o is b for b in before)]
+
+    def edit(self, entry):
+        self.window._edit_entry_obj(entry)
+        self.assertIsNotNone(self.window._element_preview, self.window.statusBar().currentMessage())
+        return self.panel
+
+    def apply(self):
+        self.update()
+        self.window.btn_element_ok.click()
+        self.assertIsNone(self.window._element_preview, self.window.statusBar().currentMessage())
+
+    def set(self, key, value):
+        self.panel._inputs[key].setValue(value)
+
+    def choose(self, key, value):
+        box = self.panel._inputs[key]
+        box.setCurrentIndex(box.findData(value))
+
+    CHANGES = {"spring": ("coil_d", 14.0), "fan": ("diameter", 150.0), "turbine": ("diameter", 400.0),
+               "wing": ("chord_root", 210.0), "magnet": ("coil_length", 33.0)}
+
+    def test_values_come_back(self):
+        """every tool: the panel has the values the part was made with, also after saving"""
+        for kind in KINDS:
+            with self.subTest(kind):
+                def change(panel):
+                    if kind in self.CHANGES:
+                        self.set(*self.CHANGES[kind])
+                self.make(kind, change)
+                data = self.window._project_data()
+                self.put(self.window._objects_from_data(json.loads(json.dumps(data))))
+                part = next(o for o in self.objects if kind in o)
+                was = self.window._last_elements[kind]
+                panel = self.edit(part)
+                self.assertEqual(self.window.btn_element_ok.text(), "✔ Apply")
+                now = panel.parameters()
+                for key, value in was.items():
+                    if isinstance(value, float):
+                        self.assertAlmostEqual(now[key], value, 3, key)
+                    else:
+                        self.assertEqual(now[key], value, key)
+                self.window._cancel_element()
+
+    def test_nothing_changed(self):
+        """opening, cancelling and applying without a change leave the project as it was"""
+        for kind in KINDS:
+            with self.subTest(kind):
+                part = self.make(kind)[0]
+                state, objects, last = self.window._project_state(), list(self.objects), \
+                    dict(self.window._last_elements)
+                for end in (self.window._cancel_element, self.window.btn_element_ok.click):
+                    self.edit(part); self.update()
+                    self.assertEqual(self.window._project_state(), state)        # also while it is open
+                    end()
+                    self.assertIsNone(self.window._element_preview)
+                    self.assertEqual(self.window._project_state(), state)
+                    self.assertTrue(all(a is b for a, b in zip(self.objects, objects)))
+                    self.assertEqual(self.window.view3d.replaced, set())
+                self.assertEqual(self.window._last_elements, last)
+
+    def test_changed_in_place(self):
+        """place, name, look and number of objects stay; one step back undoes it"""
+        for kind, (key, value) in self.CHANGES.items():
+            with self.subTest(kind):
+                parts = self.make(kind)
+                for index, part in enumerate(parts):
+                    part.update(position=[10.0, 20.0, 5.0 + index], rotation=[90.0, 0.0, 30.0])
+                    part["name"] = f"mine {kind} {index}"
+                    world = np.asarray(part["mesh_vertices"], float) @ \
+                        cad._import_rotation_matrix(part["rotation"]).T + part["position"]
+                    part["solid"] = (world.tolist(), part["triangles"])
+                parts[0].update(color=(0.1, 0.9, 0.1), opacity=0.6, material="Copper")
+                self.window._mark_dirty()
+                before, count, names = self.window._project_state(), len(self.objects), [o["name"] for o in parts]
+                sets = [p[kind].get("set") for p in parts]
+                meshes = [np.asarray(p["mesh_vertices"], float) for p in parts]
+                self.edit(parts[0]); self.set(key, value); self.apply()
+                self.assertEqual(len(self.objects), count)
+                self.assertTrue(all(any(o is p for o in self.objects) for p in parts))
+                self.assertEqual([p["name"] for p in parts], names)
+                self.assertEqual([p[kind].get("set") for p in parts], sets)
+                self.assertTrue(all("role" not in p and "_look" not in p and "preview" not in p for p in parts))
+                self.assertEqual((tuple(parts[0]["color"]), parts[0]["opacity"], parts[0]["material"]),
+                                 ((0.1, 0.9, 0.1), 0.6, "Copper"))
+                self.assertAlmostEqual(parts[0][kind][key], value)
+                changed = [np.asarray(p["mesh_vertices"], float) for p in parts]
+                self.assertTrue(any(a.shape != b.shape or not np.allclose(a, b) for a, b in zip(meshes, changed)))
+                for index, part in enumerate(parts):
+                    self.assertEqual(list(part["position"]), [10.0, 20.0, 5.0 + index])
+                    self.assertEqual(list(part["rotation"]), [90.0, 0.0, 30.0])
+                    world = changed[index] @ cad._import_rotation_matrix(part["rotation"]).T + part["position"]
+                    np.testing.assert_allclose(np.asarray(part["solid"][0], float), world, atol=1e-6)
+                self.window._undo()
+                self.assertEqual(self.window._project_state(), before)
+                self.window._redo()
+                self.assertAlmostEqual(next(o for o in self.objects if o["name"] == names[0])[kind][key], value)
+
+    def test_names_with_the_size_follow(self):
+        spring = self.make("spring", lambda p: self.set("coil_d", 10.0))[0]
+        self.assertEqual(spring["name"], "Compression spring 1×11")
+        self.edit(spring); self.set("coil_d", 12.0); self.apply()
+        self.assertEqual(spring["name"], "Compression spring 1×13")
+        spring["name"] = "Return spring"
+        self.edit(spring); self.set("coil_d", 14.0); self.apply()
+        self.assertEqual(spring["name"], "Return spring")
+
+    def test_parts_go_and_come(self):
+        """a frame switched off goes, one switched on is added; one deleted before stays away"""
+        rotor, frame = self.make("fan")
+        self.edit(frame); self.panel._inputs["frame"].setChecked(False); self.apply()
+        self.assertEqual([o for o in self.objects if "fan" in o], [rotor])
+        self.assertIs(self.window.state["selected"], rotor)
+        self.assertFalse(rotor["fan"]["frame"])
+        self.edit(rotor); self.panel._inputs["frame"].setChecked(True); self.apply()
+        fan = [o for o in self.objects if "fan" in o]
+        self.assertEqual([o["name"] for o in fan], ["Fan 1 rotor", "Fan 1 frame"])
+        self.assertEqual({o["fan"]["set"] for o in fan}, {"Fan 1"})
+        self.put([o for o in self.objects if o is not fan[1]])
+        self.edit(rotor)
+        self.assertFalse(self.panel._inputs["frame"].isChecked())
+        self.set("diameter", 140.0); self.apply()
+        self.assertEqual([o for o in self.objects if "fan" in o], [rotor])
+        core, coil, armature = self.make("magnet")
+        self.put([o for o in self.objects if o is not armature])
+        self.edit(coil); self.set("coil_length", 40.0); self.apply()
+        self.assertEqual([o for o in self.objects if "magnet" in o], [core, coil])
+
+    def test_another_kind_gets_another_name(self):
+        rotor, _frame = self.make("fan")
+        self.edit(rotor); self.choose("kind", "propeller"); self.apply()
+        fan = [o for o in self.objects if "fan" in o]
+        self.assertEqual(len(fan), 1)
+        self.assertIs(fan[0], rotor)
+        self.assertEqual(rotor["name"], "Propeller 1 rotor")
+        self.assertEqual(rotor["fan"]["set"], "Propeller 1")
+
+    def test_two_sets_stay_apart(self):
+        first, second = self.make("fan"), self.make("fan")
+        self.edit(second[0]); self.set("diameter", 90.0); self.apply()
+        self.assertTrue(all(o["fan"]["diameter"] == 90.0 for o in second))
+        self.assertTrue(all(o["fan"]["diameter"] != 90.0 for o in first))
+
+    def test_part_others_are_built_on_does_not_go(self):
+        rotor, frame = self.make("fan")
+        sketch = cad.Sketch("XY", "on the frame")
+        self.objects.append({"type": "sketch", "name": sketch.name, "sketch": sketch, "parent": frame,
+                             "visible": True, "tree_item": None})
+        self.edit(rotor); self.panel._inputs["frame"].setChecked(False); self.update()
+        self.window.btn_element_ok.click()
+        self.assertIsNotNone(self.window._element_preview)
+        self.assertIn("other objects are built on it", self.panel.message.text())
+        self.window._cancel_element()
+        self.assertIn(frame["name"], [o["name"] for o in self.objects])
+
+    def test_originals_are_out_of_the_way(self):
+        rotor, frame = self.make("fan")
+        self.edit(rotor); self.update()
+        self.assertEqual(self.window.view3d.replaced, {id(rotor), id(frame)})
+        self.assertFalse(self.window.view3d._shown(rotor))
+        self.assertTrue(cad.entry_visible(rotor))
+        self.window._cancel_element()
+        self.assertTrue(self.window.view3d._shown(rotor))
+
+    def test_menu_and_tree(self):
+        """a double-click in the explorer opens it; screws keep their joint check there"""
+        spring = self.make("spring")[0]
+        self.window._on_tree_double_click(spring["tree_item"], 0)
+        self.assertEqual(self.window._element_preview["edit"]["clicked"], spring)
+        self.window._cancel_element()
+        screw = self.make("fastener")[0]
+        with mock.patch.object(self.window, "_joint_check_entry") as check:
+            self.window._on_tree_double_click(screw["tree_item"], 0)
+        check.assert_called_once_with(screw)
+        self.assertIsNone(self.window._element_preview)
+
+
+class EditFastener(Case):
+    """A screw with washers and nut in a hole is found again by where the parts are."""
+
+    def place(self, washer=False, nut=False, flip=False, body=None):
+        body = body or self.add_block("Plate", (60, 40, 10), 0, 6.6)
+        self.open("fastener"); self.click_hole(body)
+        for box, value in ((self.panel.washer, washer), (self.panel.nut, nut), (self.panel.flip, flip)):
+            if box.isChecked() != value:
+                box.click()
+        self.update(); self.window.btn_element_ok.click()
+        return body, [o for o in self.objects if "fastener" in o]
+
+    def places(self, parts):
+        return [(list(p["position"]), list(p["rotation"])) for p in parts]
+
+    def test_all_combinations_are_found(self):
+        for washer in (False, True):
+            for nut in (False, True):
+                for flip in (False, True):
+                    with self.subTest(washer=washer, nut=nut, flip=flip):
+                        self.put([])
+                        body, parts = self.place(washer, nut, flip)
+                        self.assertEqual(len(parts), 1 + nut + washer * (1 + nut))
+                        state = self.window._project_state()
+                        for part in parts:
+                            self.window._edit_element(part); self.update()
+                            panel = self.panel
+                            self.assertEqual((panel.washer.isChecked(), panel.nut.isChecked()), (washer, nut))
+                            self.assertEqual(len(self.window._element_preview["edit"]["members"]), len(parts))
+                            made = self.window._element_preview["entries"]
+                            for a, b in zip(self.places(parts), self.places(made)):
+                                np.testing.assert_allclose(a[0], b[0], atol=1e-3)
+                            self.window.btn_element_ok.click()
+                            self.assertEqual(self.window._project_state(), state)
+
+    def test_length_and_nut(self):
+        _body, (screw, _washer, _nut, _far) = self.sorted_place()
+        screw["fastener"]["joint"]["torque_nm"] = 7.5
+        screw["fastener"]["joint"]["mode"] = "torque"
+        self.window._mark_dirty()
+        self.window._edit_element(screw)
+        self.panel.length.setValue(40.0)
+        self.panel.nut.click()
+        self.apply_now()
+        parts = [o for o in self.objects if "fastener" in o]
+        self.assertEqual({o["fastener"]["kind"] for o in parts}, {"cap", "washer"})
+        self.assertEqual(screw["fastener"]["length"], 40.0)
+        joint = screw["fastener"]["joint"]
+        self.assertEqual((joint["torque_nm"], joint["mode"]), (7.5, "torque"))       # set by hand
+        self.assertEqual(joint["thread"], "tapped")                                  # follows the parts
+
+    def apply_now(self):
+        self.update(); self.window.btn_element_ok.click()
+        self.assertIsNone(self.window._element_preview)
+
+    def sorted_place(self):
+        body, parts = self.place(True, True)
+        kinds = [o["fastener"]["kind"] for o in parts]
+        return body, (parts[0], parts[1], parts[kinds.index("nut")],
+                      next(o for o in parts[2:] if o["fastener"]["kind"] == "washer"))
+
+    def test_plate_moved(self):
+        """screw and plate moved together are still a joint; a screw alone stays where it is"""
+        body, (screw, washer, nut, far) = self.sorted_place()
+        self.window._edit_element(washer)
+        self.assertEqual(len(self.window._element_preview["edit"]["members"]), 4)
+        self.window._cancel_element()
+        screw["position"] = [100.0, 0.0, 0.0]
+        self.window._edit_element(screw); self.update()
+        self.assertEqual(list(self.window._element_preview["edit"]["members"]), ["main"])
+        self.panel.length.setValue(50.0)
+        self.apply_now()
+        self.assertEqual(list(screw["position"]), [100.0, 0.0, 0.0])
+        self.assertEqual(len([o for o in self.objects if "fastener" in o]), 4)
+
+    def test_hidden_host(self):
+        """the plate is hidden: the joint is found all the same, or the screw keeps its place"""
+        body, (screw, *_rest) = self.sorted_place()
+        where = list(screw["position"])
+        body["visible"] = False
+        self.window._edit_element(screw); self.update()
+        self.panel.length.setValue(50.0)
+        self.apply_now()
+        np.testing.assert_allclose(screw["position"], where, atol=1e-3)
+
+    def test_renamed_plate(self):
+        body, (screw, *_rest) = self.sorted_place()
+        with mock.patch.object(cad.QInputDialog, "getText", return_value=("Base", True)):
+            self.window._rename_entry(body)
+        self.assertEqual(screw["fastener"]["host"], "Base")
+        self.assertEqual(screw["fastener"]["joint"]["host"], "Base")
 
 
 class BearingWindow(unittest.TestCase):

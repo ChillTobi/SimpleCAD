@@ -413,11 +413,11 @@ python build.py --platform linux --venv</code></pre>
 <h4 id="f-elements-edit">Changing a finished part</h4>
 <p><b>Double-click</b> the part in the Objects explorer or in the 3-D view (or right-click it in the explorer → <i>Edit</i>). Its panel opens with the values it was made with, and the preview stands in for the part. <b>✔ Apply</b> changes the part, one undo step; Cancel or Esc leaves it as it was.</p>
 <ul>
-  <li>Parts made together (rotor and frame, core, coil and armature) are changed together. Each keeps its place and turn, and the name, colour and material you gave it. Parts that no longer belong go, new ones are added; a part you had deleted stays away. A new part is put where the part you clicked is.</li>
+  <li>Parts made together (rotor and frame, core, coil and armature) are changed together. Each keeps its place and turn, and the name, colour and transparency you gave it. Surfaces, sketches and bodies built on them follow. Parts that no longer belong go, new ones are added; a part you had deleted stays away. A new part is put where the part you clicked is.</li>
   <li>A name that contains the size, like "Compression spring 1×11", follows the new size, unless you had renamed the part. Assemblies, simulations, drawings and CAM jobs follow the new name.</li>
-  <li><b>Screws</b>: a double-click opens the <a href="#f-joint">joint check</a>; the panel opens with a right-click → <b>Edit fastener…</b>. A screw, its washers and its nut are recognised as one joint as long as they still sit in the hole together, and settings of the joint check made by hand stay. With the panel open, a click on another hole moves the joint there. A fastener that no longer sits in its hole is changed alone, where it is.</li>
+  <li><b>Screws</b>: a double-click opens the <a href="#f-joint">joint check</a>; the panel opens with a right-click → <b>Edit fastener…</b>. A screw, its washers and its nut are recognised as one joint as long as they still sit in the hole together, and settings of the joint check made by hand stay. With the panel open, a click on another hole moves the joint there with its size and length (thickness, engagement and materials are taken from the new hole). A fastener that no longer sits in its hole is changed alone, where it is.</li>
   <li>An assembly or a simulation study keeps its copy of the part until you use its <i>Update</i>.</li>
-  <li>A part that others are built on (a sketch on it) cannot go, and one that is merged into a Bridge cannot be edited until that Bridge is deleted.</li>
+  <li>A part that others are built on (a surface with a sketch) cannot go, and one that is merged into a Bridge cannot be edited until that Bridge is deleted.</li>
   <li>A double-click also opens gears and pumps for editing.</li>
 </ul>
 

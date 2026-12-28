@@ -2567,6 +2567,9 @@ def study_project_curves(study, objects):
     for component in study["components"]:
         flow = component.get("flow")
         source = (flow or {}).get("source") if component.get("kind") == "fan" else None
+        if source and source not in fans:
+            messages.append(f"⚠ {component['name']}: '{source}' is no fan with a curve in the project any "
+                            "more; the last curve taken from it is used")
         if not source or source not in fans:
             continue
         new = flow_from_project_fan(flow_settings(flow, "fan"), fans[source])

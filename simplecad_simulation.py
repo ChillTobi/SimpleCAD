@@ -1094,6 +1094,10 @@ def study_refresh_component(component, objects, window=None):
             body["print"] = copy.deepcopy(old.get("print"))
         bodies.append(body)
     component["bodies"] = bodies
+    if isinstance(component.get("wing_of"), dict):          # the wind tunnel compares with the wing as it is
+        wing = (cad.assembly_find_source(component.get("source_name"), objects) or {}).get("wing")
+        if wing:
+            component["wing_of"] = cad.wing_parameters(wing)
 
 
 # ── face conditions and probes ────────────────────────────────────────────────
@@ -2563,6 +2567,9 @@ def study_project_curves(study, objects):
     for component in study["components"]:
         flow = component.get("flow")
         source = (flow or {}).get("source") if component.get("kind") == "fan" else None
+        if source and source not in fans:
+            messages.append(f"⚠ {component['name']}: '{source}' is no fan with a curve in the project any "
+                            "more; the last curve taken from it is used")
         if not source or source not in fans:
             continue
         new = flow_from_project_fan(flow_settings(flow, "fan"), fans[source])

@@ -11,6 +11,7 @@ import unittest.mock as mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import manifold3d  # noqa: E402
 import numpy as np  # noqa: E402
 import test_fasteners as fasteners  # noqa: E402
 from test_fasteners import cad  # noqa: E402
@@ -1508,6 +1509,28 @@ class EditFastener(Case):
                     state = self.window._project_state()
                     self.window._edit_element(parts[0]); self.apply_now()
                     self.assertEqual(self.window._project_state(), state)
+
+    def test_shank_of_an_older_screw(self):
+        """with a shank like a funnel gets the right shape, one that was cut stays"""
+        body = self.add_block("Plate", (60, 40, 20), 0, 6.6)
+        _body, parts = self.place(False, True, body=body)
+        screw = parts[0]
+        self.assertEqual(screw["fastener"]["length"], 30.0)
+        right = screw["solid"]
+        V, T = np.asarray(right[0], float), np.asarray(right[1])
+        mesh = manifold3d.Manifold(manifold3d.Mesh64(V, T.astype(np.uint64)))
+        funnel = manifold3d.Manifold.cylinder(6.0, 3.0, 5.0, 48).translate([0, 0, -6.0])
+        cut = mesh.trim_by_plane([0.0, 1.0, 0.0], 0.0)
+        for shape, repaired in ((mesh + funnel, True), (cut, False)):
+            with self.subTest(repaired=repaired):
+                made = shape.to_mesh64()
+                points = np.asarray(made.vert_properties)[:, :3].tolist()
+                triangles = [tuple(int(i) for i in t) for t in made.tri_verts]
+                screw.update(solid=(points, triangles), triangles=triangles, mesh_vertices=points)
+                volume = cad.mesh_volume(points, triangles)
+                self.window._edit_element(screw); self.apply_now()
+                self.assertAlmostEqual(cad.mesh_volume(*screw["solid"][:2]),
+                                       cad.mesh_volume(*right[:2]) if repaired else volume, 3)
 
     def test_length_by_hand_of_an_older_joint(self):
         """stays, with a note when the screw does not reach through the nut"""

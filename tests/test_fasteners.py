@@ -283,6 +283,25 @@ class Placement(unittest.TestCase):
             self.heights([plate], plate)
         self.assertEqual(len(cad._MESH_ARRAYS), 1)
 
+    def test_shank_keeps_its_radius(self):
+        """up to the head, and the grooves of an insert have upright sides"""
+        def radius(body, z):
+            return max(np.hypot(*np.asarray(p).T).max() for p in body.slice(z).to_polygons())
+        def solid(**p):
+            V, T = cad.fastener_mesh(cad.fastener_parameters(p))
+            return manifold3d.Manifold(manifold3d.Mesh64(np.asarray(V, float), np.asarray(T).astype(np.uint64)))
+        for kind in ("cap", "hex", "countersunk"):
+            for size, length in ((3, 40), (6, 16), (6, 30), (12, 100)):
+                with self.subTest(kind=kind, size=size, length=length):
+                    body = solid(kind=kind, size=size, length=length)
+                    top = 0.62 * size + 0.01 if kind == "countersunk" else 0.01
+                    self.assertAlmostEqual(max(radius(body, z) for z in np.linspace(-length + 0.1, -top, 12)),
+                                           size / 2, 3)
+        data = cad.fastener_data({"kind": "insert", "size": 4})
+        body, height = solid(kind="insert", size=4), data["insert_length"]
+        for part, groove in ((0.39, 0), (0.41, 1), (0.49, 1), (0.51, 0), (0.74, 0), (0.76, 1)):
+            self.assertAlmostEqual(radius(body, -part * height), (0.5 - 0.12 * groove) * data["outside"], 3)
+
     def test_wall_beside_the_hole(self):
         """it does not lift the head"""
         plate = block("Plate", (60, 40, 10), 0, 6.6, chamfer=0.5)

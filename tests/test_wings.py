@@ -154,23 +154,23 @@ class Solids(unittest.TestCase):
         self.assertGreater(up[5], 60.0)                                  # the winglets stand up
 
 
-class Dialog(unittest.TestCase):
+class Panel(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         from PyQt5.QtWidgets import QApplication
         cls.app = QApplication.instance() or QApplication([])
 
     def test_rows_and_errors(self):
-        dialog = cad.WingDialog(None, {})
-        self.assertTrue(dialog.buttons.button(cad.QDialogButtonBox.Ok).isEnabled())
-        self.assertTrue(dialog._inputs["winglet_height"].isHidden())
-        dialog._inputs["winglet"].setChecked(True)
-        self.assertFalse(dialog._inputs["winglet_height"].isHidden())
-        dialog._inputs["planform"].setCurrentIndex(dialog._inputs["planform"].findData("elliptic"))
-        self.assertTrue(dialog._inputs["winglet"].isHidden())
-        self.assertTrue(dialog.buttons.button(cad.QDialogButtonBox.Ok).isEnabled())
-        self.assertIn("Elliptical", dialog.info.text())
-        p = dialog.parameters()
+        panel = cad.WingPanel({})
+        self.assertTrue(panel.refresh())
+        self.assertTrue(panel._inputs["winglet_height"].isHidden())
+        panel._inputs["winglet"].setChecked(True)
+        self.assertFalse(panel._inputs["winglet_height"].isHidden())
+        panel._inputs["planform"].setCurrentIndex(panel._inputs["planform"].findData("elliptic"))
+        self.assertTrue(panel._inputs["winglet"].isHidden())
+        self.assertTrue(panel.refresh())
+        self.assertIn("Elliptical", panel.info.text())
+        p = panel.parameters()
         self.assertEqual(p["planform"], "elliptic")
 
 

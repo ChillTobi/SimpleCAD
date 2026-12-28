@@ -321,26 +321,25 @@ class Study(unittest.TestCase):
         self.assertAlmostEqual(pressure, float(np.interp(moved, flows, pressures)), delta=0.1 * pressures[0] + 0.1)
 
 
-class Dialog(unittest.TestCase):
-    def test_dialog(self):
+class Panel(unittest.TestCase):
+    def test_panel(self):
         from PyQt5.QtWidgets import QApplication
         app = QApplication.instance() or QApplication(sys.argv)
-        dialog = cad.FanDialog(None, {"speed": 1800.0, "blades": 5})
-        p = dialog.parameters()
+        panel = cad.FanPanel({"speed": 1800.0, "blades": 5})
+        p = panel.parameters()
         self.assertEqual((p["kind"], p["speed"], p["blades"]), ("axial", 1800.0, 5))
-        self.assertIn("Free flow at 1800 rpm", dialog.info.text())
-        ok = dialog.buttons.button(cad.QDialogButtonBox.Ok)
-        self.assertTrue(ok.isEnabled())
+        self.assertTrue(panel.refresh())
+        self.assertIn("Free flow at 1800 rpm", panel.info.text())
         for kind, word in (("propeller", "Standing still"), ("centrifugal", "Centrifugal wheel")):
-            dialog._inputs["kind"].setCurrentIndex(dialog._inputs["kind"].findData(kind))
-            self.assertEqual(dialog.parameters()["kind"], kind)
-            self.assertIn(word, dialog.info.text())
-            self.assertTrue(ok.isEnabled(), dialog.info.text())
-        self.assertFalse(dialog._inputs["airfoil"].isVisibleTo(dialog))        # a wheel has plate blades
-        self.assertTrue(dialog._inputs["angle_out"].isVisibleTo(dialog))
-        dialog._inputs["inlet_d"].setValue(5.0)                               # smaller than the hub
-        self.assertFalse(ok.isEnabled())
-        self.assertTrue(dialog.info.text().startswith("⚠"))
+            panel._inputs["kind"].setCurrentIndex(panel._inputs["kind"].findData(kind))
+            self.assertEqual(panel.parameters()["kind"], kind)
+            self.assertTrue(panel.refresh(), panel.info.text())
+            self.assertIn(word, panel.info.text())
+        self.assertFalse(panel._inputs["airfoil"].isVisibleTo(panel))        # a wheel has plate blades
+        self.assertTrue(panel._inputs["angle_out"].isVisibleTo(panel))
+        panel._inputs["inlet_d"].setValue(5.0)                               # smaller than the hub
+        self.assertFalse(panel.refresh())
+        self.assertTrue(panel.message.text().startswith("⚠"))
         del app
 
 

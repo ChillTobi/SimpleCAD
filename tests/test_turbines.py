@@ -203,24 +203,25 @@ class Solids(unittest.TestCase):
         self.assertAlmostEqual(solid.bounding_box()[3], 63000.0, delta=63.0)
 
 
-class Dialog(unittest.TestCase):
+class Panel(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         from PyQt5.QtWidgets import QApplication
         cls.app = QApplication.instance() or QApplication([])
 
     def test_kind_switch_and_errors(self):
-        dialog = cad.TurbineDialog(None, {})
-        self.assertTrue(dialog.buttons.button(cad.QDialogButtonBox.Ok).isEnabled())
-        dialog.kind.setCurrentIndex(dialog.kind.findData("kaplan"))
-        p = dialog.parameters()
+        panel = cad.TurbinePanel({})
+        self.assertTrue(panel.refresh())
+        panel.kind.setCurrentIndex(panel.kind.findData("kaplan"))
+        p = panel.parameters()
         self.assertEqual((p["kind"], p["fluid"], p["diameter"], p["law"]), ("kaplan", "water", 200.0, "angles"))
-        self.assertFalse(dialog._inputs["guide_angle"].isHidden())
-        self.assertTrue(dialog._inputs["flow_speed"].isHidden())
-        self.assertIn("Kaplan", dialog.info.text())
-        dialog._inputs["hub_d"].setValue(195.0)
-        self.assertFalse(dialog.buttons.button(cad.QDialogButtonBox.Ok).isEnabled())
-        self.assertIn("hub", dialog.info.text().lower())
+        self.assertFalse(panel._inputs["guide_angle"].isHidden())
+        self.assertTrue(panel._inputs["flow_speed"].isHidden())
+        self.assertTrue(panel.refresh())
+        self.assertIn("Kaplan", panel.info.text())
+        panel._inputs["hub_d"].setValue(195.0)
+        self.assertFalse(panel.refresh())
+        self.assertIn("hub", panel.message.text().lower())
 
 
 if __name__ == "__main__":

@@ -454,7 +454,7 @@ from PyQt5.QtWidgets import (
     QShortcut, QFormLayout, QColorDialog, QDialog, QDialogButtonBox, QPlainTextEdit, QToolButton,
     QSpinBox, QCheckBox, QTableWidget, QTableWidgetItem, QKeySequenceEdit, QTabWidget, QStyle,
     QComboBox, QMenuBar, QSizePolicy, QGridLayout, QAbstractItemView, QProgressBar, QHeaderView,
-    QTabBar, QStackedWidget, QCompleter
+    QTabBar, QStackedWidget, QCompleter, QAbstractSpinBox
 )
 from PyQt5.QtCore import (Qt, QPoint, QPointF, QRectF, QRect, QLine, QLineF, QByteArray, QBuffer, QMarginsF, QSize, QSizeF, QDir, pyqtSignal, QTimer,
                           QThread, QElapsedTimer, qInstallMessageHandler, QT_VERSION_STR, PYQT_VERSION_STR,
@@ -476,6 +476,7 @@ class CompactFormLayout(QGridLayout):
     def __init__(self):
         super().__init__()
         self._next_row = 0
+        self._labels = {}
         self._label_alignment = Qt.AlignRight | Qt.AlignVCenter
 
     def setLabelAlignment(self, alignment):
@@ -490,7 +491,11 @@ class CompactFormLayout(QGridLayout):
             label.setAlignment(self._label_alignment)
             self.addWidget(label, self._next_row, 0)
             self.addWidget(field, self._next_row, 1)
+            self._labels[field] = label
         self._next_row += 1
+
+    def labelForField(self, field):
+        return self._labels.get(field)
 
 
 class PumpCurvePlot(QWidget):
@@ -901,6 +906,24 @@ def _style_dialog_widgets(widget):
         _style_checkbox_like_explorer(checkbox)
     for spin in widget.findChildren((QSpinBox, QDoubleSpinBox)):
         _fit_spinbox_width(spin)
+
+
+def _fit_panel_field(field, size):
+    """One field of a tool panel at the panel's common size. A spin box gets its width from a style
+    rule (the theme caps spin boxes at 63 px), less what the style adds round the content."""
+    if isinstance(field, QComboBox):
+        field.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        field.setMinimumContentsLength(1)
+        field.setFixedWidth(size.width())
+        field.view().setMinimumWidth(max(size.width(), field.view().sizeHintForColumn(0) + 24))
+    else:
+        rule = "min-width: %dpx; max-width: %dpx;"
+        field.setStyleSheet(rule % (size.width(), size.width()))
+        extra = field.minimumWidth() - size.width()          # padding and border of the style
+        if extra:
+            inner = size.width() - extra
+            field.setStyleSheet(rule % (inner, inner))
+    field.setFixedHeight(size.height())
 
 
 def _right_aligned_buttons(buttons, columns=1):
@@ -14869,7 +14892,9 @@ class View3D(QGLWidget):
         self._blink_timer.timeout.connect(self._blink_tick)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
-        ui_min_size(self, 600, 500)
+        screen = QApplication.primaryScreen().availableGeometry()     # a tool panel fits beside it
+        self.setMinimumSize(min(ui_px(600), screen.width() // 4), min(ui_px(500), screen.height() // 2))
+        self.see_through = set()                 # ids of the parts drawn transparent for a preview
 
     BLINK_MS = 5000
 
@@ -16095,7 +16120,8 @@ class View3D(QGLWidget):
         objs = [o for o in self.state.get("objects", [])
                 if o["type"] in ("extrusion", "imported") and entry_visible(o) and "solid" in o]
         def opacity(entry):
-            return max(0.0, min(1.0, float(entry.get("opacity", 1.0))))
+            shown = max(0.0, min(1.0, float(entry.get("opacity", 1.0))))
+            return min(shown, 0.3) if id(entry) in self.see_through else shown
 
         def transparent_depth(entry):
             mesh = entry["solid"]
@@ -16543,6 +16569,8 @@ class View3D(QGLWidget):
             if entry["type"] not in ("extrusion", "imported") or \
                     id(entry) in excluded or not solid or not solid[1] or not entry_visible(entry):
                 continue
+            if entry.get("preview") == ELEMENT_PREVIEW:
+                continue        # a click goes through it, to the hole a fastener is shown in
             if entry.get("cut") and self._mode == MODE_SELPLANE:
                 continue        # sketches go on the real (cut) surfaces, not on the red tool body
             v0, e1, e2, tri_face = self._solid_arrays(entry)
@@ -16647,7 +16675,8 @@ class View3D(QGLWidget):
                 if dd < best_d and ray_t_at((0,0,0), ends[i]) <= solid_t:
                     best_d, best = dd, ("axis", i)
         if best: return best
-        if fh and fh[1]["type"] == "imported" and fh[1].get("source_format") != "bridge":
+        if fh and fh[1]["type"] == "imported" and fh[1].get("source_format") != "bridge" and \
+                not (self._main_window is not None and self._main_window._picks_holes()):
             return ("object", fh[1])
         return ("face", (fh[1], fh[2])) if fh else None
 
@@ -22931,7 +22960,7 @@ BEARING_LOAD_CASES = {
     "inner_normal": "Rotating inner ring (shaft turns), normal load",
     "inner_light": "Rotating inner ring, light load",
     "inner_heavy": "Rotating inner ring, heavy / shock load",
-    "outer_normal": "Rotating outer ring (housing turns, e.g. a wheel), normal load",
+    "outer_normal": "Rotating outer ring (housing turns), normal load",
     "outer_light": "Rotating outer ring, light load",
 }
 
@@ -34729,75 +34758,260 @@ class FitCalculatorDialog(QDialog):
             self.report.setText(f"⚠ {ex}")
 
 
-class BearingDialog(QDialog):
-    """Bearing library (Phase 5): type, size and load case with the bearing's own tolerances
-    and the recommended shaft / housing seats. `diameter` preselects a bearing whose bore or
-    outside diameter it is (for a seat on a drawing)."""
+ELEMENT_PREVIEW = "element"     # value of "preview" of the parts shown while such a tool is open
 
-    def __init__(self, parent, title="Bearing", diameter=None, button_text="Insert"):
-        super().__init__(parent)
-        self.setWindowTitle(title)
-        self.catalogue = bearing_catalogue()
-        layout = QVBoxLayout(self)
-        form = QFormLayout()
-        self.kind = QComboBox()
-        for key, text in BEARING_TYPES.items():
-            self.kind.addItem(text, key)
-        self.size = QComboBox()
-        self.load = QComboBox()
-        for key, text in BEARING_LOAD_CASES.items():
-            self.load.addItem(text, key)
+
+class ElementPanel(QWidget):
+    """The Machine element panel's page of one tool (bearing, spring, fan …): fields, curve and
+    results. `changed` is sent on every edit; the main window then has the parts built for its
+    preview (`build`) and the results worked out (`refresh`), and finishes the parts with `finish`."""
+    changed = pyqtSignal()
+    TITLE = NOTE = ""
+    WORKING = frozenset()               # values that change the results but not the shape
+
+    def __init__(self, values):
+        super().__init__()
+        self._values = values
+        self._inputs = {}
+        self.body = QVBoxLayout(self)
+        self.body.setContentsMargins(8, 8, 8, 8); self.body.setSpacing(6)
+        self.form = form = CompactFormLayout()
+        form.setContentsMargins(0, 0, 0, 0); form.setHorizontalSpacing(8); form.setVerticalSpacing(4)
+        form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        form.setColumnStretch(0, 1); form.setColumnStretch(1, 0)     # (the fields stay at the right edge)
+        self.body.addLayout(form)
+
+    # ── fields ──
+    def _spin(self, key, low, high, suffix, step, decimals=2, tip=None):
+        box = QDoubleSpinBox()
+        box.setRange(low, high); box.setDecimals(decimals); box.setSingleStep(step)
+        box.setSuffix(suffix); box.setValue(self._values[key]); box.setKeyboardTracking(False)
+        box.valueChanged.connect(self._edited)
+        return self._add_input(key, box, tip)
+
+    def _count(self, key, low, high):
+        box = QSpinBox()
+        box.setRange(low, high); box.setValue(int(self._values[key])); box.setKeyboardTracking(False)
+        box.valueChanged.connect(self._edited)
+        return self._add_input(key, box)
+
+    def _combo(self, key, items, tip=None):
+        box = QComboBox()
+        for name, text in items:
+            box.addItem(text, name)
+        box.setCurrentIndex(max(0, box.findData(self._values[key])))
+        box.currentIndexChanged.connect(self._edited)
+        return self._add_input(key, box, tip)
+
+    def _check(self, key, text, tip=None):
+        box = QCheckBox(text)
+        box.setChecked(bool(self._values[key]))
+        box.toggled.connect(self._edited)
+        return self._add_input(key, box, tip)
+
+    def _table(self, key, placeholder, tip):
+        box = QPlainTextEdit(self._values[key])
+        box.setFixedHeight(ui_px(90))
+        box.setPlaceholderText(placeholder)
+        box.textChanged.connect(self._edited)
+        return self._add_input(key, box, tip)
+
+    def _add_input(self, key, box, tip=None):
+        if tip:
+            box.setToolTip(tip)
+        self._inputs[key] = box
+        return box
+
+    def _finish_page(self, curve=None):
+        """Curve, results and note below the fields; every field at one width."""
+        self.curve = curve
+        if curve is not None:
+            self.body.addWidget(curve)
         self.info = QLabel()
         self.info.setTextFormat(Qt.PlainText)
         self.info.setWordWrap(True)
-        self.info.setMinimumWidth(ui_px(430))
-        form.addRow("Type:", self.kind)
-        form.addRow("Size:", self.size)
-        form.addRow("Load case:", self.load)
-        layout.addLayout(form)
-        layout.addWidget(self.info)
-        note = QLabel("Sizes are the common catalogue values; check them against the "
-                      "manufacturer's data sheet.")
+        self.info.setStyleSheet("font-size:9pt;")
+        self.body.addWidget(self.info)
+        self.message = QLabel()             # what is wrong (the dock shows it above its buttons)
+        self.message.setTextFormat(Qt.PlainText)
+        self.message.setWordWrap(True)
+        self.message.setStyleSheet("color:#ffc46b;font-size:9pt;")
+        self.message.hide()
+        self.body.addWidget(self.message)
+        note = QLabel(self.NOTE)
         note.setWordWrap(True)
-        note.setStyleSheet("color:#aab2bd;")
-        layout.addWidget(note)
-        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        buttons.button(QDialogButtonBox.Ok).setText(button_text)
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
-        self.kind.currentIndexChanged.connect(self._fill_sizes)
-        self.size.currentIndexChanged.connect(self._update)
-        self.load.currentIndexChanged.connect(self._update)
+        note.setStyleSheet("color:#aab2bd;font-size:9pt;")
+        self.body.addWidget(note)
+        self.body.addStretch(1)
+        for box in self.findChildren(QCheckBox):
+            _style_checkbox_like_explorer(box)
+        for field in self.findChildren((QComboBox, QAbstractSpinBox)):
+            field.setFocusPolicy(Qt.StrongFocus)
+            field.installEventFilter(self)
+        self.fit_fields()
+        self.show_rows(self.parameters())
+
+    def eventFilter(self, field, event):
+        """The wheel that scrolls the panel changes a value only in the field that has the focus."""
+        if event.type() == QEvent.Wheel and not field.hasFocus():
+            event.ignore()                                   # goes on to the scroll area
+            return True
+        return super().eventFilter(field, event)
+
+    def fit_fields(self):
+        fields = self.findChildren((QComboBox, QAbstractSpinBox))
+        size = QSize(0, 0)
+        for field in fields:
+            field.ensurePolished()
+            if isinstance(field, QComboBox):
+                field.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+            size = size.expandedTo(field.sizeHint())
+        for field in fields:
+            _fit_panel_field(field, size)
+        for table in self.findChildren(QPlainTextEdit):
+            table.setFixedWidth(size.width())
+
+    def _show_only(self, hidden, keys=None):
+        for key, box in self._inputs.items():
+            if keys is None or key in keys:
+                self._show_row(box, key not in hidden)
+
+    def _show_row(self, box, visible):
+        box.setVisible(visible)
+        label = self.form.labelForField(box)
+        if label is not None:
+            label.setVisible(visible)
+
+    def _edited(self, *_):
+        self.show_rows(self.parameters())
+        self.changed.emit()
+
+    # ── what a tool defines ──
+    def values(self):
+        return {key: box.currentData() if isinstance(box, QComboBox) else
+                box.isChecked() if isinstance(box, QCheckBox) else
+                box.toPlainText() if isinstance(box, QPlainTextEdit) else box.value()
+                for key, box in self._inputs.items()}
+
+    def parameters(self):
+        raise NotImplementedError
+
+    def show_rows(self, p):
+        """Shows the fields that matter for these parameters."""
+
+    def results(self, p):
+        """(lines of text, warnings) of these parameters, the curve drawn; ValueError when they
+        make no such part."""
+        raise NotImplementedError
+
+    def build(self, p):
+        """The parts: [{"role", "mesh", "color", "material" and, if not 1 or 0, "opacity",
+        "position", "rotation"}]"""
+        raise NotImplementedError
+
+    def finish(self, entries, names, p):
+        """Gives the created objects (one per part) their names, none of `names`, and their data.
+        Returns the message for the status line."""
+        raise NotImplementedError
+
+    def shape_key(self, p):
+        """The same for parameters that make the same parts."""
+        return tuple(sorted((key, value) for key, value in p.items() if key not in self.WORKING))
+
+    def size_kind(self, p):
+        """Changes with a choice that makes a part of quite another size."""
+        return p.get("kind")
+
+    def refresh(self):
+        """Works out the results of the current values. False when they make no such part."""
+        try:
+            lines, warnings = self.results(self.parameters())
+        except ValueError as ex:
+            self.show_error(ex)
+            return False
+        self.info.setText("\n".join(lines).rstrip())
+        self._show_message(warnings)
+        return True
+
+    def show_error(self, text):
+        self.info.clear()
+        self._show_message([text])
+        self._clear_curve()
+
+    def _show_message(self, texts):
+        self.message.setText("\n".join(f"⚠ {text}" for text in texts))
+        self.message.setVisible(bool(texts))
+
+    def _clear_curve(self):
+        if self.curve is not None:
+            self.curve.set_curve(None)
+
+
+def _free_name(stem, names):
+    """`stem`, or the first "stem (2)", "stem (3)" … that is not taken."""
+    name, suffix = stem, 2
+    while name in names:
+        name = f"{stem} ({suffix})"; suffix += 1
+    return name
+
+
+def _free_set(title, roles, names):
+    """The first "title 1", "title 2" … of which no part exists."""
+    number = 1
+    while any(f"{title} {number} {role}" in names for role in roles):
+        number += 1
+    return f"{title} {number}"
+
+
+class BearingPanel(ElementPanel):
+    """Bearing library (Phase 5): type, size and load case with the bearing's own tolerances
+    and the recommended shaft / housing seats. `diameter` preselects a bearing whose bore or
+    outside diameter it is (for a seat on a drawing)."""
+    TITLE = "Bearing"
+    NOTE = ("Sizes are the common catalogue values; check them against the "
+            "manufacturer's data sheet.")
+    WORKING = frozenset(("load_case",))
+
+    def __init__(self, parameters=None, diameter=None):
+        self.catalogue = bearing_catalogue()
+        last = bearing_find(parameters["name"]) if parameters else None
         if diameter is not None:                      # the bearing that fits this diameter
-            match = next((item for item in self.catalogue
-                          if abs(item["d"] - diameter) < 0.01 or abs(item["D"] - diameter) < 0.01), None)
-            if match is not None:
-                self.kind.setCurrentIndex(self.kind.findData(match["type"]))
-                self._fill_sizes()
-                self.size.setCurrentIndex(self.size.findText(self._size_text(match)))
-        self._fill_sizes(keep=True)
-        _style_dialog_widgets(self)
+            last = next((item for item in self.catalogue
+                         if abs(item["d"] - diameter) < 0.01 or abs(item["D"] - diameter) < 0.01), None)
+        super().__init__({"kind": last["type"] if last else next(iter(BEARING_TYPES)),
+                          "load_case": (parameters or {}).get("load_case")})
+        self.kind = self._combo("kind", BEARING_TYPES.items())
+        self.size = QComboBox()
+        self.load = self._combo("load_case", BEARING_LOAD_CASES.items())
+        for item in self.catalogue:                   # (all of them, for the width of the field)
+            self.size.addItem(self._size_text(item), item["name"])
+        self.form.addRow("Type:", self.kind)
+        self.form.addRow("Size:", self.size)
+        self.form.addRow("Load case:", self.load)
+        self._finish_page()
+        self._fill_sizes()
+        if last is not None:
+            self.size.setCurrentIndex(max(0, self.size.findData(last["name"])))
+        self.kind.currentIndexChanged.disconnect(self._edited)
+        self.kind.currentIndexChanged.connect(self._kind_changed)
+        self.size.currentIndexChanged.connect(self._edited)
 
     @staticmethod
     def _size_text(item):
         return f"{item['name']}   d {item['d']:g} × D {item['D']:g} × B {item['B']:g}"
 
-    def _fill_sizes(self, *_, keep=False):
-        current = self.size.currentText() if keep else None
+    def _fill_sizes(self):
         self.size.blockSignals(True)
         self.size.clear()
         for item in self.catalogue:
             if item["type"] == self.kind.currentData():
                 self.size.addItem(self._size_text(item), item["name"])
-        if current:
-            index = self.size.findText(current)
-            if index >= 0:
-                self.size.setCurrentIndex(index)
         self.size.blockSignals(False)
-        plain = self.kind.currentData() in ("plain", "needle")
-        self.load.setEnabled(not plain)
-        self._update()
+        self.load.setEnabled(self.kind.currentData() not in ("plain", "needle"))
+
+    def _kind_changed(self, *_):
+        self._fill_sizes()
+        self._edited()
 
     def bearing(self):
         return bearing_find(self.size.currentData()) if self.size.currentData() else None
@@ -34806,11 +35020,13 @@ class BearingDialog(QDialog):
         bearing = self.bearing()
         return bearing_seat(bearing, self.load.currentData()) if bearing else None
 
-    def _update(self, *_):
+    def parameters(self):
+        return {"name": self.size.currentData(), "load_case": self.load.currentData()}
+
+    def results(self, p):
         bearing, seat = self.bearing(), self.seat()
         if bearing is None:
-            self.info.setText("")
-            return
+            raise ValueError("Choose a size.")
         (bore_up, bore_low), (out_up, out_low) = bearing_ring_deviations(bearing)
         dev = lambda up, low: f"{up * 1000:+.0f} / {low * 1000:+.0f} µm".replace("+0 ", "0 ").replace("+0 /", "0 /")
         lines = [f"{bearing['name']}: bore d = {bearing['d']:g} mm ({dev(bore_up, bore_low)}), "
@@ -34835,102 +35051,98 @@ class BearingDialog(QDialog):
                          f"{gap_max * 1000:+.0f} µm")
         if seat["note"]:
             lines += ["", seat["note"]]
-        self.info.setText("\n".join(lines))
+        return lines, []
+
+    def build(self, p):
+        bearing = self.bearing()
+        return [{"role": "bearing", "mesh": bearing_mesh(bearing), "color": (0.72, 0.74, 0.78),
+                 "material": "Steel" if bearing["type"] != "plain" else "Bronze"}]
+
+    def finish(self, entries, names, p):
+        bearing, seat = dict(self.bearing(), load_case=p["load_case"]), self.seat()
+        name = _free_name(f"Bearing {bearing['name']}", names)
+        entries[0].update(name=name, bearing=bearing)
+        return (f"{name}: shaft Ø{bearing['d']:g} {seat['shaft']}, housing Ø{bearing['D']:g} "
+                f"{seat['housing']} · move it into place with the placement fields or in the assembly")
 
 
-class SpringDialog(QDialog):
+class BearingDialog(QDialog):
+    """The bearing library as a window: which seat a diameter of a Technical Drawing gets."""
+
+    def __init__(self, parent, title="Bearing", diameter=None, button_text="Insert"):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.panel = BearingPanel(diameter=diameter)
+        self.panel.body.setContentsMargins(0, 0, 0, 0)       # (the window has its own)
+        self.panel.info.setMinimumWidth(ui_px(430))
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.panel)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText(button_text)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.bearing, self.seat = self.panel.bearing, self.panel.seat
+        self.panel.changed.connect(self._changed)
+        self.panel.refresh()
+
+    def _changed(self):
+        """Another bearing: the window grows with a longer text."""
+        self.panel.refresh()
+        QTimer.singleShot(0, self._grow)                     # (once the layout knows the new text)
+
+    def _grow(self):
+        self.resize(self.width(), max(self.height(), self.layout().totalHeightForWidth(self.width())))
+
+
+class SpringPanel(ElementPanel):
     """Spring tool: type, wire, coil and material of a round-wire coil spring, with its rate
     and checks worked out from the geometry."""
+    TITLE = "Spring"
+    NOTE = ("Strength values are typical for cold-drawn wire and a load that does not "
+            "change; check them against the wire's data sheet. Fatigue is not checked.")
+    WORKING = frozenset(("material",))
 
-    def __init__(self, parent, parameters=None):
-        super().__init__(parent)
-        self.setWindowTitle("Spring")
-        p = spring_parameters(parameters)
-        layout = QVBoxLayout(self)
-        form = QFormLayout()
-        self.kind = QComboBox()
-        for key, text in SPRING_TYPES.items():
-            self.kind.addItem(text, key)
-        self.material = QComboBox()
-        for key, item in SPRING_MATERIALS.items():
-            self.material.addItem(item[0], key)
-
-        def spin(low, high, value, suffix, step, decimals=2):
-            box = QDoubleSpinBox()
-            box.setRange(low, high); box.setDecimals(decimals); box.setSingleStep(step)
-            box.setSuffix(suffix); box.setValue(value); box.setKeyboardTracking(False)
-            return box
-        self.wire = spin(0.05, 50.0, p["wire_d"], " mm", 0.1)
-        self.coil = spin(0.2, 1000.0, p["coil_d"], " mm", 1.0)
-        self.coil.setToolTip("Mean coil diameter: from wire centre to wire centre (outside "
-                             "diameter − wire diameter)")
-        self.turns = spin(1.0, 500.0, p["turns"], "", 1.0)
-        self.turns.setToolTip("Active turns (the coils that spring); closed ends add one coil each")
-        self.length = spin(0.1, 10000.0, p["free_length"], " mm", 1.0)
-        self.ends = QComboBox()
-        for key, text in SPRING_ENDS.items():
-            self.ends.addItem(text, key)
-        self.leg = spin(0.0, 1000.0, p["leg_length"], " mm", 1.0)
-        self.kind.setCurrentIndex(self.kind.findData(p["kind"]))
-        self.material.setCurrentIndex(self.material.findData(p["material"]))
-        self.ends.setCurrentIndex(self.ends.findData(p["ends"]))
-        self._length_label, self._ends_label, self._leg_label = \
-            QLabel("Free length:"), QLabel("Ends:"), QLabel("Leg length:")
-        form.addRow("Type:", self.kind)
-        form.addRow("Wire material:", self.material)
-        form.addRow("Wire diameter d:", self.wire)
-        form.addRow("Coil diameter D:", self.coil)
-        form.addRow("Active turns n:", self.turns)
-        form.addRow(self._length_label, self.length)
-        form.addRow(self._ends_label, self.ends)
-        form.addRow(self._leg_label, self.leg)
-        layout.addLayout(form)
-        self.info = QLabel()
-        self.info.setTextFormat(Qt.PlainText)
-        self.info.setWordWrap(True)
-        self.info.setMinimumWidth(ui_px(470))
-        layout.addWidget(self.info)
-        note = QLabel("Strength values are typical for cold-drawn wire and a load that does not "
-                      "change; check them against the wire's data sheet. Fatigue is not checked.")
-        note.setWordWrap(True)
-        note.setStyleSheet("color:#aab2bd;")
-        layout.addWidget(note)
-        self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        self.buttons.button(QDialogButtonBox.Ok).setText("Insert")
-        self.buttons.accepted.connect(self.accept)
-        self.buttons.rejected.connect(self.reject)
-        layout.addWidget(self.buttons)
-        for box in (self.kind, self.material, self.ends):
-            box.currentIndexChanged.connect(self._update)
-        for box in (self.wire, self.coil, self.turns, self.length, self.leg):
-            box.valueChanged.connect(self._update)
-        _style_dialog_widgets(self)
-        self._update()
+    def __init__(self, parameters=None):
+        super().__init__(spring_parameters(parameters))
+        form, spin, combo = self.form, self._spin, self._combo
+        form.addRow("Type:", combo("kind", SPRING_TYPES.items()))
+        form.addRow("Wire material:", combo("material", [(key, item[0]) for key, item in SPRING_MATERIALS.items()]))
+        form.addRow("Wire diameter d:", spin("wire_d", 0.05, 50.0, " mm", 0.1))
+        form.addRow("Coil diameter D:", spin("coil_d", 0.2, 1000.0, " mm", 1.0,
+                                             tip="Mean coil diameter: from wire centre to wire centre (outside "
+                                                 "diameter − wire diameter)"))
+        form.addRow("Active turns n:", spin("turns", 1.0, 500.0, "", 1.0,
+                                            tip="Active turns (the coils that spring); closed ends add one "
+                                                "coil each"))
+        form.addRow("Free length:", spin("free_length", 0.1, 10000.0, " mm", 1.0))
+        form.addRow("Ends:", combo("ends", SPRING_ENDS.items()))
+        form.addRow("Leg length:", spin("leg_length", 0.0, 1000.0, " mm", 1.0))
+        self._finish_page()
 
     def parameters(self):
-        return spring_parameters({
-            "kind": self.kind.currentData(), "material": self.material.currentData(),
-            "wire_d": self.wire.value(), "coil_d": self.coil.value(), "turns": self.turns.value(),
-            "free_length": self.length.value(), "ends": self.ends.currentData(),
-            "leg_length": self.leg.value()})
+        return spring_parameters(self.values())
 
-    def _update(self, *_):
-        kind = self.kind.currentData()
-        for widgets, show in (((self._length_label, self.length, self._ends_label, self.ends),
-                               kind == "compression"),
-                              ((self._leg_label, self.leg), kind == "torsion")):
-            for widget in widgets:
-                widget.setVisible(show)
-        p = self.parameters()
-        try:
-            design = spring_design(p)
-        except ValueError as ex:
-            self.info.setText(f"⚠ {ex}")
-            self.buttons.button(QDialogButtonBox.Ok).setEnabled(False)
-            return
-        self.buttons.button(QDialogButtonBox.Ok).setEnabled(True)
-        self.info.setText("\n".join(spring_text(p, design) + [""] +
-                                    [f"⚠ {text}" for text in design["warnings"]]).rstrip())
+    def show_rows(self, p):
+        self._show_only(set() if p["kind"] == "compression" else {"free_length", "ends"}, ("free_length", "ends"))
+        self._show_only(set() if p["kind"] == "torsion" else {"leg_length"}, ("leg_length",))
+
+    def results(self, p):
+        design = spring_design(p)
+        return spring_text(p, design), design["warnings"]
+
+    def build(self, p):
+        return [{"role": "spring", "mesh": spring_mesh(p), "color": (0.72, 0.74, 0.78),
+                 "material": "Bronze" if p["material"] == "bronze" else "Steel"}]
+
+    def finish(self, entries, names, p):
+        data = spring_data(p)
+        name = _free_name(f"{SPRING_TYPES[data['kind']].split(' (')[0]} {data['wire_d']:g}×"
+                          f"{data['coil_d'] + data['wire_d']:g}", names)
+        entries[0].update(name=name, spring=data, material="Bronze" if data["material"] == "bronze" else "Steel")
+        rate = f"{data['rate']:.4g} N·mm/°" if data["kind"] == "torsion" else f"{data['rate']:.4g} N/mm"
+        return (f"{name}: rate {rate} · in the assembly's Motion mode a spring can take over "
+                "these values (Values of)")
 
 
 class GearPumpCurve(QWidget):
@@ -34983,7 +35195,7 @@ class FanCurvePlot(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        ui_min_size(self, 360, 190)
+        ui_min_size(self, 240, 190)
         self._rows, self._point, self._labels, self._limit, self._signed = None, None, ("", ""), None, False
 
     def set_curve(self, rows, point=None, labels=("flow m³/h", "pressure Pa"), limit=None, signed=False):
@@ -35040,9 +35252,15 @@ class FanCurvePlot(QWidget):
             painter.drawEllipse(point(*self._point), 4.0, 4.0)
 
 
-class FanDialog(QDialog):
+class FanPanel(ElementPanel):
     """Fan tool: an axial fan, a propeller or a centrifugal fan wheel from blade count, chord and
     blade angles, with its curve from blade element momentum theory."""
+    TITLE = "Fan / propeller"
+    NOTE = ("Blade element momentum theory with a simple model of the airfoils' lift and "
+            "drag: an estimate, typically within 10–20 % for a propeller and 20–30 % for a "
+            "small fan. Stator vanes, the shape of the blade tips and the surroundings of "
+            "the fan are not included.")
+    WORKING = frozenset(("speed", "fluid", "pressure", "advance"))
     ROWS = {   # which inputs each kind shows
         "axial": ("hub_d", "airfoil", "plate_t", "plate_camber", "pitch_law", "chord_root", "chord_tip",
                   "angle_root", "angle_tip", "pitch", "table", "hub_length", "clockwise", "frame", "tip_gap",
@@ -35053,59 +35271,17 @@ class FanDialog(QDialog):
                         "clockwise", "pressure"),
     }
 
-    def __init__(self, parent, parameters=None):
-        super().__init__(parent)
-        self.setWindowTitle("Fan / propeller")
-        p = fan_parameters(parameters)
-        layout = QHBoxLayout(self)
-        left = QVBoxLayout()
-        layout.addLayout(left)
-        self.form = form = QFormLayout()
-        left.addLayout(form)
-        left.addStretch(1)
-        self._inputs = {}
 
-        def spin(key, low, high, suffix, step, decimals=2, tip=None):
-            box = QDoubleSpinBox()
-            box.setRange(low, high); box.setDecimals(decimals); box.setSingleStep(step)
-            box.setSuffix(suffix); box.setValue(p[key]); box.setKeyboardTracking(False)
-            if tip:
-                box.setToolTip(tip)
-            box.valueChanged.connect(self._update)
-            self._inputs[key] = box
-            return box
-
-        def combo(key, items):
-            box = QComboBox()
-            for name, text in items:
-                box.addItem(text, name)
-            box.setCurrentIndex(max(0, box.findData(p[key])))
-            box.currentIndexChanged.connect(self._update)
-            self._inputs[key] = box
-            return box
-
-        def check(key, text, tip=None):
-            box = QCheckBox(text)
-            box.setChecked(bool(p[key]))
-            if tip:
-                box.setToolTip(tip)
-            box.toggled.connect(self._update)
-            self._inputs[key] = box
-            return box
-        self.blades = QSpinBox()
-        self.blades.setRange(2, 80); self.blades.setValue(int(p["blades"])); self.blades.setKeyboardTracking(False)
-        self.blades.valueChanged.connect(self._update)
-        self.table = QPlainTextEdit(p["table"])
-        self.table.setFixedHeight(ui_px(90))
-        self.table.setPlaceholderText("r/R  c/R  angle°   (one section per line)")
-        self.table.setToolTip("Blade sections from the hub to the tip: radius and chord as shares of the "
-                              "tip radius, blade angle in degrees from the plane of rotation")
-        self.table.textChanged.connect(self._update)
-        self._inputs["table"] = self.table
+    def __init__(self, parameters=None):
+        super().__init__(fan_parameters(parameters))
+        form, spin, combo, check, count = self.form, self._spin, self._combo, self._check, self._count
+        table_box = self._table("table", "r/R  c/R  angle°   (one section per line)",
+                                "Blade sections from the hub to the tip: radius and chord as shares of the "
+                                "tip radius, blade angle in degrees from the plane of rotation")
         form.addRow("Kind:", combo("kind", FAN_KINDS.items()))
         form.addRow("Diameter:", spin("diameter", 5.0, 5000.0, " mm", 5.0, tip="Of the blade tips"))
         form.addRow("Hub Ø:", spin("hub_d", 2.0, 4000.0, " mm", 1.0))
-        form.addRow("Blades:", self.blades)
+        form.addRow("Blades:", count("blades", 2, 80))
         form.addRow("Airfoil:", combo("airfoil", FAN_AIRFOILS.items()))
         form.addRow("Plate thickness:", spin("plate_t", 1.0, 20.0, " % of chord", 0.5, 1))
         form.addRow("Plate camber:", spin("plate_camber", 0.0, 15.0, " % of chord", 0.5, 1,
@@ -35119,7 +35295,7 @@ class FanDialog(QDialog):
         form.addRow("Pitch:", spin("pitch", 1.0, 10000.0, " mm", 5.0,
                                    tip="Distance a blade section screws forward per turn: "
                                        "tan(angle) = pitch / (2π · radius)"))
-        form.addRow("Sections:", self.table)
+        form.addRow("Sections:", table_box)
         form.addRow("Hub length:", spin("hub_length", 1.0, 1000.0, " mm", 1.0))
         form.addRow("Inlet Ø:", spin("inlet_d", 2.0, 4000.0, " mm", 1.0, tip="Where the blades begin"))
         form.addRow("Blade width:", spin("width", 1.0, 2000.0, " mm", 1.0, tip="Along the axis"))
@@ -35144,40 +35320,12 @@ class FanDialog(QDialog):
                                            tip="Static pressure the fan works against (0 = free blowing)"))
         form.addRow("Speed of travel:", spin("advance", 0.0, 300.0, " m/s", 1.0, 1,
                                              tip="Of the propeller through the fluid (0 = standing still)"))
-        right = QVBoxLayout()
-        layout.addLayout(right, 1)
-        self.curve = FanCurvePlot()
-        right.addWidget(self.curve)
-        self.info = QLabel()
-        self.info.setTextFormat(Qt.PlainText)
-        self.info.setWordWrap(True)
-        self.info.setMinimumWidth(ui_px(480))
-        self.info.setAlignment(Qt.AlignTop | Qt.AlignLeft)
-        right.addWidget(self.info, 1)
-        note = QLabel("Blade element momentum theory with a simple model of the airfoils' lift and "
-                      "drag: an estimate, typically within 10–20 % for a propeller and 20–30 % for a "
-                      "small fan. Stator vanes, the shape of the blade tips and the surroundings of "
-                      "the fan are not included.")
-        note.setWordWrap(True)
-        note.setStyleSheet("color:#aab2bd;")
-        right.addWidget(note)
-        self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        self.buttons.button(QDialogButtonBox.Ok).setText("Insert")
-        self.buttons.accepted.connect(self.accept)
-        self.buttons.rejected.connect(self.reject)
-        right.addWidget(self.buttons)
-        _style_dialog_widgets(self)
-        self._update()
+        self._finish_page(FanCurvePlot())
 
     def parameters(self):
-        data = {}
-        for key, box in self._inputs.items():
-            data[key] = box.currentData() if isinstance(box, QComboBox) else box.isChecked() \
-                if isinstance(box, QCheckBox) else box.toPlainText() if isinstance(box, QPlainTextEdit) else box.value()
-        data["blades"] = self.blades.value()
-        return fan_parameters(data)
+        return fan_parameters(self.values())
 
-    def _show_rows(self, p):
+    def show_rows(self, p):
         shown = set(self.ROWS[p["kind"]])
         plate = p["airfoil"] in ("arc", "flat")
         law = p["pitch_law"]
@@ -35197,39 +35345,48 @@ class FanDialog(QDialog):
         if not p["frame"]:
             hidden |= {"tip_gap", "frame_depth", "frame_wall"}
         every = set().union(*self.ROWS.values())
-        for key, box in self._inputs.items():
-            if key not in every:
-                continue
-            visible = key in shown and key not in hidden
-            box.setVisible(visible)
-            label = self.form.labelForField(box)
-            if label is not None:
-                label.setVisible(visible)
+        self._show_only(hidden | (every - shown), every)
 
-    def _update(self, *_):
-        p = self.parameters()
-        self._show_rows(p)
-        try:
-            design = fan_design(p)
-        except ValueError as ex:
-            self.info.setText(f"⚠ {ex}")
-            self.curve.set_curve(None)
-            self.buttons.button(QDialogButtonBox.Ok).setEnabled(False)
-            return
-        self.buttons.button(QDialogButtonBox.Ok).setEnabled(True)
+    def results(self, p):
+        design = fan_design(p)
         point = design["point"]
         if p["kind"] == "propeller":
             self.curve.set_curve(design["curve"], (point["advance"], point["thrust_n"]),
                                  ("speed of travel m/s", "thrust N"))
         else:
             self.curve.set_curve(design["curve"], (point["flow"] * 3600.0, max(point["pressure_pa"], 0.0)))
-        self.info.setText("\n".join(fan_text(design) + [""] +
-                                    [f"⚠ {text}" for text in design["warnings"]]).rstrip())
+        return fan_text(design), design["warnings"]
+
+    def build(self, p):
+        meshes = fan_meshes(p)
+        colors = {"rotor": (0.30, 0.55, 0.85), "frame": (0.25, 0.27, 0.30)}
+        return [{"role": role, "mesh": meshes[role], "color": colors[role], "material": "ABS"}
+                for role in FAN_ROLES if role in meshes]
+
+    def finish(self, entries, names, p):
+        """Each part carries the fan's data ("fan"); the Simulation add-on offers its curve for a
+        Fan of an Airflow study."""
+        data = fan_data(p)
+        title = {"axial": "Fan", "propeller": "Propeller", "centrifugal": "Fan wheel"}[p["kind"]]
+        name = _free_set(title, FAN_ROLES, names)
+        for entry in entries:
+            entry.update(name=f"{name} {entry['role']}", fan=dict(data, role=entry["role"], set=name))
+        if p["kind"] == "propeller":
+            return (f"{name}: {data['thrust_n']:.3g} N standing still at {data['speed']:g} rpm, "
+                    f"{data['power_w']:.3g} W")
+        return (f"{name}: {data['free_m3h']:.3g} m³/h free, up to {data['max_pa']:.3g} Pa at "
+                f"{data['speed']:g} rpm · Simulation: curve of a Fan in an Airflow study")
 
 
-class TurbineDialog(QDialog):
+class TurbinePanel(ElementPanel):
     """Turbine tool: a wind (or tidal) turbine rotor or a Kaplan-type runner from blade count,
     chord and blade angles, with its power from blade element momentum theory."""
+    TITLE = "Turbine"
+    NOTE = ("Blade element momentum theory with a simple model of the airfoils' lift and drag: "
+            "an estimate, typically within 10 % for the best power coefficient of a large wind "
+            "turbine rotor and 10–20 % elsewhere. Tower, yaw, gusts, the generator and the draft "
+            "tube are not included; a Kaplan-type runner's guide vanes only as the swirl they give.")
+    WORKING = frozenset(("speed", "fluid", "flow_speed", "head"))
     ROWS = {   # which inputs each kind shows
         "wind": ("hub_d", "airfoil", "plate_t", "plate_camber", "law", "design_tsr", "design_alpha",
                  "chord_max", "chord_root", "chord_tip", "angle_root", "angle_tip", "table", "blade_pitch",
@@ -35239,64 +35396,22 @@ class TurbineDialog(QDialog):
                    "hub_length", "bore", "nose", "guide_angle", "casing", "tip_gap", "casing_wall", "head"),
     }
 
-    def __init__(self, parent, parameters=None):
-        super().__init__(parent)
-        self.setWindowTitle("Turbine")
-        p = turbine_parameters(parameters)
-        layout = QHBoxLayout(self)
-        left = QVBoxLayout()
-        layout.addLayout(left)
-        self.form = form = QFormLayout()
-        left.addLayout(form)
-        left.addStretch(1)
-        self._inputs = {}
 
-        def spin(key, low, high, suffix, step, decimals=2, tip=None):
-            box = QDoubleSpinBox()
-            box.setRange(low, high); box.setDecimals(decimals); box.setSingleStep(step)
-            box.setSuffix(suffix); box.setValue(p[key]); box.setKeyboardTracking(False)
-            if tip:
-                box.setToolTip(tip)
-            box.valueChanged.connect(self._update)
-            self._inputs[key] = box
-            return box
-
-        def combo(key, items):
-            box = QComboBox()
-            for name, text in items:
-                box.addItem(text, name)
-            box.setCurrentIndex(max(0, box.findData(p[key])))
-            box.currentIndexChanged.connect(self._update)
-            self._inputs[key] = box
-            return box
-
-        def check(key, text, tip=None):
-            box = QCheckBox(text)
-            box.setChecked(bool(p[key]))
-            if tip:
-                box.setToolTip(tip)
-            box.toggled.connect(self._update)
-            self._inputs[key] = box
-            return box
-        self.blades = QSpinBox()
-        self.blades.setRange(1, 60); self.blades.setValue(int(p["blades"])); self.blades.setKeyboardTracking(False)
-        self.blades.valueChanged.connect(self._update)
-        self.table = QPlainTextEdit(p["table"])
-        self.table.setFixedHeight(ui_px(90))
-        self.table.setPlaceholderText("r/R  c/R  angle°  [thickness %]   (one section per line)")
-        self.table.setToolTip("Blade sections from the hub to the tip: radius and chord as shares of the tip "
-                              "radius, blade angle in degrees from the plane of rotation and, if you like, the "
-                              "thickness in % of the chord (then the sections are NACA 44xx-type of that "
-                              "thickness; 50 % and more is a round root)")
-        self.table.textChanged.connect(self._update)
-        self._inputs["table"] = self.table
+    def __init__(self, parameters=None):
+        super().__init__(turbine_parameters(parameters))
+        form, spin, combo, check, count = self.form, self._spin, self._combo, self._check, self._count
+        table_box = self._table("table", "r/R  c/R  angle°  [thickness %]   (one section per line)",
+                                "Blade sections from the hub to the tip: radius and chord as shares of the tip "
+                                "radius, blade angle in degrees from the plane of rotation and, if you like, the "
+                                "thickness in % of the chord (then the sections are NACA 44xx-type of that "
+                                "thickness; 50 % and more is a round root)")
         self.kind = combo("kind", TURBINE_KINDS.items())
-        self.kind.currentIndexChanged.disconnect(self._update)
+        self.kind.currentIndexChanged.disconnect(self._edited)
         self.kind.currentIndexChanged.connect(self._kind_changed)
         form.addRow("Kind:", self.kind)
         form.addRow("Diameter:", spin("diameter", 20.0, 300000.0, " mm", 10.0, tip="Of the blade tips"))
         form.addRow("Hub Ø:", spin("hub_d", 4.0, 100000.0, " mm", 1.0))
-        form.addRow("Blades:", self.blades)
+        form.addRow("Blades:", count("blades", 1, 60))
         form.addRow("Airfoil:", combo("airfoil", TURBINE_AIRFOILS.items()))
         form.addRow("Plate thickness:", spin("plate_t", 1.0, 20.0, " % of chord", 0.5, 1))
         form.addRow("Plate camber:", spin("plate_camber", 0.0, 15.0, " % of chord", 0.5, 1,
@@ -35317,7 +35432,7 @@ class TurbineDialog(QDialog):
         form.addRow("Angle at the hub:", spin("angle_root", -30.0, 89.0, " °", 1.0, 1,
                                               tip="Of the chord from the plane of rotation"))
         form.addRow("Angle at the tip:", spin("angle_tip", -30.0, 89.0, " °", 1.0, 1))
-        form.addRow("Sections:", self.table)
+        form.addRow("Sections:", table_box)
         form.addRow("Blade pitch:", spin("blade_pitch", -30.0, 60.0, " °", 0.5, 1,
                                          tip="Turns all blades about their length: more pitch, less power "
                                              "(how large turbines limit their power)"))
@@ -35337,44 +35452,16 @@ class TurbineDialog(QDialog):
                                         tip="Of the wind (or the water current) ahead of the rotor"))
         form.addRow("Head:", spin("head", 0.1, 100.0, " m", 0.1, 2,
                                   tip="Height of water (pressure) across the runner"))
-        right = QVBoxLayout()
-        layout.addLayout(right, 1)
-        self.curve = FanCurvePlot()
-        right.addWidget(self.curve)
-        self.info = QLabel()
-        self.info.setTextFormat(Qt.PlainText)
-        self.info.setWordWrap(True)
-        self.info.setMinimumWidth(ui_px(480))
-        self.info.setAlignment(Qt.AlignTop | Qt.AlignLeft)
-        right.addWidget(self.info, 1)
-        note = QLabel("Blade element momentum theory with a simple model of the airfoils' lift and drag: "
-                      "an estimate, typically within 10 % for the best power coefficient of a large wind "
-                      "turbine rotor and 10–20 % elsewhere. Tower, yaw, gusts, the generator and the draft "
-                      "tube are not included; a Kaplan-type runner's guide vanes only as the swirl they give.")
-        note.setWordWrap(True)
-        note.setStyleSheet("color:#aab2bd;")
-        right.addWidget(note)
-        self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        self.buttons.button(QDialogButtonBox.Ok).setText("Insert")
-        self.buttons.accepted.connect(self.accept)
-        self.buttons.rejected.connect(self.reject)
-        right.addWidget(self.buttons)
-        _style_dialog_widgets(self)
-        self._update()
+        self._finish_page(FanCurvePlot())
 
     def parameters(self):
-        data = {}
-        for key, box in self._inputs.items():
-            data[key] = box.currentData() if isinstance(box, QComboBox) else box.isChecked() \
-                if isinstance(box, QCheckBox) else box.toPlainText() if isinstance(box, QPlainTextEdit) else box.value()
-        data["blades"] = self.blades.value()
-        return turbine_parameters(data)
+        return turbine_parameters(self.values())
 
     def _kind_changed(self, *_):
         """A new kind starts from its own defaults (a water runner is not a large air rotor)."""
         values = TURBINE_KIND_DEFAULTS.get(self.kind.currentData(), {})
         for key, value in values.items():
-            box = self.blades if key == "blades" else self._inputs.get(key)
+            box = self._inputs.get(key)
             if box is None:
                 continue
             box.blockSignals(True)
@@ -35385,9 +35472,9 @@ class TurbineDialog(QDialog):
             else:
                 box.setValue(value)
             box.blockSignals(False)
-        self._update()
+        self._edited()
 
-    def _show_rows(self, p):
+    def show_rows(self, p):
         shown = set(self.ROWS[p["kind"]])
         law = p["law"]
         hidden = set()
@@ -35404,26 +35491,10 @@ class TurbineDialog(QDialog):
         if not p["casing"]:
             hidden |= {"tip_gap", "casing_wall"}
         every = set().union(*self.ROWS.values())
-        for key, box in self._inputs.items():
-            if key not in every:
-                continue
-            visible = key in shown and key not in hidden
-            box.setVisible(visible)
-            label = self.form.labelForField(box)
-            if label is not None:
-                label.setVisible(visible)
+        self._show_only(hidden | (every - shown), every)
 
-    def _update(self, *_):
-        p = self.parameters()
-        self._show_rows(p)
-        try:
-            design = turbine_design(p)
-        except ValueError as ex:
-            self.info.setText(f"⚠ {ex}")
-            self.curve.set_curve(None)
-            self.buttons.button(QDialogButtonBox.Ok).setEnabled(False)
-            return
-        self.buttons.button(QDialogButtonBox.Ok).setEnabled(True)
+    def results(self, p):
+        design = turbine_design(p)
         point = design["point"]
         if p["kind"] == "wind":
             self.curve.set_curve(design["curve"], (point["tsr"], max(point["cp"], 0.0)),
@@ -35431,53 +35502,39 @@ class TurbineDialog(QDialog):
         else:
             self.curve.set_curve([[row[0], row[2]] for row in design["curve"]],
                                  (point["flow"] * 3600.0, max(point["power_w"], 0.0)), ("flow m³/h", "power W"))
-        self.info.setText("\n".join(turbine_text(design) + [""] +
-                                    [f"⚠ {text}" for text in design["warnings"]]).rstrip())
+        return turbine_text(design), design["warnings"]
+
+    def build(self, p):
+        meshes = turbine_meshes(p)
+        looks = {"rotor": ((0.85, 0.87, 0.90), 1.0), "casing": ((0.25, 0.27, 0.30), 0.35)}
+        return [{"role": role, "mesh": meshes[role], "color": looks[role][0], "opacity": looks[role][1],
+                 "material": "ABS"} for role in TURBINE_ROLES if role in meshes]
+
+    def finish(self, entries, names, p):
+        data = turbine_data(p)
+        name = _free_set({"wind": "Turbine", "kaplan": "Runner"}[p["kind"]], TURBINE_ROLES, names)
+        for entry in entries:
+            entry.update(name=f"{name} {entry['role']}", turbine=dict(data, role=entry["role"], set=name))
+        if p["kind"] == "wind":
+            return (f"{name}: {data['power_w']:.3g} W at {data['flow_speed']:g} m/s and "
+                    f"{data['speed']:g} rpm, power coefficient {data['cp']:.3f} (best {data['best_cp']:.3f})")
+        return (f"{name}: {data['power_w']:.3g} W at {data['head']:g} m head, "
+                f"{data['flow_m3h']:.3g} m³/h, efficiency {data['efficiency'] * 100.0:.0f} %")
 
 
-class WingDialog(QDialog):
+class WingPanel(ElementPanel):
     """Wing tool: a wing from span, chord, taper, sweep, dihedral, twist, airfoil and winglets,
     with its lift curve, drag and stall from the lifting line."""
+    TITLE = "Wing"
+    NOTE = ("Lifting line with horseshoe vortices along the quarter-chord line and a simple model "
+            "of the airfoil's lift and drag: induced drag and lift slope agree with theory, the "
+            "profile drag and the stall are estimates (10–20 %, the stall rougher). A body, tail "
+            "or propeller wash is not included; strong sweep is rough.")
+    WORKING = frozenset(("speed", "alpha", "fluid"))
 
-    def __init__(self, parent, parameters=None):
-        super().__init__(parent)
-        self.setWindowTitle("Wing")
-        p = wing_parameters(parameters)
-        layout = QHBoxLayout(self)
-        left = QVBoxLayout()
-        layout.addLayout(left)
-        self.form = form = QFormLayout()
-        left.addLayout(form)
-        left.addStretch(1)
-        self._inputs = {}
-
-        def spin(key, low, high, suffix, step, decimals=2, tip=None):
-            box = QDoubleSpinBox()
-            box.setRange(low, high); box.setDecimals(decimals); box.setSingleStep(step)
-            box.setSuffix(suffix); box.setValue(p[key]); box.setKeyboardTracking(False)
-            if tip:
-                box.setToolTip(tip)
-            box.valueChanged.connect(self._update)
-            self._inputs[key] = box
-            return box
-
-        def combo(key, items):
-            box = QComboBox()
-            for name, text in items:
-                box.addItem(text, name)
-            box.setCurrentIndex(max(0, box.findData(p[key])))
-            box.currentIndexChanged.connect(self._update)
-            self._inputs[key] = box
-            return box
-
-        def check(key, text, tip=None):
-            box = QCheckBox(text)
-            box.setChecked(bool(p[key]))
-            if tip:
-                box.setToolTip(tip)
-            box.toggled.connect(self._update)
-            self._inputs[key] = box
-            return box
+    def __init__(self, parameters=None):
+        super().__init__(wing_parameters(parameters))
+        form, spin, combo, check = self.form, self._spin, self._combo, self._check
         form.addRow("Span:", spin("span", 20.0, 100000.0, " mm", 10.0, tip="Tip to tip, without winglets"))
         form.addRow("Root chord:", spin("chord_root", 5.0, 20000.0, " mm", 5.0))
         form.addRow("Planform:", combo("planform", WING_PLANFORMS.items()))
@@ -35502,39 +35559,15 @@ class WingDialog(QDialog):
         form.addRow("Speed:", spin("speed", 0.1, 300.0, " m/s", 1.0, 1))
         form.addRow("Angle of attack:", spin("alpha", -10.0, 25.0, " °", 0.5, 1, tip="Of the root chord to the flow"))
         form.addRow("Fluid:", combo("fluid", [(key, item[0]) for key, item in FAN_FLUIDS.items()]))
-        right = QVBoxLayout()
-        layout.addLayout(right, 1)
-        self.curve = FanCurvePlot()
-        right.addWidget(self.curve)
-        self.info = QLabel()
-        self.info.setTextFormat(Qt.PlainText)
-        self.info.setWordWrap(True)
-        self.info.setMinimumWidth(ui_px(480))
-        self.info.setAlignment(Qt.AlignTop | Qt.AlignLeft)
-        right.addWidget(self.info, 1)
-        note = QLabel("Lifting line with horseshoe vortices along the quarter-chord line and a simple model "
-                      "of the airfoil's lift and drag: induced drag and lift slope agree with theory, the "
-                      "profile drag and the stall are estimates (10–20 %, the stall rougher). A body, tail "
-                      "or propeller wash is not included; strong sweep is rough.")
-        note.setWordWrap(True)
-        note.setStyleSheet("color:#aab2bd;")
-        right.addWidget(note)
-        self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        self.buttons.button(QDialogButtonBox.Ok).setText("Insert")
-        self.buttons.accepted.connect(self.accept)
-        self.buttons.rejected.connect(self.reject)
-        right.addWidget(self.buttons)
-        _style_dialog_widgets(self)
-        self._update()
+        self._finish_page(FanCurvePlot())
 
     def parameters(self):
-        data = {}
-        for key, box in self._inputs.items():
-            data[key] = box.currentData() if isinstance(box, QComboBox) else box.isChecked() \
-                if isinstance(box, QCheckBox) else box.value()
-        return wing_parameters(data)
+        p = wing_parameters(self.values())
+        if p["planform"] != "tapered":
+            p["winglet"] = False
+        return p
 
-    def _show_rows(self, p):
+    def show_rows(self, p):
         hidden = set()
         if p["airfoil"] not in ("arc", "flat"):
             hidden |= {"plate_t", "plate_camber"}
@@ -35544,30 +35577,27 @@ class WingDialog(QDialog):
             hidden |= {"taper", "winglet", "winglet_height", "winglet_cant", "winglet_taper"}
         if not p["winglet"]:
             hidden |= {"winglet_height", "winglet_cant", "winglet_taper"}
-        for key, box in self._inputs.items():
-            box.setVisible(key not in hidden)
-            label = self.form.labelForField(box)
-            if label is not None:
-                label.setVisible(key not in hidden)
+        self._show_only(hidden)
 
-    def _update(self, *_):
-        p = self.parameters()
-        self._show_rows(p)
-        if p["planform"] != "tapered":
-            p["winglet"] = False
-        try:
-            design = wing_design(p)
-        except ValueError as ex:
-            self.info.setText(f"⚠ {ex}")
-            self.curve.set_curve(None)
-            self.buttons.button(QDialogButtonBox.Ok).setEnabled(False)
-            return
-        self.buttons.button(QDialogButtonBox.Ok).setEnabled(True)
+    def results(self, p):
+        design = wing_design(p)
         point = design["point"]
         self.curve.set_curve(design["curve"], (point["alpha"], point["cl"]),
                              ("angle of attack °", "lift coefficient CL"), signed=True)
-        self.info.setText("\n".join(wing_text(design) + [""] +
-                                    [f"⚠ {text}" for text in design["warnings"]]).rstrip())
+        return wing_text(design), design["warnings"]
+
+    def build(self, p):
+        return [{"role": "wing", "mesh": wing_meshes(p)["wing"], "color": (0.85, 0.87, 0.90), "material": "ABS"}]
+
+    def finish(self, entries, names, p):
+        data = wing_data(p)
+        number = 1
+        while f"Wing {number}" in names:
+            number += 1
+        name = f"Wing {number}"
+        entries[0].update(name=name, wing=dict(data, set=name))
+        return (f"{name}: lift {data['lift_n']:.3g} N, drag {data['drag_n']:.3g} N at {data['alpha']:g}° "
+                f"and {data['speed']:g} m/s · Simulation: wind tunnel in an Airflow study")
 
 
 class MagnetCurve(QWidget):
@@ -35575,7 +35605,7 @@ class MagnetCurve(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        ui_min_size(self, 360, 190)
+        ui_min_size(self, 240, 190)
         self._gaps = self._forces = self._spring = None
         self._log = False
 
@@ -35633,45 +35663,25 @@ class MagnetCurve(QWidget):
             painter.drawText(QRectF(right - 70, top + 4 + 14 * index, 66, 14), Qt.AlignRight, title)
 
 
-class MagnetDialog(QDialog):
+class MagnetPanel(ElementPanel):
     """Electromagnet tool: shape, core, coil and drive of an electromagnet, solenoid or relay,
     with the force against the air gap from a magnetic circuit."""
+    TITLE = "Electromagnet"
+    NOTE = ("A magnetic circuit, not a field simulation: expect about ±20–30 % on the force "
+            "(fringing and leakage are estimates). No eddy currents, hysteresis or AC.")
+    WORKING = frozenset(("residual", "wire_d", "turns", "drive", "voltage", "current", "temperature", "insulation",
+                         "fringing", "leakage", "spring_force", "spring_rate", "target_force"))
 
-    def __init__(self, parent, parameters=None):
-        super().__init__(parent)
-        self.setWindowTitle("Electromagnet")
-        p = magnet_parameters(parameters)
-        layout = QHBoxLayout(self)
-        left = QVBoxLayout()
-        layout.addLayout(left)
-        form = QFormLayout()
-        left.addLayout(form)
-
-        def combo(items, current):
-            box = QComboBox()
-            for key, text in items:
-                box.addItem(text, key)
-            box.setCurrentIndex(max(0, box.findData(current)))
-            return box
-
-        def spin(key, low, high, suffix, step, decimals=2, tip=None):
-            box = QDoubleSpinBox()
-            box.setRange(low, high); box.setDecimals(decimals); box.setSingleStep(step)
-            box.setSuffix(suffix); box.setValue(p[key]); box.setKeyboardTracking(False)
-            if tip:
-                box.setToolTip(tip)
-            self._spins[key] = box
-            return box
-        self._spins = {}
-        self.shape = combo(MAGNET_SHAPES.items(), p["shape"])
-        self.core = combo([(key, item[0]) for key, item in MAGNET_CORES.items()], p["core"])
-        self.drive = combo((("voltage", "Voltage"), ("current", "Current")), p["drive"])
-        self.insulation = combo([(key, f"Class {key} ({limit:.0f} °C)")
-                                 for key, limit in MAGNET_INSULATION.items()], p["insulation"])
-        self.turns = QSpinBox()
-        self.turns.setRange(0, 1000000); self.turns.setSpecialValueText("as many as fit")
-        self.turns.setMinimumWidth(ui_px(130))
-        self.turns.setValue(p["turns"]); self.turns.setKeyboardTracking(False)
+    def __init__(self, parameters=None):
+        super().__init__(magnet_parameters(parameters))
+        form, spin, combo = self.form, self._spin, self._combo
+        self.shape = combo("shape", MAGNET_SHAPES.items())
+        self.core = combo("core", [(key, item[0]) for key, item in MAGNET_CORES.items()])
+        self.drive = combo("drive", (("voltage", "Voltage"), ("current", "Current")))
+        self.insulation = combo("insulation", [(key, f"Class {key} ({limit:.0f} °C)")
+                                               for key, limit in MAGNET_INSULATION.items()])
+        self.turns = self._count("turns", 0, 1000000)
+        self.turns.setSpecialValueText("as many as fit")
         self._core_label, self._frame_label = QLabel("Core diameter:"), QLabel("Frame thickness:")
         form.addRow("Shape:", self.shape)
         form.addRow("Core material:", self.core)
@@ -35704,7 +35714,7 @@ class MagnetDialog(QDialog):
         form.addRow("Leakage:", spin("leakage", 0.0, 10.0, "", 0.05, 2,
                                      tip="Core flux ÷ gap flux (flux that bypasses the gap). "
                                          "0 = the usual value of the shape"))
-        self._spins["leakage"].setSpecialValueText("usual")
+        self._inputs["leakage"].setSpecialValueText("usual")
         form.addRow(QLabel("<b>Return spring</b> (optional)"))
         form.addRow("Force when open:", spin("spring_force", 0.0, 1e7, " N", 0.1, 3,
                                              tip="Force of the return spring on the armature in the open position"))
@@ -35712,65 +35722,49 @@ class MagnetDialog(QDialog):
                                   tip="The spring force rises by this per mm the armature closes"))
         form.addRow("Target force:", spin("target_force", 0.0, 1e7, " N", 0.5, 3,
                                           tip="Optional: shows the ampere-turns this force needs at the open gap"))
-        self._spins["target_force"].setSpecialValueText("none")
-        right = QVBoxLayout()
-        layout.addLayout(right, 1)
-        self.curve = MagnetCurve()
-        right.addWidget(self.curve)
-        self.info = QLabel()
-        self.info.setTextFormat(Qt.PlainText)
-        self.info.setWordWrap(True)
-        self.info.setMinimumWidth(ui_px(480))
-        self.info.setAlignment(Qt.AlignTop | Qt.AlignLeft)
-        right.addWidget(self.info, 1)
-        note = QLabel("A magnetic circuit, not a field simulation: expect about ±20–30 % on the force "
-                      "(fringing and leakage are estimates). No eddy currents, hysteresis or AC.")
-        note.setWordWrap(True)
-        note.setStyleSheet("color:#aab2bd;")
-        right.addWidget(note)
-        self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        self.buttons.button(QDialogButtonBox.Ok).setText("Insert")
-        self.buttons.accepted.connect(self.accept)
-        self.buttons.rejected.connect(self.reject)
-        right.addWidget(self.buttons)
-        for box in (self.shape, self.core, self.drive, self.insulation):
-            box.currentIndexChanged.connect(self._update)
-        for box in list(self._spins.values()) + [self.turns]:
-            box.valueChanged.connect(self._update)
-        _style_dialog_widgets(self)
-        self._update()
+        self._inputs["target_force"].setSpecialValueText("none")
+        self._finish_page(MagnetCurve())
 
     def parameters(self):
-        data = {key: box.value() for key, box in self._spins.items()}
-        data.update(shape=self.shape.currentData(), core=self.core.currentData(),
-                    drive=self.drive.currentData(), insulation=self.insulation.currentData(),
-                    turns=self.turns.value())
-        return magnet_parameters(data)
+        return magnet_parameters(self.values())
 
-    def _update(self, *_):
-        p = self.parameters()
-        voltage = p["drive"] == "voltage"
-        for widget in (self._voltage_label, self._spins["voltage"]):
-            widget.setVisible(voltage)
-        for widget in (self._current_label, self._spins["current"]):
-            widget.setVisible(not voltage)
+    def show_rows(self, p):
         ei = p["shape"] == "ei"
         self._core_label.setText("Centre limb (square):" if ei else "Core diameter:")
-        for widget in (self._frame_label, self._spins["frame_t"]):
-            widget.setVisible(not ei)
-        try:
-            design = magnet_design(p)
-        except ValueError as ex:
-            self.info.setText(f"⚠ {ex}")
-            self.curve.set_curves(None, None)
-            self.buttons.button(QDialogButtonBox.Ok).setEnabled(False)
-            return
-        self.buttons.button(QDialogButtonBox.Ok).setEnabled(True)
+        hidden = {"current" if p["drive"] == "voltage" else "voltage"} | ({"frame_t"} if ei else set())
+        self._show_only(hidden, ("voltage", "current", "frame_t"))
+
+    def results(self, p):
+        design = magnet_design(p)
         gaps, forces = design["curve"]
         spring = magnet_spring_force(p, gaps) if design["switching"] is not None else None
         self.curve.set_curves(gaps if p["core"] != "air" else None, forces, spring)
-        self.info.setText("\n".join(magnet_text(design) + [""] +
-                                    [f"⚠ {text}" for text in design["warnings"]]).rstrip())
+        return magnet_text(design), design["warnings"]
+
+    def _clear_curve(self):
+        self.curve.set_curves(None, None)
+
+    def size_kind(self, p):
+        return None
+
+    def build(self, p):
+        meshes = magnet_meshes(p)
+        return [{"role": role, "mesh": meshes[role], "color": color, "material": material}
+                for role, color, material in (("core", (0.62, 0.64, 0.68), "Steel"),
+                                              ("coil", (0.80, 0.45, 0.20), "Copper"),
+                                              ("armature", (0.75, 0.77, 0.80), "Steel"))
+                if meshes[role] is not None]
+
+    def finish(self, entries, names, p):
+        """Each part carries the magnet's data ("magnet"), which Motion (force element) and
+        Thermal (coil loss) take over."""
+        data = magnet_data(p)
+        name = _free_set(MAGNET_SHAPES[data["shape"]].split(" (")[0] if data["core"] != "air" else "Air coil",
+                         ("core", "coil", "armature"), names)
+        for entry in entries:
+            entry.update(name=f"{name} {entry['role']}", magnet=dict(data, role=entry["role"], set=name))
+        return (f"{name}: {data['force_open']:.3g} N open, {data['force_closed']:.3g} N closed · "
+                "Motion: Spring ▾ → Electromagnet; Thermal: Heat from the coils")
 
 
 def fastener_fit(hole, objects, view_dir=None):
@@ -35891,84 +35885,52 @@ def fastener_plan(parameters, fit, washer=False, nut=False):
             "parts": parts, "joint": joint, "notes": notes}
 
 
-class FastenerDialog(QDialog):
+class FastenerPanel(ElementPanel):
     """Fastener tool: a screw, nut, washer or heat-set insert in a standard size. With a hole
-    picked before (`fit`), size and length follow the hole and the parts are placed in it."""
+    picked (`fit`), size and length follow the hole and the parts are placed in it."""
+    TITLE = "Fastener"
+    NOTE = ("Sizes follow the ISO standards named; heat-set inserts are typical sizes. "
+            "Check them against the parts you buy.")
 
-    def __init__(self, parent, parameters=None, fit=None):
-        super().__init__(parent)
-        self.setWindowTitle("Fastener")
-        self.fit = fit
+    def __init__(self, parameters=None, fit=None):
         p = fastener_parameters(parameters)
-        if fit is not None and fit["size"] is not None:
-            p["size"], p["pitch"] = fit["size"], fit["pitch"]
-        self._auto_length = fit is not None
-        layout = QVBoxLayout(self)
+        super().__init__(p)
+        self.fit = None
+        self._no_hole = ""                  # why the face clicked last is no hole
+        self._auto_length = False
         self.target = QLabel()
         self.target.setWordWrap(True)
-        layout.addWidget(self.target)
-        form = QFormLayout()
-        self.kind = QComboBox()
-        for key, text in FASTENER_KINDS.items():
-            self.kind.addItem(text, key)
-        self.size = QComboBox()
-        for d in FASTENER_SIZES:
-            self.size.addItem(f"M{d:g}", d)
-        self.pitch = QComboBox()
-        self.length = QDoubleSpinBox()
-        self.length.setRange(2.0, 300.0); self.length.setDecimals(1); self.length.setSuffix(" mm")
-        self.length.setKeyboardTracking(False)
-        self.length.setToolTip("Standard lengths: " + ", ".join(f"{L:g}" for L in FASTENER_LENGTHS[:22]) + " …")
-        self.grade = QComboBox()
-        for key, (Rp, Rm, *_rest) in FASTENER_CLASSES.items():
-            self.grade.addItem(f"{key}  (yield {Rp:g} MPa)", key)
-        self.washer = QCheckBox("Washer under the head (and under the nut)")
+        self.body.insertWidget(0, self.target)
+        form = self.form
+        self.kind = self._combo("kind", FASTENER_KINDS.items())
+        self.size = self._combo("size", [(d, f"M{d:g}") for d in FASTENER_SIZES])
+        self.size.currentIndexChanged.disconnect(self._edited)
+        self.size.currentIndexChanged.connect(self._size_changed)
+        self._fill_pitches(p["pitch"])
+        self.length = self._spin("length", 2.0, 300.0, " mm", 1.0, 1,
+                                 "Standard lengths: " + ", ".join(f"{L:g}" for L in FASTENER_LENGTHS[:22]) + " …")
+        self.length.valueChanged.disconnect(self._edited)
+        self.length.valueChanged.connect(self._length_edited)
+        self.grade = self._combo("grade", [(key, f"{key}  (yield {Rp:g} MPa)")
+                                           for key, (Rp, _Rm, *_rest) in FASTENER_CLASSES.items()])
+        self.washer = QCheckBox("Washer under the head (and nut)")
         self.nut = QCheckBox("Nut on the far side")
         self.flip = QCheckBox("Head on the other side")
-        self._length_label, self._grade_label, self._pitch_label = \
-            QLabel("Length:"), QLabel("Property class:"), QLabel("Pitch:")
         form.addRow("Type:", self.kind)
         form.addRow("Size:", self.size)
-        form.addRow(self._pitch_label, self.pitch)
-        form.addRow(self._length_label, self.length)
-        form.addRow(self._grade_label, self.grade)
-        form.addRow(self.washer)
-        form.addRow(self.nut)
-        form.addRow(self.flip)
-        layout.addLayout(form)
-        self.info = QLabel()
-        self.info.setTextFormat(Qt.PlainText)
-        self.info.setWordWrap(True)
-        self.info.setMinimumWidth(ui_px(480))
-        layout.addWidget(self.info)
-        note = QLabel("Sizes follow the ISO standards named; heat-set inserts are typical sizes. "
-                      "Check them against the parts you buy.")
-        note.setWordWrap(True)
-        note.setStyleSheet("color:#aab2bd;")
-        layout.addWidget(note)
-        self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        self.buttons.button(QDialogButtonBox.Ok).setText("Insert")
-        self.buttons.accepted.connect(self.accept)
-        self.buttons.rejected.connect(self.reject)
-        layout.addWidget(self.buttons)
-        self.kind.setCurrentIndex(self.kind.findData(p["kind"]))
-        self.size.setCurrentIndex(self.size.findData(p["size"]))
-        self._fill_pitches(p["pitch"])
-        self.length.setValue(p["length"])
-        self.grade.setCurrentIndex(self.grade.findData(p["grade"]))
-        through_plain = fit is not None and fit["through"] and not fit["threaded"]
-        self.nut.setChecked(through_plain)
-        self.kind.currentIndexChanged.connect(self._update)
-        self.size.currentIndexChanged.connect(self._size_changed)
-        self.pitch.currentIndexChanged.connect(self._update)
-        self.grade.currentIndexChanged.connect(self._update)
-        self.length.valueChanged.connect(self._length_edited)
+        form.addRow("Pitch:", self.pitch)
+        form.addRow("Length:", self.length)
+        form.addRow("Property class:", self.grade)
         for box in (self.washer, self.nut, self.flip):
-            box.toggled.connect(self._update)
-        _style_dialog_widgets(self)
-        self._update()
+            box.toggled.connect(self._edited)
+            form.addRow(box)
+        self._finish_page()
+        self.set_fit(fit)
 
     def _fill_pitches(self, keep=None):
+        if "pitch" not in self._inputs:
+            self.pitch = self._add_input("pitch", QComboBox())
+            self.pitch.currentIndexChanged.connect(self._edited)
         self.pitch.blockSignals(True)
         self.pitch.clear()
         for index, pitch in enumerate(fastener_pitches(self.size.currentData())):
@@ -35979,11 +35941,32 @@ class FastenerDialog(QDialog):
 
     def _size_changed(self, *_):
         self._fill_pitches()
-        self._update()
+        self._edited()
 
     def _length_edited(self, *_):
         self._auto_length = False
-        self._update()
+        self._edited()
+
+    def set_fit(self, fit):
+        """Another hole (or none): size, length, nut and side start from it."""
+        self.fit = fit
+        self._no_hole = ""
+        self._auto_length = fit is not None
+        for box in (self.size, self.nut, self.flip):
+            box.blockSignals(True)
+        if fit is not None and fit["size"] is not None:
+            self.size.setCurrentIndex(self.size.findData(fit["size"]))
+            self._fill_pitches(fit["pitch"])
+        self.nut.setChecked(fit is not None and fit["through"] and not fit["threaded"])
+        self.flip.setChecked(False)
+        for box in (self.size, self.nut, self.flip):
+            box.blockSignals(False)
+        self._edited()
+
+    def set_no_hole(self, reason):
+        if self._no_hole != reason:
+            self._no_hole = reason
+            self.show_rows(self.parameters())
 
     def active_fit(self):
         if self.fit is not None and self.flip.isChecked() and self.fit.get("flipped"):
@@ -35991,55 +35974,89 @@ class FastenerDialog(QDialog):
         return self.fit
 
     def parameters(self):
-        return fastener_parameters({
-            "kind": self.kind.currentData(), "size": self.size.currentData(),
-            "pitch": self.pitch.currentData(), "length": self.length.value(),
-            "grade": self.grade.currentData()})
+        return fastener_parameters(self.values())
 
     def plan(self):
         return fastener_plan(self.parameters(), self.active_fit(), self.washer.isChecked(),
                              self.nut.isChecked())
 
-    def _update(self, *_):
-        kind = self.kind.currentData()
-        screw = kind in FASTENER_SCREWS
-        fit = self.active_fit()
-        for widget in (self._length_label, self.length, self._grade_label, self.grade):
-            widget.setVisible(screw)
-        for widget in (self._pitch_label, self.pitch):
-            widget.setVisible(kind != "washer")
+    def show_rows(self, p):
+        screw, fit = p["kind"] in FASTENER_SCREWS, self.active_fit()
+        self._show_only(set() if screw else {"length", "grade"}, ("length", "grade"))
+        self._show_row(self.pitch, p["kind"] != "washer")
         self.washer.setVisible(screw and fit is not None)
         self.nut.setVisible(screw and fit is not None and fit["through"] and not fit["threaded"])
         self.flip.setVisible(self.fit is not None and self.fit.get("flipped") is not None)
-        ok = self.buttons.button(QDialogButtonBox.Ok)
         if fit is None:
-            self.target.setText("No hole selected: the part is made at the origin. To place it, "
-                                "click the face of a hole first, then start the tool.")
+            text = ("No hole chosen: the part is made at the origin. To place it, "
+                    "click the face of a hole in the 3-D view.")
         else:
             what = "threaded hole" if fit["threaded"] else "through hole" if fit["through"] else "blind hole"
-            text = f"<b>{fit['host']}</b>: {what} Ø {fit['diameter']:.2f} mm, {fit['depth']:.2f} mm deep"
+            text = (f"<b>{html.escape(fit['host'])}</b>: {what} Ø {fit['diameter']:.2f} mm, "
+                    f"{fit['depth']:.2f} mm deep")
             if fit["clamped"] > 1e-6:
                 text += f"; {fit['clamped']:.2f} mm of parts clamped on top"
-            self.target.setText(text)
-        try:
-            plan = self.plan()
-            if screw and self._auto_length and abs(plan["length"] - self.length.value()) > 1e-9:
-                self.length.blockSignals(True)
-                self.length.setValue(plan["length"])
-                self.length.blockSignals(False)
-                plan = self.plan()
-            data = fastener_data(self.parameters())
-        except ValueError as ex:
-            self.info.setText(f"⚠ {ex}")
-            ok.setEnabled(False)
-            return
-        ok.setEnabled(True)
-        lines = fastener_text(data)
-        if screw and fit is not None:
+        self.target.setText(text + (f"<br>⚠ {html.escape(self._no_hole)}" if self._no_hole else ""))
+        if screw and self._auto_length:
+            try:
+                length = self.plan()["length"]
+            except ValueError:
+                return
+            self.length.blockSignals(True)
+            self.length.setValue(length)
+            self.length.blockSignals(False)
+
+    def results(self, p):
+        plan, fit = self.plan(), self.active_fit()
+        lines = fastener_text(fastener_data(p))
+        if p["kind"] in FASTENER_SCREWS and fit is not None:
             extra = [fastener_data(part)["label"] for part, _o, _a in plan["parts"][1:]]
             lines.append(f"Suggested length {plan['length']:g} mm" +
                          (f"; with {', '.join(extra)}" if extra else ""))
-        self.info.setText("\n".join(lines + [""] + [f"⚠ {text}" for text in plan["notes"]]).rstrip())
+        return lines, plan["notes"]
+
+    def shape_key(self, p):
+        return tuple((tuple(sorted(part.items())), tuple(np.round(origin, 6)), tuple(np.round(axis, 9)))
+                     for part, origin, axis in self.plan()["parts"])
+
+    def size_kind(self, p):
+        return None
+
+    def build(self, p):
+        parts = []
+        for part, origin, axis in self.plan()["parts"]:
+            position, rotation = fastener_placement(origin, axis)
+            insert = part["kind"] == "insert"
+            parts.append({"role": part["kind"], "mesh": fastener_mesh(part), "position": position,
+                          "rotation": rotation, "color": (0.72, 0.6, 0.3) if insert else FASTENER_COLOR,
+                          "material": "Brass" if insert else "Steel"})
+        return parts
+
+    def finish(self, entries, names, p):
+        """Each part names the one whose hole it sits in as its "host" (it follows that part into
+        an assembly); the screw carries the settings of its joint check."""
+        plan, taken = self.plan(), set(names)
+        for index, (entry, (part, _origin, _axis)) in enumerate(zip(entries, plan["parts"])):
+            data = fastener_data(part)
+            if index == 0 and plan["joint"] is not None:
+                data["joint"] = plan["joint"]
+            if self.fit is not None and self.fit["host"]:
+                data["host"] = self.fit["host"]
+            stem = data["label"] if data["kind"] not in FASTENER_SCREWS else \
+                f"{FASTENER_KINDS[data['kind']].split(' (')[0].replace(' screw', '')} {data['label']}"
+            entry.update(name=_free_name(stem, taken), fastener=data)
+            taken.add(entry["name"])
+        made = ", ".join(entry["name"] for entry in entries)
+        if self.fit is None:
+            return (f"{made}: made at the origin. To place a fastener in a hole, click the "
+                    "face of the hole while the Fastener panel is open")
+        return f"{made} placed in {self.fit['host']}" + (
+            " · right-click the screw → Joint check for torque, preload and safety factors"
+            if p["kind"] in FASTENER_SCREWS else "")
+
+
+ELEMENT_PANELS = {"bearing": BearingPanel, "spring": SpringPanel, "magnet": MagnetPanel, "fan": FanPanel,
+                  "turbine": TurbinePanel, "wing": WingPanel, "fastener": FastenerPanel}
 
 
 class JointCheckDialog(QDialog):
@@ -44430,7 +44447,7 @@ class MainWindow(ToolbarRows, QMainWindow):
     def _command_docks(self):
         """Panels that belong to one running tool and are shown/hidden only by that tool."""
         return (self._dock_ext, self._dock_surface, self._dock_feat, self._dock_angle_draft,
-                self._dock_cut, self._dock_gear, self._dock_thread, self._dock_pump)
+                self._dock_cut, self._dock_gear, self._dock_thread, self._dock_pump, self._dock_element)
 
     def createPopupMenu(self):
         # Qt's right-click menu on toolbars and dock title bars lists every dock; opening a
@@ -44643,8 +44660,8 @@ class MainWindow(ToolbarRows, QMainWindow):
         self.act_fastener=QAction(QIcon(os.path.join(icon_dir, "fastener.png")),
                                   "Fastener", self, triggered=self._create_fastener,
                                   toolTip="Fastener - Screw, nut, washer or heat-set insert in a "
-                                          "standard size. Click the face of a hole first: the size "
-                                          "follows the hole and the screw is placed in it")
+                                          "standard size. Click the face of a hole while its panel is "
+                                          "open: the size follows the hole and the screw is placed in it")
         self.act_extrude=QAction(QIcon(os.path.join(icon_dir, "extrusion.png")), "Extrusion", self,
                                  triggered=self._open_extrude_panel,
                                  toolTip="Extrusion — Extrude the selected sketch")
@@ -45732,6 +45749,7 @@ class MainWindow(ToolbarRows, QMainWindow):
         self._thread_preview_mesh=None
         self._thread_edit=None
         self._build_pump_dock()
+        self._build_element_dock()
         self.cb_gear_type.currentIndexChanged.connect(self._gear_type_changed)
         self.chk_gear_mate.toggled.connect(self._gear_mate_changed)
         self.sp_planet_teeth.valueChanged.connect(self._planetary_teeth_changed)
@@ -45823,7 +45841,7 @@ class MainWindow(ToolbarRows, QMainWindow):
         self._dock_collapse_states = {}
         for dock in (self._dock_obj, self._dock_sketch_levels, self._dock_ext, self._dock_surface, self._dock_feat,
                  self._dock_angle_draft, self._dock_cut,
-                     self._dock_gear, self._dock_thread, self._dock_pump):
+                     self._dock_gear, self._dock_thread, self._dock_pump, self._dock_element):
             self._install_dock_collapse_button(dock)
 
         self.setCentralWidget(self.view3d)
@@ -46104,7 +46122,8 @@ class MainWindow(ToolbarRows, QMainWindow):
         if on and (self.state["mode"]!=MODE_NORMAL or self._ext_pending is not None
                    or self.view3d._feat_mode or self.view3d._bridge_mode
                    or self._gear_preview is not None or self._pump_preview is not None
-                   or getattr(self, "_gear_pump_preview", None) is not None):
+                   or getattr(self, "_gear_pump_preview", None) is not None
+                   or self._element_preview is not None):
             self._st("Finish or cancel the current sketch / extrusion / bridge / chamfer / fillet / gear first")
             on=False
         if self.act_measure.isChecked()!=on:
@@ -46426,6 +46445,7 @@ class MainWindow(ToolbarRows, QMainWindow):
     def _mark_dirty(self):
         self._dirty = True; self._update_title()
         self._proj_hist.push(self._project_state())      # every project change = undo step
+        self._queue_element_preview()                    # (the part a fastener sits in may have moved)
 
     # ── undo / redo ───────────────────────────────────────────────────────────
     def _project_state(self):
@@ -46529,6 +46549,8 @@ class MainWindow(ToolbarRows, QMainWindow):
             self._st(f"{word}: finish or cancel the thread tool first"); return
         if self._pump_preview is not None or self._gear_pump_preview is not None:
             self._st(f"{word}: finish or cancel the pump tool first"); return
+        if self._element_preview is not None:
+            self._st(f"{word}: finish or cancel the {self._element_preview['panel'].TITLE} tool first"); return
         if self._gear_preview is not None:
             self._st(f"{word}: finish or cancel the gear generator first"); return
         if getattr(self, "_cut_panel_active", False):
@@ -46674,6 +46696,8 @@ class MainWindow(ToolbarRows, QMainWindow):
             return "Finish or cancel the gear generator first"
         if self._pump_preview is not None or self._gear_pump_preview is not None:
             return "Finish or cancel the pump tool first"
+        if self._element_preview is not None:
+            return f"Finish or cancel the {self._element_preview['panel'].TITLE} tool first"
         if self.state["mode"] != MODE_NORMAL or self._ext_pending is not None or \
                 self.view3d._bridge_mode:
             return "Finish or cancel the current sketch / extrusion / bridge first"
@@ -47535,24 +47559,10 @@ class MainWindow(ToolbarRows, QMainWindow):
             self._refresh_dock_minimum(self._dock_pump)
 
     def _fit_pump_field(self, field):
-        """One field at the panel's common size. A spin box gets its width from a style rule
-        (the theme caps spin boxes at 63 px), less what the style adds round the content."""
+        """One field at the panel's common size."""
         size = getattr(self, "_pump_field_size", None)
-        if size is None:
-            return
-        if isinstance(field, QComboBox):
-            field.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-            field.setMinimumContentsLength(1)
-            field.setFixedWidth(size.width())
-            field.view().setMinimumWidth(max(size.width(), field.view().sizeHintForColumn(0) + 24))
-        else:
-            rule = "min-width: %dpx; max-width: %dpx;"
-            field.setStyleSheet(rule % (size.width(), size.width()))
-            extra = field.minimumWidth() - size.width()          # padding and border of the style
-            if extra:
-                inner = size.width() - extra
-                field.setStyleSheet(rule % (inner, inner))
-        field.setFixedHeight(size.height())
+        if size is not None:
+            _fit_panel_field(field, size)
 
     def _fit_pump_combo(self, box):
         """A combo whose items change keeps the panel's common field size."""
@@ -47868,136 +47878,324 @@ class MainWindow(ToolbarRows, QMainWindow):
             return "Pump bearing housing"
         return self.PUMP_LABELS[role]
 
+    # ── machine elements: one panel with a live preview for seven tools ──────
+    def _build_element_dock(self):
+        self._element_preview = None        # the running tool: {"kind", "panel", "entries", …}
+        self._last_elements = {}            # the values each tool was last used with
+        self._element_timer = QTimer(self); self._element_timer.setSingleShot(True)
+        self._element_timer.setInterval(150)
+        self._element_timer.timeout.connect(
+            lambda: self._when_released(self._element_timer, self._update_element_preview))
+        # the curves take up to a second: they wait until the shape is on the screen
+        self._element_results_timer = QTimer(self); self._element_results_timer.setSingleShot(True)
+        self._element_results_timer.setInterval(120)
+        self._element_results_timer.timeout.connect(
+            lambda: self._when_released(self._element_results_timer, self._update_element_results))
+        self._dock_element = QDockWidget("Machine element", self)
+        self._dock_element.setObjectName("dock_element")
+        self._dock_element.setFeatures(QDockWidget.DockWidgetMovable)
+        widget = QWidget(); layout = QVBoxLayout(widget)
+        layout.setContentsMargins(0, 0, 0, 8); layout.setSpacing(6)
+        self._element_scroll = QScrollArea()
+        self._element_scroll.setWidgetResizable(True)
+        self._element_scroll.setFrameShape(QFrame.NoFrame)
+        self._element_scroll.setFocusPolicy(Qt.NoFocus)
+        self._element_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        layout.addWidget(self._element_scroll, 1)
+        self.btn_element_ok = QPushButton("✔ Create")
+        self.btn_element_ok.clicked.connect(self._confirm_element)
+        self.btn_element_cancel = QPushButton("Cancel")
+        self.btn_element_cancel.clicked.connect(self._cancel_element)
+        buttons = _right_aligned_buttons([self.btn_element_ok, self.btn_element_cancel], 2)
+        buttons.setContentsMargins(8, 0, 8, 0)
+        layout.addLayout(buttons)                            # (they stay below the scrolled part)
+        self._dock_element.setWidget(widget)
+        self.addDockWidget(Qt.RightDockWidgetArea, self._dock_element)
+        self._dock_element.hide()
+
+    @staticmethod
+    def _when_released(timer, update):
+        """A slow part must not hold up the arrow button being pressed: it would step twice."""
+        if QApplication.mouseButtons() != Qt.NoButton:
+            timer.start()
+        else:
+            update()
+
     def _create_bearing(self, _checked=False):
         """Bearing tool (Phase 5): a standard bearing from the library as a part of its own at
         the origin (axis +Z). It carries its data ("bearing"): drawings and the assembly's fit
         check read the ring tolerances and seat recommendations from it."""
-        if self._busy():
-            return
-        dialog = BearingDialog(self, "Bearing")
-        if dialog.exec_() != QDialog.Accepted or dialog.bearing() is None:
-            return
-        bearing = dict(dialog.bearing(), load_case=dialog.load.currentData())
-        try:
-            vertices, triangles = bearing_mesh(bearing)
-        except Exception as ex:                       # (manifold3d missing or failing)
-            QMessageBox.critical(self, "Bearing", f"The bearing could not be built:\n{ex}")
-            return
-        names = {o["name"] for o in self.state["objects"]}
-        stem = f"Bearing {bearing['name']}"
-        name, suffix = stem, 2
-        while name in names:
-            name = f"{stem} ({suffix})"; suffix += 1
-        entry = {
-            "type": "imported", "name": name, "tree_item": None, "parent": None,
-            "visible": True, "opacity": 1.0, "color": (0.72, 0.74, 0.78),
-            "position": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0],
-            "mesh_vertices": vertices, "triangles": triangles, "faces": _mesh_face_records([], triangles),
-            "mesh_faces": [], "source_format": "bearing", "fixed_position": False,
-            "solid": (list(vertices), triangles), "material": "Steel" if bearing["type"] != "plain" else "Bronze",
-            "bearing": bearing,
-        }
-        self._cache_normals(entry)
-        self.state["objects"].append(entry)
-        self.state["selected"] = entry
-        self._rebuild_tree()
-        self._mark_dirty()
-        self.view3d.update()
-        seat = bearing_seat(bearing, bearing["load_case"])
-        self._st(f"{name}: shaft Ø{bearing['d']:g} {seat['shaft']}, housing Ø{bearing['D']:g} "
-                 f"{seat['housing']} · move it into place with the placement fields or in the assembly")
+        self._open_element_tool("bearing")
 
     def _create_spring(self, _checked=False):
         """Spring tool: a compression, extension or torsion spring as a part of its own at the
         origin (axis +Z). It carries its data ("spring": parameters, rate, free and solid
         length), which a spring of a motion study can take over."""
-        if self._busy():
-            return
-        dialog = SpringDialog(self, getattr(self, "_last_spring", None))
-        if dialog.exec_() != QDialog.Accepted:
-            return
-        parameters = dialog.parameters()
-        try:
-            data = spring_data(parameters)
-            vertices, triangles = spring_mesh(parameters)
-        except Exception as ex:                       # (manifold3d missing or failing)
-            QMessageBox.critical(self, "Spring", f"The spring could not be built:\n{ex}")
-            return
-        self._last_spring = parameters
-        names = {o["name"] for o in self.state["objects"]}
-        stem = (f"{SPRING_TYPES[data['kind']].split(' (')[0]} {data['wire_d']:g}×"
-                f"{data['coil_d'] + data['wire_d']:g}")
-        name, suffix = stem, 2
-        while name in names:
-            name = f"{stem} ({suffix})"; suffix += 1
-        entry = {
-            "type": "imported", "name": name, "tree_item": None, "parent": None,
-            "visible": True, "opacity": 1.0, "color": (0.72, 0.74, 0.78),
-            "position": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0],
-            "mesh_vertices": vertices, "triangles": triangles, "faces": _mesh_face_records([], triangles),
-            "mesh_faces": [], "source_format": "spring", "fixed_position": False,
-            "solid": (list(vertices), triangles),
-            "material": "Bronze" if data["material"] == "bronze" else "Steel",
-            "spring": data,
-        }
-        self._cache_normals(entry)
-        self.state["objects"].append(entry)
-        self.state["selected"] = entry
-        self._rebuild_tree()
-        self._mark_dirty()
-        self.view3d.update()
-        rate = f"{data['rate']:.4g} N·mm/°" if data["kind"] == "torsion" else f"{data['rate']:.4g} N/mm"
-        self._st(f"{name}: rate {rate} · in the assembly's Motion mode a spring can take over "
-                 "these values (Values of)")
+        self._open_element_tool("spring")
 
     def _create_magnet(self, _checked=False):
         """Electromagnet tool: core, coil and armature of a solenoid, relay or holding magnet as
-        parts at the origin (axis +Z, the armature at the open gap). Each carries the magnet's
-        data ("magnet"), which Motion (force element) and Thermal (coil loss) take over."""
+        parts at the origin (axis +Z, the armature at the open gap)."""
+        self._open_element_tool("magnet")
+
+    def _create_fan(self, _checked=False):
+        """Fan tool: the rotor (and the frame of an axial fan) as parts at the origin, the axis of
+        rotation along +Z, the air leaving towards +Z."""
+        self._open_element_tool("fan")
+
+    def _create_turbine(self, _checked=False):
+        """Turbine tool: the rotor (and the pipe of a Kaplan-type runner) as parts at the origin, the
+        axis of rotation along +Z, the flow arriving from −Z."""
+        self._open_element_tool("turbine")
+
+    def _create_wing(self, _checked=False):
+        """Wing tool: the wing as one part, the quarter-chord point of its root at the origin, x
+        downstream, the span along y, z up. It carries the wing's data ("wing")."""
+        self._open_element_tool("wing")
+
+    def _create_fastener(self, _checked=False):
+        """Fastener tool: a screw, nut, washer or heat-set insert. With the face of a hole (or
+        a Thread feature) selected, before or while the panel is open, the size follows the hole,
+        the length is suggested from the clamped parts and the thread engagement, and the parts
+        are placed in the hole."""
+        self._open_element_tool("fastener")
+
+    def _open_element_tool(self, kind):
+        preview = self._element_preview
+        if preview is not None and preview["kind"] == kind:
+            self._expand_element_dock()
+            self._show_compact_dock(self._dock_element); return
         if self._busy():
             return
-        dialog = MagnetDialog(self, getattr(self, "_last_magnet", None))
-        if dialog.exec_() != QDialog.Accepted:
+        if self.view3d._feat_mode:
+            self._st(f"Finish or cancel the current {self._feat_type} first"); return
+        self._set_measure_mode(False)
+        panel = ELEMENT_PANELS[kind](self._last_elements.get(kind))
+        self._element_preview = {"kind": kind, "panel": panel, "entries": [], "key": None, "results": None,
+                                 "host": None, "size_kind": None, "in_view": False}
+        self._expand_element_dock()
+        self._dock_element.setWindowTitle(panel.TITLE)
+        self._element_scroll.setMinimumWidth(0)
+        self._element_scroll.setWidget(panel)
+        panel.message.setContentsMargins(8, 0, 8, 0)
+        self._dock_element.widget().layout().insertWidget(1, panel.message)       # (always in sight)
+        panel.fit_fields()                                   # (now in the window's style)
+        fields = [field for kind_ in (QComboBox, QAbstractSpinBox, QCheckBox, QPlainTextEdit)
+                  for field in panel.findChildren(kind_)]
+        last = max(fields, key=lambda field: panel.form.indexOf(field))
+        QWidget.setTabOrder(last, self.btn_element_ok)
+        QWidget.setTabOrder(self.btn_element_ok, self.btn_element_cancel)
+        self._st(f"{panel.TITLE}: the preview follows the values; Create makes the parts, Esc cancels")
+        self._pick_element_host()
+        panel.changed.connect(self._queue_element_preview)
+        self._fit_element_panel()
+        self._show_compact_dock(self._dock_element)
+        self._update_element_preview()
+
+    def _expand_element_dock(self):
+        if self._dock_collapse_states[self._dock_element]["collapsed"]:
+            self._dock_collapse_buttons[self._dock_element].click()
+
+    def _fit_element_panel(self):
+        """The panel is as wide as its widest row was so far, so it does not jump with the rows shown."""
+        panel = self._element_preview["panel"]
+        panel.body.invalidate(); panel.body.activate()
+        width = panel.minimumSizeHint().width() + self.style().pixelMetric(QStyle.PM_ScrollBarExtent) + 2
+        if width > self._element_scroll.minimumWidth():
+            self._element_scroll.setMinimumWidth(width)
+            self._refresh_dock_minimum(self._dock_element)
+
+    def _queue_element_preview(self, *_):
+        if getattr(self, "_element_preview", None) is not None:
+            self._element_timer.start()
+
+    def _update_element_preview(self):
+        """Shows the parts of the current values; the results follow a moment later."""
+        preview = self._element_preview
+        if preview is None:
             return
-        parameters = dialog.parameters()
+        self._element_timer.stop()
+        self._refit_element_host()
+        panel = preview["panel"]
+        self._fit_element_panel()
         try:
-            data = magnet_data(parameters)
-            meshes = magnet_meshes(parameters)
-        except Exception as ex:                       # (manifold3d missing or failing)
-            QMessageBox.critical(self, "Electromagnet", f"The electromagnet could not be built:\n{ex}")
+            p = panel.parameters()
+            key = panel.shape_key(p)
+            if preview["key"] != key:
+                in_view = self._element_in_view() if preview["entries"] else preview["in_view"]
+                self._show_element_parts(panel.build(p))
+                preview["key"] = key
+                if in_view and not self._element_in_view():  # (grown out of it)
+                    preview["size_kind"] = None
+        except Exception as ex:                       # (bad values, or manifold3d missing / failing)
+            self._element_failed(f"Preview unavailable: {ex}" if not isinstance(ex, ValueError) else ex)
             return
-        self._last_magnet = parameters
-        names = {o["name"] for o in self.state["objects"]}
-        stem = MAGNET_SHAPES[data["shape"]].split(" (")[0] if data["core"] != "air" else "Air coil"
-        number = 1
-        while any(f"{stem} {number} {role}" in names for role in ("core", "coil", "armature")):
-            number += 1
-        first = None
-        for role, color, material in (("core", (0.62, 0.64, 0.68), "Steel"),
-                                      ("coil", (0.80, 0.45, 0.20), "Copper"),
-                                      ("armature", (0.75, 0.77, 0.80), "Steel")):
-            if meshes[role] is None:
-                continue
-            vertices, triangles = meshes[role]
+        self.btn_element_ok.setEnabled(True)
+        if preview["host"] is None and preview["size_kind"] != (panel.size_kind(p),):
+            preview["size_kind"] = (panel.size_kind(p),)
+            self._show_element_in_view()
+        self._see_through_to_element()
+        self.view3d.update()
+        self._element_results_timer.start()
+
+    def _update_element_results(self):
+        preview = self._element_preview
+        if preview is None:
+            return
+        self._element_results_timer.stop()
+        panel = preview["panel"]
+        try:
+            worked = panel.refresh()
+        except Exception as ex:                       # (extreme values the formulas cannot take)
+            self._element_failed(f"These values cannot be worked out: {ex}")
+            return
+        if worked:
+            preview["results"] = panel.parameters()
+        else:
+            self._element_failed(panel.message.text().replace("⚠ ", "", 1))
+
+    def _element_failed(self, message):
+        """No such part: nothing to show and nothing to create until a value changes."""
+        self._element_results_timer.stop()
+        if self._element_preview["entries"]:
+            self._element_preview["in_view"] = self._element_in_view()
+        self._drop_element_parts()
+        self._element_preview["panel"].show_error(message)
+        self.btn_element_ok.setEnabled(False)
+
+    def _show_element_parts(self, parts):
+        self._drop_element_parts()
+        entries = self._element_preview["entries"]
+        for part in parts:
+            vertices, triangles = part["mesh"]
+            position, rotation = (list(part.get(key, (0.0, 0.0, 0.0))) for key in ("position", "rotation"))
+            solid = list(vertices)
+            if any(position) or any(rotation):
+                solid = (np.asarray(vertices, float) @ _import_rotation_matrix(rotation).T
+                         + np.asarray(position, float)).tolist()
             entry = {
-                "type": "imported", "name": f"{stem} {number} {role}", "tree_item": None, "parent": None,
-                "visible": True, "opacity": 1.0, "color": color,
-                "position": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0],
-                "mesh_vertices": vertices, "triangles": triangles,
-                "faces": _mesh_face_records([], triangles),
-                "mesh_faces": [], "source_format": "magnet", "fixed_position": False,
-                "solid": (list(vertices), triangles), "material": material,
-                "magnet": dict(data, role=role, set=f"{stem} {number}"),
+                "type": "imported", "name": f"{self._element_preview['panel'].TITLE} preview",
+                "tree_item": None, "parent": None,
+                "visible": True, "opacity": part.get("opacity", 1.0), "color": part["color"],
+                "position": position, "rotation": rotation,
+                "mesh_vertices": vertices, "triangles": triangles, "faces": _mesh_face_records([], triangles),
+                "mesh_faces": [], "source_format": self._element_preview["kind"], "fixed_position": False,
+                "solid": (solid, triangles), "material": part["material"],
+                "role": part["role"], "preview": ELEMENT_PREVIEW,
             }
             self._cache_normals(entry)
-            self.state["objects"].append(entry)
-            first = first or entry
-        self.state["selected"] = first
+            entries.append(entry)
+        self.state["objects"].extend(entries)
+
+    def _drop_element_parts(self):
+        preview = self._element_preview
+        for entry in preview["entries"]:
+            self.view3d.release_buffers(entry)
+        self.state["objects"][:] = [e for e in self.state["objects"]
+                                    if not any(e is t for t in preview["entries"])]
+        if any(self.state.get("selected") is t for t in preview["entries"]):
+            self.state["selected"] = None
+        preview["entries"], preview["key"], preview["results"] = [], None, None
+        self.view3d.see_through = set()
+        self.view3d.update()
+
+    def _see_through_to_element(self):
+        """Parts that would hide the preview inside them are drawn transparent meanwhile."""
+        preview, hiding = self._element_preview, set()
+        if preview is not None and preview["entries"] and preview["host"] is None:
+            bounds = [entry_bounds(entry) for entry in preview["entries"]]
+            lo, hi = np.min([b[0] for b in bounds], axis=0), np.max([b[1] for b in bounds], axis=0)
+            for other in self.state["objects"]:
+                box = None if other.get("preview") or not entry_visible(other) else entry_bounds(other)
+                if box is not None:
+                    common = np.clip(np.minimum(hi, box[1]) - np.maximum(lo, box[0]), 0.0, None)
+                    if np.prod(common) > 0.5 * np.prod(hi - lo):
+                        hiding.add(id(other))
+        self.view3d.see_through = hiding
+
+    def _element_in_view(self):
+        """Whether the whole preview is in the view now."""
+        points = self._element_on_screen()
+        return points is not None and (points >= 0.0).all() and \
+            (points <= (self.view3d.width(), self.view3d.height())).all()
+
+    def _element_on_screen(self):
+        """Where the corners of the preview's box are in the view; None without preview or view."""
+        entries, view = self._element_preview["entries"], self.view3d
+        if not entries or view._mvp is None:
+            return None
+        bounds = [entry_bounds(entry) for entry in entries]
+        lo, hi = np.min([b[0] for b in bounds], axis=0), np.max([b[1] for b in bounds], axis=0)
+        points, valid = view._project([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1])
+                                       for z in (lo[2], hi[2])])
+        return points if valid.all() else None
+
+    def _show_element_in_view(self):
+        """Brings the preview into the view when it is out of it or, with nothing else to see, too
+        small. (With a model in the view the zoom stays: the hole for a fastener is picked there.)"""
+        preview, view = self._element_preview, self.view3d
+        entries = preview["entries"]
+        others = [o for o in self.state["objects"] if not o.get("preview") and entry_visible(o)
+                  and entry_bounds(o) is not None]
+        if others and preview["kind"] == "fastener":
+            return
+        if self._element_in_view():
+            large = float(np.ptp(self._element_on_screen(), axis=0).max()) > \
+                0.25 * min(view.width(), view.height())
+            if others or large:
+                return
+        self._fit_entries(others + entries)
+
+    def _confirm_element(self):
+        preview = self._element_preview
+        if preview is None or not self.btn_element_ok.isEnabled():
+            return
+        self._flush_import_position_history()                # (a part just moved: a step of its own)
+        preview["panel"].setFocus()                          # (a value still being typed counts)
+        self._update_element_preview()
+        if self.btn_element_ok.isEnabled() and preview["results"] != preview["panel"].parameters():
+            self._update_element_results()
+        if not self.btn_element_ok.isEnabled():
+            return
+        panel, entries = preview["panel"], preview["entries"]
+        parameters = panel.parameters()
+        names = {o["name"] for o in self.state["objects"] if not o.get("preview")}
+        try:
+            message = panel.finish(entries, names, parameters)
+        except Exception as ex:
+            self._element_failed(ex)
+            return
+        for entry in entries:
+            entry.pop("preview"); entry.pop("role")
+        self._last_elements[preview["kind"]] = parameters
+        self._close_element_tool()
+        self.state["selected"] = entries[0]
+        self.state["selected_entry_ids"] = set()
+        self.state["sel_face"] = None
+        self.state["sel_faces"] = []
         self._rebuild_tree()
         self._mark_dirty()
         self.view3d.update()
-        self._st(f"{stem} {number}: {data['force_open']:.3g} N open, {data['force_closed']:.3g} N closed · "
-                 "Motion: Spring ▾ → Electromagnet; Thermal: Heat from the coils")
+        self._st(message)
+
+    def _cancel_element(self):
+        if self._element_preview is None:
+            return
+        title = self._element_preview["panel"].TITLE
+        self._drop_element_parts()
+        self._close_element_tool()
+        face = self.state.get("sel_face")
+        if face and face[0]["type"] == "imported":           # (only this tool selects its faces)
+            self._select_entry(None)
+        self._st(f"{title} cancelled")
+
+    def _close_element_tool(self):
+        self._element_timer.stop(); self._element_results_timer.stop()
+        message = self._element_preview["panel"].message
+        message.hide(); message.deleteLater()                # (the rest goes with the next panel)
+        self._element_preview = None
+        self.view3d.see_through = set()
+        self._dock_element.hide()
 
     def _create_gear_pump(self, _checked=False):
         """Gear pump: the Pump tool with its type set to a gear pump."""
@@ -48324,159 +48522,9 @@ class MainWindow(ToolbarRows, QMainWindow):
         else:
             self._cancel_pump()
 
-    def _create_fan(self, _checked=False):
-        """Fan tool: the rotor (and the frame of an axial fan) as parts at the origin, the axis of
-        rotation along +Z, the air leaving towards +Z. Each carries the fan's data ("fan"); the
-        Simulation add-on offers its curve for a Fan of an Airflow study."""
-        if self._busy():
-            return
-        dialog = FanDialog(self, getattr(self, "_last_fan", None))
-        if dialog.exec_() != QDialog.Accepted:
-            return
-        parameters = dialog.parameters()
-        try:
-            data = fan_data(parameters)
-            meshes = fan_meshes(parameters)
-        except Exception as ex:                       # (manifold3d missing or failing)
-            QMessageBox.critical(self, "Fan", f"The fan could not be built:\n{ex}")
-            return
-        self._last_fan = parameters
-        title = {"axial": "Fan", "propeller": "Propeller", "centrifugal": "Fan wheel"}[parameters["kind"]]
-        names = {o["name"] for o in self.state["objects"]}
-        number = 1
-        while any(f"{title} {number} {role}" in names for role in FAN_ROLES):
-            number += 1
-        colors = {"rotor": (0.30, 0.55, 0.85), "frame": (0.25, 0.27, 0.30)}
-        first = None
-        for role in FAN_ROLES:
-            if role not in meshes:
-                continue
-            vertices, triangles = meshes[role]
-            entry = {
-                "type": "imported", "name": f"{title} {number} {role}", "tree_item": None, "parent": None,
-                "visible": True, "opacity": 1.0, "color": colors[role],
-                "position": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0],
-                "mesh_vertices": vertices, "triangles": triangles,
-                "faces": _mesh_face_records([], triangles),
-                "mesh_faces": [], "source_format": "fan", "fixed_position": False,
-                "solid": (list(vertices), triangles),
-                "material": "ABS",
-                "fan": dict(data, role=role, set=f"{title} {number}"),
-            }
-            self._cache_normals(entry)
-            self.state["objects"].append(entry)
-            first = first or entry
-        self.state["selected"] = first
-        self._rebuild_tree()
-        self._mark_dirty()
-        self.view3d.update()
-        if parameters["kind"] == "propeller":
-            self._st(f"{title} {number}: {data['thrust_n']:.3g} N standing still at {data['speed']:g} rpm, "
-                     f"{data['power_w']:.3g} W")
-        else:
-            self._st(f"{title} {number}: {data['free_m3h']:.3g} m³/h free, up to {data['max_pa']:.3g} Pa at "
-                     f"{data['speed']:g} rpm · Simulation: curve of a Fan in an Airflow study")
-
-    def _create_turbine(self, _checked=False):
-        """Turbine tool: the rotor (and the pipe of a Kaplan-type runner) as parts at the origin, the
-        axis of rotation along +Z, the flow arriving from −Z. Each carries the turbine's data
-        ("turbine")."""
-        if self._busy():
-            return
-        dialog = TurbineDialog(self, getattr(self, "_last_turbine", None))
-        if dialog.exec_() != QDialog.Accepted:
-            return
-        parameters = dialog.parameters()
-        try:
-            data = turbine_data(parameters)
-            meshes = turbine_meshes(parameters)
-        except Exception as ex:                       # (manifold3d missing or failing)
-            QMessageBox.critical(self, "Turbine", f"The turbine could not be built:\n{ex}")
-            return
-        self._last_turbine = parameters
-        title = {"wind": "Turbine", "kaplan": "Runner"}[parameters["kind"]]
-        names = {o["name"] for o in self.state["objects"]}
-        number = 1
-        while any(f"{title} {number} {role}" in names for role in TURBINE_ROLES):
-            number += 1
-        colors = {"rotor": (0.85, 0.87, 0.90), "casing": (0.25, 0.27, 0.30)}
-        first = None
-        for role in TURBINE_ROLES:
-            if role not in meshes:
-                continue
-            vertices, triangles = meshes[role]
-            entry = {
-                "type": "imported", "name": f"{title} {number} {role}", "tree_item": None, "parent": None,
-                "visible": True, "opacity": 1.0 if role == "rotor" else 0.35, "color": colors[role],
-                "position": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0],
-                "mesh_vertices": vertices, "triangles": triangles,
-                "faces": _mesh_face_records([], triangles),
-                "mesh_faces": [], "source_format": "turbine", "fixed_position": False,
-                "solid": (list(vertices), triangles),
-                "material": "ABS",
-                "turbine": dict(data, role=role, set=f"{title} {number}"),
-            }
-            self._cache_normals(entry)
-            self.state["objects"].append(entry)
-            first = first or entry
-        self.state["selected"] = first
-        self._rebuild_tree()
-        self._mark_dirty()
-        self.view3d.update()
-        if parameters["kind"] == "wind":
-            self._st(f"{title} {number}: {data['power_w']:.3g} W at {data['flow_speed']:g} m/s and "
-                     f"{data['speed']:g} rpm, power coefficient {data['cp']:.3f} (best {data['best_cp']:.3f})")
-        else:
-            self._st(f"{title} {number}: {data['power_w']:.3g} W at {data['head']:g} m head, "
-                     f"{data['flow_m3h']:.3g} m³/h, efficiency {data['efficiency'] * 100.0:.0f} %")
-
-    def _create_wing(self, _checked=False):
-        """Wing tool: the wing as one part, the quarter-chord point of its root at the origin, x
-        downstream, the span along y, z up. It carries the wing's data ("wing")."""
-        if self._busy():
-            return
-        dialog = WingDialog(self, getattr(self, "_last_wing", None))
-        if dialog.exec_() != QDialog.Accepted:
-            return
-        parameters = dialog.parameters()
-        if parameters["planform"] != "tapered":
-            parameters["winglet"] = False
-        try:
-            data = wing_data(parameters)
-            meshes = wing_meshes(parameters)
-        except Exception as ex:                       # (manifold3d missing or failing)
-            QMessageBox.critical(self, "Wing", f"The wing could not be built:\n{ex}")
-            return
-        self._last_wing = parameters
-        names = {o["name"] for o in self.state["objects"]}
-        number = 1
-        while f"Wing {number}" in names:
-            number += 1
-        vertices, triangles = meshes["wing"]
-        entry = {
-            "type": "imported", "name": f"Wing {number}", "tree_item": None, "parent": None,
-            "visible": True, "opacity": 1.0, "color": (0.85, 0.87, 0.90),
-            "position": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0],
-            "mesh_vertices": vertices, "triangles": triangles,
-            "faces": _mesh_face_records([], triangles),
-            "mesh_faces": [], "source_format": "wing", "fixed_position": False,
-            "solid": (list(vertices), triangles),
-            "material": "ABS",
-            "wing": dict(data, set=f"Wing {number}"),
-        }
-        self._cache_normals(entry)
-        self.state["objects"].append(entry)
-        self.state["selected"] = entry
-        self._rebuild_tree()
-        self._mark_dirty()
-        self.view3d.update()
-        self._st(f"Wing {number}: lift {data['lift_n']:.3g} N, drag {data['drag_n']:.3g} N at {data['alpha']:g}° "
-                 f"and {data['speed']:g} m/s · Simulation: wind tunnel in an Airflow study")
-
-    def _fastener_target(self):
-        """The hole the Fastener tool places into: from the selected face of a solid (a hole
-        or a threaded hole), or from a selected Thread feature of a hole. None without one."""
-        objects = self.state["objects"]
+    def _fastener_face(self):
+        """(solid, face index) of the hole chosen for the Fastener tool: the selected face of a
+        solid, or that of a selected Thread feature. None without one."""
         picked = self.state.get("sel_face")
         selected = self.state.get("selected")
         entry = face = None
@@ -48499,89 +48547,68 @@ class MainWindow(ToolbarRows, QMainWindow):
                 if best is None or off < best[0]:
                     best = (off, index)
             face = best[1] if best else None
-        if entry is None or face is None or not _assembly_is_solid(entry) or entry.get("fastener") \
+        return None if entry is None or face is None else (entry, face)
+
+    def _fastener_fit_at(self, entry, face, view_dir):
+        """How a fastener goes into the hole this face belongs to; None when it is no hole."""
+        objects = [o for o in self.state["objects"] if not o.get("preview")]
+        if not any(o is entry for o in objects) or not _assembly_is_solid(entry) or entry.get("fastener") \
                 or not 0 <= face < len(entry.get("faces", [])):
             return None
         try:
             hole = fastener_hole(entry, face, objects)
         except Exception:
             return None
-        if hole is None:
-            return None
+        return None if hole is None else fastener_fit(hole, objects, view_dir)
+
+    def _picks_holes(self):
+        """The Fastener tool is open: a click takes the face of an imported part too."""
+        preview = getattr(self, "_element_preview", None)
+        return preview is not None and preview["kind"] == "fastener"
+
+    def _pick_element_host(self):
+        """The selection changed: with the Fastener tool open, a hole chosen now takes its parts."""
+        if not self._picks_holes():
+            return
+        preview = self._element_preview
+        chosen, host = self._fastener_face(), preview["host"]
+        if chosen is None or (host is not None and host[0] is chosen[0] and host[1] == chosen[1]):
+            preview["panel"].set_no_hole("")
+            return
         rx, rz = math.radians(self.view3d.rot_x), math.radians(self.view3d.rot_z)
         Rz = np.array([[math.cos(rz), -math.sin(rz), 0], [math.sin(rz), math.cos(rz), 0], [0, 0, 1]])
         Rx = np.array([[1, 0, 0], [0, math.cos(rx), -math.sin(rx)], [0, math.sin(rx), math.cos(rx)]])
-        return fastener_fit(hole, objects, (Rx @ Rz).T @ np.array([0.0, 0.0, 1.0]))
-
-    def _add_fastener_entry(self, parameters, origin, axis, joint=None, host=None):
-        """A fastener as a part of its own with its seat at `origin` and its axis along `axis`;
-        `host` names the part whose hole it sits in (it follows that part into an assembly)."""
-        data = fastener_data(parameters)
-        vertices, triangles = fastener_mesh(parameters)
-        if joint is not None:
-            data["joint"] = joint
-        if host:
-            data["host"] = host
-        names = {o["name"] for o in self.state["objects"]}
-        stem = data["label"] if data["kind"] not in FASTENER_SCREWS else \
-            f"{FASTENER_KINDS[data['kind']].split(' (')[0].replace(' screw', '')} {data['label']}"
-        name, suffix = stem, 2
-        while name in names:
-            name = f"{stem} ({suffix})"; suffix += 1
-        position, rotation = fastener_placement(origin, axis)
-        matrix = _import_rotation_matrix(rotation)
-        world = (np.asarray(vertices, float) @ matrix.T + np.asarray(position, float)).tolist()
-        entry = {
-            "type": "imported", "name": name, "tree_item": None, "parent": None,
-            "visible": True, "opacity": 1.0,
-            "color": (0.72, 0.6, 0.3) if data["kind"] == "insert" else FASTENER_COLOR,
-            "position": position, "rotation": rotation,
-            "mesh_vertices": vertices, "triangles": triangles, "faces": _mesh_face_records([], triangles),
-            "mesh_faces": [], "source_format": "fastener", "fixed_position": False,
-            "solid": (world, triangles),
-            "material": "Brass" if data["kind"] == "insert" else "Steel",
-            "fastener": data,
-        }
-        self._cache_normals(entry)
-        self.state["objects"].append(entry)
-        return entry
-
-    def _create_fastener(self, _checked=False):
-        """Fastener tool: a screw, nut, washer or heat-set insert. With the face of a hole (or
-        a Thread feature) selected, the size follows the hole, the length is suggested from the
-        clamped parts and the thread engagement, and the parts are placed in the hole."""
-        if self._busy():
-            return
-        fit = self._fastener_target()
-        dialog = FastenerDialog(self, getattr(self, "_last_fastener", None), fit)
-        if dialog.exec_() != QDialog.Accepted:
-            return
-        parameters = dialog.parameters()
-        try:
-            plan = dialog.plan()
-            created = [self._add_fastener_entry(part, origin, axis,
-                                                plan["joint"] if index == 0 else None,
-                                                fit["host"] if fit is not None else None)
-                       for index, (part, origin, axis) in enumerate(plan["parts"])]
-        except Exception as ex:
-            QMessageBox.critical(self, "Fastener", f"The fastener could not be built:\n{ex}")
-            return
-        self._last_fastener = parameters
-        self.state["selected"] = created[0]
-        self.state["sel_face"] = None
-        self.state["sel_faces"] = []
-        self._rebuild_tree()
-        self._mark_dirty()
-        self.view3d.update()
-        names = ", ".join(entry["name"] for entry in created)
-        if fit is None:
-            self._st(f"{names}: made at the origin. Select the face of a hole first to place a "
-                     "fastener in it")
-        elif created[0]["fastener"]["kind"] in FASTENER_SCREWS:
-            self._st(f"{names} placed in {fit['host']} · right-click the screw → Joint check for "
-                     "torque, preload and safety factors")
+        view_dir = (Rx @ Rz).T @ np.array([0.0, 0.0, 1.0])
+        fit = self._fastener_fit_at(*chosen, view_dir)
+        if fit is not None:
+            preview["host"] = (*chosen, view_dir, self._turned(chosen[0]))
+            preview["panel"].set_fit(fit)
+        elif len(chosen[0].get("faces", [])) == 1:           # (a mesh without faces of its own)
+            preview["panel"].set_no_hole(f"The surface of {chosen[0]['name']} is one single face: "
+                                         "its holes cannot be recognised.")
         else:
-            self._st(f"{names} placed in {fit['host']}")
+            preview["panel"].set_no_hole("The face you clicked is not the inside of a hole.")
+
+    @staticmethod
+    def _turned(entry):
+        """How a part is turned in the project now, as a matrix."""
+        return _import_rotation_matrix(entry.get("rotation") or entry.get("gear_rotation") or (0.0, 0.0, 0.0))
+
+    def _refit_element_host(self):
+        """The hole as it is now: its part may have been moved or renamed since it was chosen."""
+        host = self._element_preview["host"]
+        if host is None:
+            return
+        entry, face, view_dir, turned = host
+        view_dir = self._turned(entry) @ turned.T @ view_dir            # (the head stays on its side)
+        panel, fit = self._element_preview["panel"], self._fastener_fit_at(entry, face, view_dir)
+        if fit is None:
+            self._element_preview["host"] = None
+            panel.set_fit(None)
+            self._st("The hole is no longer there: the parts are at the origin now")
+        else:
+            panel.fit = fit
+            panel.show_rows(panel.parameters())
 
     def _joint_check_entry(self, entry):
         """Joint check of a screw made with the Fastener tool; OK keeps the settings with it."""
@@ -51498,6 +51525,8 @@ class MainWindow(ToolbarRows, QMainWindow):
     def keyPressEvent(self, e):
         if e.key() == Qt.Key_Escape and self.state["mode"] == MODE_SELPLANE:
             self._cancel_sketch(); return
+        if e.key() == Qt.Key_Escape and self._element_preview is not None:
+            self._cancel_element(); return
         super().keyPressEvent(e)
 
     def _on_plane_selected(self, plane):
@@ -52651,8 +52680,8 @@ class MainWindow(ToolbarRows, QMainWindow):
         for entry in objects:
             if entry["type"] not in ("sketch", "imported", "surface", "technical_drawing",
                                      "assembly", "thermal", "cam") or \
-                    entry.get("parent") is not None:
-                continue
+                    entry.get("parent") is not None or entry.get("preview"):
+                continue                                     # (a tool's preview is no part yet)
             pair_id = profile_pairs.get(id(entry))
             if pair_id is None:
                 add(entry, None)
@@ -53753,6 +53782,7 @@ class MainWindow(ToolbarRows, QMainWindow):
                           and 0 <= index < len(entry.get("faces", []))]
         self.state["sel_faces"] = selected_faces
         self.state["sel_face"] = selected_faces[-1] if selected_faces else None
+        self._pick_element_host()
         widgets = (self.p_name, self.p_color)
         if sel is None or not any(o is sel for o in self.state["objects"]):
             for w in widgets: w.setEnabled(False)
@@ -54147,6 +54177,7 @@ class MainWindow(ToolbarRows, QMainWindow):
             self._mesh_position_timer = QTimer(self); self._mesh_position_timer.setSingleShot(True)
             self._mesh_position_timer.timeout.connect(self._record_import_position_history)
         self._dirty=True; self._update_title()
+        self._queue_element_preview()                        # (a fastener follows its part)
         self._mesh_position_timer.start(400)
 
     def _record_import_position_history(self):
@@ -56663,7 +56694,11 @@ class MainWindow(ToolbarRows, QMainWindow):
         v=self.view3d; v.rot_x, v.rot_z = rot_x, rot_z; v.pan=[0.0, 0.0]; v.update()
 
     def _fit_all(self):
-        bs=[entry_bounds(o) for o in self.state["objects"] if entry_visible(o)]
+        self._fit_entries(self.state["objects"])
+
+    def _fit_entries(self, entries):
+        """Turn the view's centre and zoom to the visible ones of these objects."""
+        bs=[entry_bounds(o) for o in entries if entry_visible(o)]
         bs=[b for b in bs if b is not None]
         v=self.view3d
         if not bs:
@@ -56793,6 +56828,7 @@ class MainWindow(ToolbarRows, QMainWindow):
         if self._gear_preview is not None: self._cancel_gear()
         if self._pump_preview is not None: self._cancel_pump()
         if self._gear_pump_preview is not None: self._cancel_gear_pump()
+        if self._element_preview is not None: self._cancel_element()
         if self.state["mode"] != MODE_NORMAL: self._cancel_sketch()
         if self._ext_pending is not None: self._cancel_extrude()
         if self._assembly_dialog is not None:

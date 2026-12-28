@@ -36189,12 +36189,15 @@ def fastener_plan(parameters, fit, washer=False, nut=False):
     host_material = joint_material(fit["host_material"])
     clamped = fastener_seat(fit, fastener_bearing(data, "washer" if washer else "head"))
     behind = fastener_seat(fit, fastener_bearing(data, "washer" if washer else "nut"), True) if nut else 0.0
+    sunk = 0.0                                               # head within the threaded part: no thread there
     if nut:
         grip = clamped + fit["depth"] + behind + (2.0 * washer_h if washer else 0.0)
         needed, longest = grip + data["nut"][1] + 2.0 * P, None
     else:
         grip = clamped + washer_h
-        needed = grip + min(fastener_engagement(host_material) * d, fit["depth"])
+        if kind == "countersunk" and not fit["older"]:
+            sunk = max(0.0, data["k"] - grip)
+        needed = grip + min(sunk + fastener_engagement(host_material) * d, fit["depth"])
         longest = grip + fit["depth"] - (0.0 if fit["through"] else 0.5 * P)
     # (a countersunk head lies in the part, within the grip; older versions put it below the countersink)
     head = data["k"] if kind == "countersunk" and fit["older"] else 0.0
@@ -36209,7 +36212,7 @@ def fastener_plan(parameters, fit, washer=False, nut=False):
         if washer:
             parts.append((wp, far, -axis))
         parts.append((dict(p, kind="nut"), far - axis * washer_h, -axis))
-    engagement = data["nut"][1] if nut else max(0.0, min(p["length"] - head - grip, fit["depth"]))
+    engagement = data["nut"][1] if nut else max(0.0, min(p["length"] - head - grip, fit["depth"]) - sunk)
     if not fit["threaded"] and not nut:
         notes.append("The hole has no thread: add one with the Thread tool, or use a nut or an insert.")
     if fit["threaded"] and fit["size"] is None:
@@ -36222,8 +36225,8 @@ def fastener_plan(parameters, fit, washer=False, nut=False):
         notes.append(f"The screw is too long for the hole: at most {longest + head:.1f} mm.")
     if nut and p["length"] - head < grip + data["nut"][1] - 1e-6:
         notes.append(f"The screw is too short for the nut: at least {grip + data['nut'][1] + head:.1f} mm.")
-    if not nut and p["length"] - head - grip < 0.8 * d - 1e-6:
-        notes.append(f"Only {max(0.0, p['length'] - head - grip):.1f} mm of thread engage; "
+    if not nut and p["length"] - head - grip - sunk < 0.8 * d - 1e-6:
+        notes.append(f"Only {max(0.0, p['length'] - head - grip - sunk):.1f} mm of thread engage; "
                      f"use at least {0.8 * d:.1f} mm.")
     joint = joint_settings({
         "thread": "nut" if nut else "tapped", "washer": washer,
@@ -36385,7 +36388,9 @@ class FastenerPanel(ElementPanel):
         self.target.setText(text + (f"<br>⚠ {html.escape(self._no_hole)}" if self._no_hole else ""))
         if screw and self._auto_length:
             try:
-                length = self.plan()["length"]
+                # (asked with a long screw: the length set may be too short for this size)
+                length = fastener_plan(dict(p, length=10.0 * p["size"]), fit, self.washer.isChecked(),
+                                       self.nut.isChecked())["length"]
             except ValueError:
                 return
             self.length.blockSignals(True)

@@ -268,6 +268,27 @@ class Placement(unittest.TestCase):
         self.assertEqual(plan["length"], 10.0)               # (4 of sheet, 6 in the steel)
         self.assertAlmostEqual(plan["longest"], 4 + 9 - 0.5, delta=0.05)
 
+    def test_countersunk_head_in_the_thread(self):
+        """tapped hole without a countersink: the head takes thread away, which the length makes up for"""
+        for size, sheet_h, length, engaged in ((6, 0.0, 10.0, 6.28), (8, 0.0, 16.0, 11.04), (6, 1.5, 10.0, 6.28)):
+            with self.subTest(size=size, sheet=sheet_h):
+                radius = size / 2
+                base = block("Base", (40, 40, 30), 0, size, hole_from=4, material="Steel")
+                thread = {"type": "feature", "name": "thread", "parent": base, "visible": True,
+                          "feat": {"type": "thread", "kind": "internal", "nominal": float(size),
+                                   "pitch": cad.fastener_coarse_pitch(size), "standard": "ISO",
+                                   "axis": [0, 0, 1], "point": [0, 0, 30], "radius": radius}}
+                objects = [base, thread]
+                if sheet_h:
+                    objects.append(block("Sheet", (40, 40, sheet_h), 30, size + 0.6))
+                fit = cad.fastener_fit(cad.fastener_hole(base, hole_face(base, radius), objects), objects)
+                plan = cad.fastener_plan({"kind": "countersunk", "size": size, "length": length}, fit)
+                self.assertEqual(plan["length"], length)
+                self.assertAlmostEqual(plan["joint"]["engagement"], engaged, 2)
+                self.assertFalse([note for note in plan["notes"] if "engage" in note])
+                short = cad.fastener_plan({"kind": "countersunk", "size": size, "length": size + 1.0}, fit)
+                self.assertTrue([note for note in short["notes"] if "engage" in note])
+
     def test_bodies_far_away_cost_nothing(self):
         """they are not cut, and meshes that have gone are not kept"""
         plate = block("Plate", (60, 40, 10), 0, 6.6)

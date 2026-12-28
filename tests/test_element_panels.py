@@ -1510,6 +1510,19 @@ class EditFastener(Case):
                     self.window._edit_element(parts[0]); self.apply_now()
                     self.assertEqual(self.window._project_state(), state)
 
+    def test_length_follows_a_larger_size(self):
+        """also when the length before is shorter than the new head"""
+        self.open("fastener"); self.click_hole(self.add_block("Plate", (60, 40, 10), 0, 13.5))
+        panel = self.panel
+        panel.size.setCurrentIndex(panel.size.findData(3.0))
+        panel.length.blockSignals(True); panel.length.setValue(3.0); panel.length.blockSignals(False)
+        panel.kind.setCurrentIndex(panel.kind.findData("countersunk"))
+        for size in (3.0, 6.0, 12.0):
+            panel.size.setCurrentIndex(panel.size.findData(size)); self.update()
+            self.assertGreater(panel.length.value(), size)
+            self.assertTrue(self.window.btn_element_ok.isEnabled(), panel.message.text())
+        self.window._cancel_element()
+
     def test_shank_of_an_older_screw(self):
         """with a shank like a funnel gets the right shape, one that was cut stays"""
         body = self.add_block("Plate", (60, 40, 20), 0, 6.6)

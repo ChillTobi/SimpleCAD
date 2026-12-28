@@ -5376,6 +5376,27 @@ VENT_EXCHANGE = 0.8           # air that goes in and out through one opening lea
 VENT_REACH = 0.5              # which fades by e over this many heights of the opening,
 VENT_LOW = 0.5                # less below this share of the height of the space: the cold air stays on
 #                               the floor
+# The air that comes in through an opening and meets a part before it has mixed with the air of
+# the housing (a hole in the floor right below a board): it blows against the faces straight
+# ahead of the opening with the temperature of the outside air, and they give their heat to it,
+# see _vent_openings and _vent_blow. Fitted to the Airflow solver with the housing of 70 mm and
+# 1.5 W, a slot of 10 × 60 mm high in a wall and a hole in the floor below the chip: of 10, 20
+# and 40 mm with the board 6 mm above the floor (150 000 cells: the chip 8.7, 11.3 and 9.8 K
+# cooler than closed; 7.3, 11.3 and 9.3 K here with cells of 1 mm; 2.4, 6.0 and 9.5 K without
+# this), of 20 mm with the board 12 and 20 mm above the floor (150 000 and 60 000 cells: 7.4 and
+# 4.0 K; 7.5 and 4.4 K; 4.6 and 3.1 K) and of 20 mm below a corner and below the edge of the
+# board (60 000 cells: 4.7 and 4.0 K; 4.4 and 4.0 K; 4.3 and 3.9 K). Not fitted (150 000 cells
+# unless noted): the hole of 20 mm with one of 20 mm in a corner of the lid instead of the slot
+# (12.9 K; 11.5 K; 5.9 K), in a housing of 100 × 100 × 20 mm with 2 W (20.7 K; 18.6 K; 15.7 K),
+# four holes of 10 mm below the board with a grille in the lid (60 000 cells: 6.9 K; 5.9 K;
+# 5.4 K). With a hole in the lid right above the chip the warm air draws more air in than
+# _vent_flow finds: holes of 20 mm in floor and lid with 0.5, 1.5 and 3 W (5.6 K with 60 000
+# cells, 15.2 and 24.7 K; 4.5, 12.7 and 21.8 K; 2.6, 7.4 and 13.0 K), holes of 10 mm (12.5 K;
+# 5.6 K; 2.2 K); with holes of 40 mm it reads too cool as before (13.2 K; 16.1 K; 15.6 K). And a
+# block of 3 W under the lid, 20 mm above the hole, is hardly reached (12.8 K; 6.9 K; 5.8 K)
+VENT_BLOW_FILM = 4.2          # film where the air that comes in blows against a face, against that of a plate
+#                               as long as the opening is wide in air as fast as that in the opening,
+VENT_BLOW_REACH = 2.0         # fading out over this many widths of the opening between the wall and the face
 
 
 def _vent_openings(owner, air_index, h, ndi):
@@ -5386,9 +5407,13 @@ def _vent_openings(owner, air_index, h, ndi):
     lowest and highest point, "narrow": its narrow side in m, "wall": the length of the way
     through the wall in m, "friction": its laminar friction in Pa per m/s, "axis": the
     direction it looks in (0, 1: sideways, 2: up or down), "pieces": (opening, height,
-    area in m²) of the pieces it is cut into by height, "bottom", "top": of every space,
-    "near", "distance": for every cell the nearest opening and the distance to it in m}.
-    Heights in m above the bottom of the grid.
+    area in m²) of the pieces it is cut into by height,
+    "blown": for every piece (the cell of the part that the air coming in through it blows
+    against, the face of that cell that looks at the opening (0 … 5), the share of the stream
+    that arrives there, 0 without such a part, the way from the wall to that face in m),
+    "squeeze": for every opening (cross-section / (outline × distance to the parts behind
+    it))², "bottom", "top": of every space, "near", "distance": for every cell the nearest
+    opening and the distance to it in m}. Heights in m above the bottom of the grid.
     Air is inside where a plane through it, across one of the three axes, finds it walled in
     all around (the cross-section of a housing, or of a slot through a wall). An opening is
     where such air meets air that is walled in on no plane; a space is what hangs together of
@@ -5488,6 +5513,36 @@ def _vent_openings(owner, air_index, h, ndi):
         found = size > 0
         wall[found] = length[order][(start + size // 2)[found]] * h
     del planes
+    # the faces that the air coming in through an opening blows against: straight on from
+    # every piece of the opening, through the air inside, to the first part. (A part within
+    # the wall is the wall of the passage itself.) Less of the stream arrives the further
+    # that part lies behind the wall, none beyond VENT_BLOW_REACH widths of the opening
+    blown = np.full((len(inner), 3), -1)
+    free_way = np.full(len(inner), np.inf)
+    ahead = np.zeros((len(inner), 3), int)
+    ahead[np.arange(len(inner)), face_axis] = -face_step
+    position = inner.copy()
+    alive = np.ones(len(inner), bool)
+    for cells in range(1, max(air.shape)):
+        if not alive.any():
+            break
+        position[alive] += ahead[alive]
+        on = np.nonzero(alive)[0]
+        alive[on] = walled[tuple(position[on].T)]
+        met = on[~air[tuple(position[on].T)]]
+        behind = cells * h - wall[face_opening[met]]
+        met, behind = met[behind > 0.5 * h], behind[behind > 0.5 * h]
+        blown[met] = position[met] - 1                              # (without the padding)
+        free_way[met] = behind
+    del position, alive
+    blown_share = np.clip(1.0 - free_way / (VENT_BLOW_REACH * narrow[face_opening]), 0.0, 1.0)
+    blown_side = 2 * face_axis + (face_step > 0)
+    # a part close behind an opening leaves the air only the way out sideways, between the
+    # wall and the part (outline of the opening × distance): its loss comes on top of that of
+    # the opening, by the square of the two cross-sections. The distance as the mean of
+    # 1 / distance over the pieces, so that the pieces with nothing behind them count as open
+    squeeze = (area * np.bincount(face_opening, 1.0 / free_way, n_openings) / count /
+               (2.0 * (narrow + wide))) ** 2
     # the opening nearest to every cell (straight through the air and the parts)
     mouth = np.ones(air.shape, bool)
     mouth[tuple(inner.T)] = False
@@ -5515,18 +5570,21 @@ def _vent_openings(owner, air_index, h, ndi):
     cells = np.where(owner == air_index, inside, -1)
     return {"cells": cells, "spaces": len(used), "space": opening_space, "area": area, "low": low,
             "high": high, "narrow": narrow, "wall": wall, "friction": friction, "axis": axis,
-            "pieces": (face_opening, height, (area / count)[face_opening]), "bottom": bottom,
-            "top": top, "near": near, "distance": distance}
+            "pieces": (face_opening, height, (area / count)[face_opening]),
+            "blown": (blown, blown_side, blown_share, free_way), "squeeze": squeeze,
+            "bottom": bottom, "top": top, "near": near, "distance": distance}
 
 
 def _vent_flow(rise, mean_k, vents):
     """The air that passes through the openings of housings, and the heat it takes outside:
     (W per K with the air that passes from one opening to another, per space; W per K with
-    the air that goes in and out through the same opening, per opening; m³/s per space).
+    the air that goes in and out through the same opening, per opening; m³/s per space; m³/s
+    through every piece of the openings, out of the space counted positive).
     Inside the pressure falls more slowly with the height than outside, by ρ · g · ΔT / T per
     metre. At the neutral level the two are equal; below it the outside air pushes in, above
     it the air inside pushes out, each piece of an opening with the speed that its pressure
-    difference gives against the loss of an opening (VENT_DISCHARGE) and its laminar friction.
+    difference gives against the loss of an opening (VENT_DISCHARGE; more with a part close
+    behind the opening, see `squeeze` in _vent_openings) and its laminar friction.
     The neutral level is where as much comes in as goes out. Air that passes from one opening
     to another has taken up VENT_THROUGH of the mean rise of the air in the space; air that
     goes in and out through the same opening has taken up VENT_EXCHANGE of the rise of the
@@ -5538,7 +5596,7 @@ def _vent_flow(rise, mean_k, vents):
     spaces, openings = vents["spaces"], len(vents["space"])
     drive = AIR_DENSITY * GRAVITY * np.maximum(rise, 0.0) / mean_k       # Pa per m of height
     friction = vents["friction"][opening]
-    inertia = AIR_DENSITY / VENT_DISCHARGE ** 2
+    inertia = AIR_DENSITY / VENT_DISCHARGE ** 2 * (1.0 + vents["squeeze"][opening])
     low = np.full(spaces, np.inf)
     high = np.full(spaces, -np.inf)
     np.minimum.at(low, space, height)
@@ -5560,7 +5618,27 @@ def _vent_flow(rise, mean_k, vents):
     total = np.bincount(vents["space"], out, spaces)
     through = total - np.bincount(vents["space"], exchanged, spaces)
     capacity = AIR_DENSITY * AIR_HEAT_CAPACITY
-    return capacity * VENT_THROUGH * through, capacity * exchanged * reach, total
+    return capacity * VENT_THROUGH * through, capacity * exchanged * reach, total, flow
+
+
+def _vent_blow(flow, rise, mean_k, vents):
+    """Heat that the air coming in through the openings of housings takes from the faces it
+    blows against, in W per K of their temperature above the outside air, for every piece of
+    the openings (see "blown" in _vent_openings). The film is that of a plate as long as the
+    opening is wide in air as fast as that in the opening, times VENT_BLOW_FILM (the air
+    meets the face head-on). The stream is colder and heavier than the air inside that it
+    has to pass: it arrives where its Froude number Fr = v / √(g · ΔT / T · d) over the way d
+    from the wall to the face is above 1 and falls back where it is below, Fr⁴ / (1 + Fr⁴),
+    so a slow stream through a wide opening hardly reaches a face that a fast one through a
+    narrow opening does. No more than the stream carries. `flow`: m³/s through every piece,
+    out of the space counted positive (see _vent_flow); `rise`, `mean_k`: as for _vent_flow."""
+    opening, _height, area = vents["pieces"]
+    _cell, _side, share, way = vents["blown"]
+    speed = np.maximum(-flow, 0.0) / area
+    froude = speed / np.sqrt(GRAVITY * (np.maximum(rise, 1e-9) / mean_k)[vents["space"][opening]] * way)
+    film = VENT_BLOW_FILM * _forced_h(speed, vents["narrow"][opening]) * froude ** 4 / (1.0 + froude ** 4)
+    carries = AIR_DENSITY * AIR_HEAT_CAPACITY * speed                     # W/(m²·K) of the opening
+    return share * area * carries * -np.expm1(-film / np.maximum(carries, 1e-30))
 
 
 # Conduction: the air in a space with walls all around that is open at the top (a cup, a tray,
@@ -5698,29 +5776,48 @@ PLUME_SPREAD = 0.025          # m: along the part it hits, the warm air fades by
 PLUME_WAKE = 0.2              # what is left of it on top of that part, in its lee
 PLUME_OWN = 2.0               # a part warmer than the one below drives its own air: the draught of
 #                               the rising air counts by (rise below / own rise) to this power
+# … and a part beside that air: one that reaches above a warm part next to it. In the Airflow
+# solver (150 000 cells) the air that rises from a strip of 100 × 3 × 10 mm with 5 W flows up
+# along a plate of 100 mm beside it: it reaches a plate 10 mm away from 15 mm above the strip
+# and one 20 mm away from 90 mm, and at a plate 5 mm away it is 0.42, 0.31, 0.24 and 0.17 of
+# the rise of the strip warmer than the room 9, 19, 39 and 79 mm above the strip (0.33 to
+# 0.14 on the free side of the strip, 10 to 80 mm above it). Fitted to the plate 2, 5, 10 and
+# 20 mm beside the strip at its foot (48.2, 40.0, 32.4 and 26.0 °C there), 2 and 10 mm beside
+# it at mid-height (45.4 and 28.8 °C) and to a plate that begins 5 and 20 mm above the strip
+# (45.1 and 40.8 °C); every one read 25 to 32 °C with the air of the room. (With 600 000
+# cells, two across the gap of 2 mm: 49.7 and 40.7 °C at 2 and 5 mm, 47.1 °C at mid-height,
+# 40.9 °C for the plate that begins 20 mm above the strip.)
+PLUME_EDGE = 0.006            # m: beside the part it rises from, the warm air reaches this far,
+PLUME_WIDEN = 0.2             # and further by this share of the height above that part.
+PLUME_LEAN = 0.006            # m: it leans over this far to a part that stands beside it from
+#                               the top of the warm part upwards (no air of the room comes in
+#                               between them; less where the part begins higher up)
 
 
 def _rising_air(owner, air_index, group, cells, direction, h):
     """The exposed faces that stand in the warm air rising from another part, for the
-    Conduction solver (which solves no air flow): (faces, share, source cells). `faces`:
+    Conduction solver (which solves no air flow): (faces, share, source cells, beside). `faces`:
     indices of these faces; `share`: how much warmer than the surroundings the air at each
     of them is, as a share of the temperature rise of the surface it comes from; `source
-    cells`: (I, J, K) of the cell of that surface, per face.
+    cells`: (I, J, K) of the cell of that surface, per face; `beside`: the faces that stand
+    beside the rising air instead of in it (see below).
     A face is hit where it looks down or sideways and the first part below the air in front of
     it belongs to another group of touching bodies (the air around a group is in the
     correlations of its own faces already), at a place inside the outline of that group that
     the rising air has not left yet (see PLUME_NECK): a plate above a heater, a small part in
     the air above a large one. From the faces that are hit the warm air spreads along the
-    part, by the share of the rising air that the part catches; nothing reaches a part beside
-    or below the warm one. How warm the air is depends on the temperature of the part below,
-    so the caller multiplies the share by it.
+    part, by the share of the rising air that the part catches. A face that looks sideways at
+    the rising air of another group across clear air stands beside it: the air widens on its
+    way up (see PLUME_EDGE), and the face has the share that is left at its distance. Nothing
+    reaches a part below the warm one, or one beside it that does not reach above it. How warm
+    the air is depends on the temperature of the part below, so the caller multiplies the
+    share by it.
     `owner`: the cell grid (-1 = outside air, `air_index` = enclosed air), `group`: the group
     of every body, `cells`: (I, J, K) of the solid cell of every exposed face, `direction`:
     2 · axis + (1 for the + side) of every face, `h`: cell size in m."""
     _sp, _spla, ndi, cKDTree = _scipy()
-    nx, ny, _nz = owner.shape
+    nx, ny, nz = owner.shape
     empty = np.zeros(0, np.int64)
-    nothing = (empty, np.zeros(0), (empty, empty, empty))
     # level of the first part below every cell, with nothing but outside air in between
     below = np.full(owner.shape, -1, np.int32)
     last = np.full((nx, ny), -1, np.int32)
@@ -5741,35 +5838,42 @@ def _rising_air(owner, air_index, group, cells, direction, h):
     source_group = group[owner[ai[front], aj[front], level]]
     foreign = source_group != face_group[front]
     hit, level, source_group = front[foreign], level[foreign], source_group[foreign]
-    if not len(hit):
-        return nothing
     height = (ak[hit] - level - np.where(direction[hit] == 4, 0.0, 0.5)) * h
     # the rising air has drawn together: how far inside the outline of its group the source lies
     group_grid = np.r_[group, -2, -1].astype(np.int32)[owner]
-    inside = np.zeros(len(hit))
     outline = {}
-    for g in np.unique(source_group):
-        outline[g] = ndi.distance_transform_edt(np.pad((group_grid == g).any(axis=2), 1))[1:-1, 1:-1] * h
-        chosen = source_group == g
-        inside[chosen] = outline[g][ai[hit][chosen], aj[hit][chosen]]
-    widest = np.zeros(len(hit))
-    for g in np.unique(source_group):
-        widest[source_group == g] = outline[g].max()
+
+    def inside_outline(groups, i, j):
+        """How far inside the outline of its group every column (i, j) lies, and the largest
+        such distance of that group, in m."""
+        inside, widest = np.zeros(len(groups)), np.zeros(len(groups))
+        for g in np.unique(groups):
+            if g not in outline:
+                outline[g] = ndi.distance_transform_edt(
+                    np.pad((group_grid == g).any(axis=2), 1))[1:-1, 1:-1] * h
+            chosen = groups == g
+            inside[chosen], widest[chosen] = outline[g][i[chosen], j[chosen]], outline[g].max()
+        return inside, widest
+
+    def share_at(height, widest, thinning=1.0):
+        """How much warmer the air is `height` m above a part whose outline is `widest` m deep,
+        as a share of the rise of that part (see PLUME_SHARE, PLUME_REACH and PLUME_FAR)."""
+        return PLUME_SHARE / np.sqrt(1.0 + height / PLUME_REACH) * \
+            np.minimum(1.0, PLUME_FAR * 2.0 * widest / np.maximum(height, 1e-30)) ** thinning
+
+    inside, widest = inside_outline(source_group, ai[hit], aj[hit])
     margin = np.minimum(PLUME_NECK * height, PLUME_CORE * widest)
     reached = inside - 0.5 * h >= margin
     hit, level, source_group, height, margin = (a[reached] for a in (hit, level, source_group, height, margin))
-    if not len(hit):
-        return nothing
-    widest = widest[reached]
-    hit_share = PLUME_SHARE / np.sqrt(1.0 + height / PLUME_REACH) * \
-        np.minimum(1.0, PLUME_FAR * 2.0 * widest / np.maximum(height, 1e-30))
-    faces, share, source = [hit], [hit_share], [np.arange(len(hit))]
+    hit_share = share_at(height, widest[reached])
+    faces, share, source = [hit], [hit_share], [(ai[hit], aj[hit], level)]
+    beside = [np.zeros(len(hit), bool)]
+    is_hit = np.zeros(len(direction), bool)
+    is_hit[hit] = True
     # the other faces of the parts that are hit: the warm air spreads along them, by the share
     # of the rising air that the part catches (the faces looking down that are hit, of the
     # outline the rising air still fills at that height)
     centre = (np.stack([I, J, K], axis=1) + 0.5 + 0.5 * step) * h
-    is_hit = np.zeros(len(direction), bool)
-    is_hit[hit] = True
     hit_group = face_group[hit]
     for g in np.unique(hit_group):
         mine = np.nonzero(hit_group == g)[0]
@@ -5786,9 +5890,68 @@ def _rising_air(owner, air_index, group, cells, direction, h):
         left = hit_share[mine[nearest]] * caught[nearest] * np.exp(-distance / PLUME_SPREAD) * \
             np.where(direction[others] == 5, PLUME_WAKE, 1.0)
         keep = left > 0.01
-        faces.append(others[keep]); share.append(left[keep]); source.append(mine[nearest[keep]])
-    source = np.concatenate(source)
-    return np.concatenate(faces), np.concatenate(share), (ai[hit][source], aj[hit][source], level[source])
+        nearest = mine[nearest[keep]]
+        faces.append(others[keep]); share.append(left[keep]); beside.append(np.zeros(int(keep.sum()), bool))
+        source.append((ai[hit][nearest], aj[hit][nearest], level[nearest]))
+    # the faces beside the rising air: those that look sideways at it across clear air. The
+    # cells of the rising air, as for the faces that are hit: the outside air above a part,
+    # inside the outline that the air has not left at that height
+    ci, cj, ck = np.nonzero((owner == -1) & (below >= 0))
+    c_level = below[ci, cj, ck]
+    c_group = group[owner[ci, cj, c_level]]
+    c_height = (ck - c_level - 0.5) * h
+    inside, c_widest = inside_outline(c_group, ci, cj)
+    reached = inside - 0.5 * h >= np.minimum(PLUME_NECK * c_height, PLUME_CORE * c_widest)
+    ci, cj, ck, c_level, c_group, c_height, c_widest = (
+        a[reached] for a in (ci, cj, ck, c_level, c_group, c_height, c_widest))
+    rising = np.full(owner.shape, -1, np.int32)
+    rising[ci, cj, ck] = np.arange(len(ci))
+    along = (rising >= 0).any(axis=0), (rising >= 0).any(axis=1)      # the rows that hold such cells
+    side = (direction < 4) & (body != air_index) & ~is_hit & (ai >= 0) & (ai < nx) & (aj >= 0) & (aj < ny)
+    side[side] = np.where(direction[side] < 2, along[0][aj[side], ak[side]], along[1][ai[side], ak[side]])
+    alive = np.nonzero(side)[0]
+    pi, pj, pk = ai[alive], aj[alive], ak[alive]
+    met, met_cell, apart = [empty], [empty], [np.zeros(0)]
+    for n in range(1, int(math.ceil((PLUME_EDGE + PLUME_LEAN + PLUME_WIDEN * nz * h) / h)) + 1):
+        pi, pj = pi + step[alive, 0], pj + step[alive, 1]
+        clear = (pi >= 0) & (pi < nx) & (pj >= 0) & (pj < ny)
+        clear[clear] = owner[pi[clear], pj[clear], pk[clear]] == -1
+        alive, pi, pj, pk = alive[clear], pi[clear], pj[clear], pk[clear]
+        if not len(alive):
+            break
+        cell = rising[pi, pj, pk]
+        found = cell >= 0
+        found[found] = c_group[cell[found]] != face_group[alive[found]]
+        met.append(alive[found]); met_cell.append(cell[found]); apart.append(np.full(int(found.sum()), n * h))
+        alive, pi, pj, pk = alive[~found], pi[~found], pj[~found], pk[~found]
+    met, cell, apart = np.concatenate(met), np.concatenate(met_cell).astype(np.int64), np.concatenate(apart)
+    # a part that stands beside the warm one from its top upwards keeps the air of the room
+    # away on its side, and the rising air leans over to it (PLUME_LEAN); under a part that
+    # begins higher up the air of the room comes in. Per upright row of faces: how far above
+    # the warm part the lowest face lies that looks at its rising air
+    row, of_row = np.unique(np.stack([I[met], J[met], direction[met], c_group[cell]], axis=1), axis=0,
+                            return_inverse=True)
+    of_row = of_row.ravel()
+    lowest = np.full(len(row), np.inf)
+    np.minimum.at(lowest, of_row, c_height[cell])
+    leaning = np.clip(1.0 - (lowest[of_row] - 0.5 * h) / (PLUME_EDGE + PLUME_LEAN), 0.0, 1.0)
+    # what is left of the warm air at this distance from where it rises: it has widened by
+    # PLUME_WIDEN of the height above the part it comes from, and beside a part it mixes with
+    # the air of the room on one side only, so beyond PLUME_FAR it thins out by the root of
+    # what it does freely (see the figures above PLUME_EDGE: 0.17 of the rise of the strip is
+    # left 79 mm above it, where 1 / height leaves 0.07)
+    width = PLUME_EDGE + PLUME_LEAN * leaning + PLUME_WIDEN * c_height[cell]
+    left = share_at(c_height[cell], c_widest[cell], 0.5) * np.clip(1.0 - apart / width, 0.0, 1.0)
+    keep = left > 0.01
+    cell = cell[keep]
+    faces.append(met[keep]); share.append(left[keep]); beside.append(np.ones(len(cell), bool))
+    source.append((ci[cell], cj[cell], c_level[cell]))
+    faces, share, beside = np.concatenate(faces), np.concatenate(share), np.concatenate(beside)
+    source = tuple(np.concatenate([cells[axis] for cells in source]) for axis in range(3))
+    # (a face that the air reaches both ways: the warmer air counts)
+    order = np.lexsort((-share, faces))
+    order = order[np.r_[True, faces[order][1:] != faces[order][:-1]]] if len(order) else order
+    return faces[order], share[order], tuple(c[order] for c in source), beside[order]
 
 
 # Conduction: the air in a narrow horizontal gap between two faces (a cover above a board, a
@@ -6454,6 +6617,21 @@ def _channel_factor(dT, gap, length, share):
     ra = 9.3e7 * np.maximum(dT, 0.05) * gap ** 4 / length
     c = 144.0 + 432.0 * np.clip(share, 0.0, 1.0)
     return 1.0 / np.sqrt(1.0 + c / (2.873 * np.maximum(ra, 1e-30) ** 1.5))
+
+
+GAP_LAYER = 0.085             # m: how far the boundary layer of the warmer face of an upright gap
+#                               reaches, times (its height in m / its rise in K)^¼: 19.5 mm for a
+#                               plate of 100 mm at 36 K (fitted to two plates 5 and 10 mm apart,
+#                               see face_coefficients)
+
+
+def _layer_share(dT, gap, length):
+    """Share of the conduction through still air that crosses an upright gap of `gap` m in the
+    boundary layer of its warmer face (`dT` K warmer or colder than the surroundings,
+    `length` m high): (1 − gap / reach)², the temperature profile across the boundary layer of
+    a free plate, whose reach grows with (length / dT)^¼. Nothing beyond that reach."""
+    reach = GAP_LAYER * (length / np.maximum(dT, 0.05)) ** 0.25
+    return np.clip(1.0 - gap / reach, 0.0, 1.0) ** 2
 
 
 def _outline_cells(shape):
@@ -7593,7 +7771,8 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
     # _vent_flow gives for the mean temperature of the air. Air that passes from a lower to a
     # higher opening comes in cold and leaves warm: it takes its heat low in the housing
     # (VENT_INLET), air that goes in and out through one opening takes it near that opening
-    # (VENT_REACH)
+    # (VENT_REACH). And the air that comes in takes heat straight from the faces it blows
+    # against (see _vent_blow): a conductance from their nodes to the outside air
     if vents is not None:
         of_space = vents["element_space"]
         per_corner = 0.125 / np.bincount(of_space, minlength=vents["spaces"])
@@ -7623,8 +7802,19 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
             vents["beside"] = (vents["beside"] + sp.csr_matrix(
                 (np.ones(len(lone)), (lone, vents["space"][lone])),
                 shape=(len(vents["space"]), vents["spaces"])) @ vents["mean"]).tocsr()
+        # the nodes of the faces that the pieces of the openings blow against
+        cell, side, share, _way = vents["blown"]
+        met = np.nonzero(share > 0.0)[0]
+        element_at = np.full(shape, -1, np.int32)
+        element_at[I, J, K] = np.arange(n_elements)
+        nodes = conn[element_at[tuple(cell[met].T)][:, None], face_corners[side[met]]]
+        vents["against"] = sp.csr_matrix((np.full(4 * len(met), 0.25), (np.repeat(met, 4), nodes.ravel())),
+                                         shape=(len(share), n_nodes))
+        del element_at, cell, side, share, met, nodes
         vents.update(through=np.zeros(vents["spaces"]), exchange=np.zeros(len(vents["space"])),
-                     new=None, flow=np.zeros(vents["spaces"]), nodal=np.zeros(n_nodes))
+                     blow=np.zeros(vents["against"].shape[0]), taken=np.zeros(vents["spaces"]),
+                     warmed=np.zeros(vents["spaces"]), new=None, flow=np.zeros(vents["spaces"]),
+                     nodal=np.zeros(n_nodes), load=np.zeros(n_nodes))
         del of_space, per_corner, at_nodes, lowest, highest, level, mean_level, nearest, mine, fade, lone
         del vents["elements"], vents["element_space"], vents["element_height"], vents["span"]
         del vents["element_near"], vents["element_distance"]
@@ -7633,10 +7823,20 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
         """Take the heat with the air through the openings that face_coefficients found last."""
         if vents is None:
             return
-        between, beside, vents["flow"] = vents["new"]
+        between, beside, vents["flow"], against, taken = vents["new"]
         vents["through"] = (1.0 - relax) * vents["through"] + relax * between
         vents["exchange"] = (1.0 - relax) * vents["exchange"] + relax * beside
-        vents["nodal"] = vents["inlet"].T @ vents["through"] + vents["beside"].T @ vents["exchange"]
+        vents["blow"] = (1.0 - relax) * vents["blow"] + relax * against
+        vents["taken"] = (1.0 - relax) * vents["taken"] + relax * taken
+        vents["nodal"] = vents["inlet"].T @ vents["through"] + vents["beside"].T @ vents["exchange"] + \
+            vents["against"].T @ vents["blow"]
+        # the air that has blown against faces is warmer by what it took there when it mixes
+        # with the air of the space, and takes that much less from it: a load on the nodes of
+        # that air. (Without it the two added up to more than the air can carry where all of
+        # it meets a face.)
+        vents["warmed"] = vents["taken"] / np.maximum(AIR_DENSITY * AIR_HEAT_CAPACITY * vents["flow"], 1e-30)
+        vents["load"] = vents["inlet"].T @ (vents["through"] * vents["warmed"]) + \
+            vents["beside"].T @ (vents["exchange"] * vents["warmed"][vents["space"]])
 
     def update_gaps(relax=1.0):
         """Take the conductances across the gaps that face_coefficients found last."""
@@ -7653,14 +7853,14 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
     # parts in the warm air that rises from another part: see _rising_air
     plume_faces = np.zeros(0, np.int64)
     if settings["convection"] != "fixed" and len(set(group_of)) > 1:
-        plume_faces, plume_share, plume_cells = _rising_air(
+        plume_faces, plume_share, plume_cells, plume_beside = _rising_air(
             owner, air_index, group_of, (I[face_element], J[face_element], K[face_element]), face_dir, h)
         element_at = np.full(shape, -1, np.int32)
         element_at[I, J, K] = np.arange(n_elements)
         gives_heat = np.zeros(n_elements, bool)           # no air rises from a covered surface
         gives_heat[face_element[in_air & (face_dir == 5)]] = True
         free = in_air[plume_faces] & ~own_convection[plume_faces] & gives_heat[element_at[plume_cells]]
-        plume_faces, plume_share = plume_faces[free], plume_share[free]
+        plume_faces, plume_share, plume_beside = plume_faces[free], plume_share[free], plume_beside[free]
         plume_cells = tuple(c[free] for c in plume_cells)
         plume_nodes = conn[element_at[plume_cells]]
         plume_from = owner[plume_cells]                   # the body the air rises from
@@ -7727,6 +7927,17 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
             pit_cells = pits["cells"]
             del pits["cells"], pits["island"]
         del beside, inside, chosen, layers, at_rim, rim_area, along
+    if pits is not None and len(plume_faces):
+        # (the faces in such a space have the air of that space, and stand beside no rising air)
+        apart = ~(plume_beside & np.isin(plume_faces, pits["faces"]))
+        plume_faces, plume_share, plume_beside, plume_nodes, plume_from, plume_group = (
+            a[apart] for a in (plume_faces, plume_share, plume_beside, plume_nodes, plume_from, plume_group))
+        plume_under = np.nonzero(face_dir[plume_faces] == 4)[0]
+        del apart
+    if gaps is not None:
+        # … and no boundary layer of a free face crosses an upright gap in it (see GAP_LAYER)
+        gaps["in_free_air"] = np.ones(len(gaps["first"]), bool) if pits is None else ~(
+            np.isin(gaps["first"], pits["faces"]) | np.isin(gaps["second"], pits["faces"]))
 
     # Vapour that condenses on the parts around the air above a liquid (see DEW_RELAX and
     # _dew_spaces): the faces of the parts at that air, each joined to the surfaces of the
@@ -8077,6 +8288,7 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                            np.maximum(np.bincount(plume_group[plume_under], face_area[under], air_index + 1),
                                       1e-30))[plume_group]
                 own = np.maximum(np.maximum(face_t[plume_faces] - ambient, below), 1e-9)
+                draught[plume_beside] = 1.0        # (along a face beside it the air passes freely)
                 draught = 1.0 - (1.0 - draught) * (below / own) ** PLUME_OWN
                 convection[plume_faces] /= 1.0 - draught * warmer / own
             if gaps is not None and len(gaps["lower"]):
@@ -8153,11 +8365,33 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                 # the gap by conduction through its air instead, from the warmer face to the
                 # colder one. In the Airflow solver a block of 80 °C that stands 2 mm from the
                 # walls of a plastic cup passes them 0.73 of its 2 W that way, at 12 W/m²K
-                # (conductivity over gap: 13); with a free supply of air on both faces
-                # nothing crosses
-                still = 1.0 - np.maximum(kept[gaps["first"]], kept[gaps["second"]])
+                # (conductivity over gap: 13)
+                first, second = gaps["first"], gaps["second"]
+                still = 1.0 - np.maximum(kept[first], kept[second])
+                # … and in free air at least what the boundary layer of the warmer face hands
+                # the other one (see _layer_share): that face warms the air of the gap, and
+                # the colder face takes part of this heat. Of two aluminium plates of
+                # 100 × 100 × 3 mm, one with 5 W, the passive one reads 36.2, 28.1 and
+                # 25.8 °C in the Airflow solver 5, 10 and 20 mm beside the heated one (150 000
+                # cells, at 20 mm 60 000; across the gap of 5 mm the temperature of the air
+                # falls in a straight line from 20 to 40 mm above its foot upwards, and the
+                # passive plate takes 0.9 W of the 1.7 W the heated face gives); with the
+                # lost convection alone it read 31.6, 26.5 and 25.8 °C. The warmer face gives
+                # this heat to the air it would warm anyway, so it comes out of its
+                # convection (the heated plate reads 59.8 °C there at 5 mm, 60.7 °C here
+                # before and 61.2 °C now)
+                drive = np.abs(mean - ambient)
+                warmer = np.where(drive[face_body[first]] >= drive[face_body[second]], first, second)
+                passed = gaps["in_free_air"] * np.maximum(_layer_share(
+                    drive[face_body[warmer]], gaps["across"], air_length[warmer]) - still, 0.0)
                 gaps["new"] = np.r_[gaps["level"], np.repeat(
-                    still * AIR_CONDUCTIVITY / gaps["across"] * gaps["side_area"] / 4.0, 4)]
+                    (still + passed) * AIR_CONDUCTIVITY / gaps["across"] * gaps["side_area"] / 4.0, 4)]
+                for one, other in ((first, second), (second, first)):
+                    out = face_t[one] - face_ambient[one]
+                    taken = passed * AIR_CONDUCTIVITY / gaps["across"] * (face_t[one] - face_t[other])
+                    gives = (taken * out > 0.0) & (taken * (face_t[one] - ambient) > 0.0)
+                    convection[one] = np.where(gives, np.maximum(
+                        convection[one] - taken / np.where(gives, out, 1.0), 0.0), convection[one])
         if len(column_faces):              # the air below an opening in the top of a housing
             warmer = np.bincount(column_of, face_t[column_faces] - ambient, len(column_cells)) / column_cells
             convection[column_faces] = (
@@ -8166,7 +8400,12 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                 (column_cells * h * h))[column_of]
         if vents is not None:              # the air that passes through openings at different heights
             warmer = vents["mean"] @ T - ambient
-            vents["new"] = _vent_flow(warmer, ambient_k + 0.5 * np.maximum(warmer, 0.0), vents)
+            mean_k = ambient_k + 0.5 * np.maximum(warmer, 0.0)
+            between, beside, total, flow = _vent_flow(warmer, mean_k, vents)
+            against = _vent_blow(flow, warmer, mean_k, vents)
+            taken = np.bincount(vents["space"][vents["pieces"][0]],
+                                against * (vents["against"] @ (T - ambient)), vents["spaces"])
+            vents["new"] = between, beside, total, against, taken
         radiation = np.zeros(len(face_t))
         if settings["radiation"]:
             tk = face_t + 273.15
@@ -8417,7 +8656,7 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
         rhs = load + np.bincount(face_nodes.ravel(), np.repeat(outside, 4), n_nodes)
         if vents is not None:             # the air through the openings of a housing
             data[diagonal_slots] += vents["nodal"]
-            rhs += vents["nodal"] * ambient
+            rhs += vents["nodal"] * ambient + vents["load"]
         if outlook is not None:           # and the radiation through them
             data[diagonal_slots] += outlook["nodal"]
             rhs += outlook["nodal"] * ambient
@@ -8801,7 +9040,7 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
     convection_flow = convection * face_area * (face_t - face_ambient)       # W per face
     radiation_flow = radiation * face_area * (face_t - ambient)
     q_liquid = float(convection_flow[liquid_faces].sum())     # into coolant / fixed baths
-    q_vents = float(vents["nodal"] @ (T - ambient)) if vents is not None else 0.0
+    q_vents = float(vents["nodal"] @ (T - ambient) - vents["load"].sum()) if vents is not None else 0.0
     q_convection = float(convection_flow.sum()) - q_liquid + q_vents
     q_evaporation = float((evaporation_h * face_area * (face_t - ambient)).sum())
     outlook_flow = np.zeros(0)                               # W per face that sees out of its space
@@ -8832,20 +9071,25 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                                    float(np.abs(reaction).sum())), 1e-12)
     if len(plume_faces):
         warmer = plume_share * np.maximum(T[plume_nodes].mean(1) - ambient, 0.0)
-        most = np.zeros(air_index + 1)
-        np.maximum.at(most, face_body[plume_faces], warmer)
-        touched = [int(i) for i in np.argsort(-most) if most[i] >= 1.0]
-        if touched:
-            def below(i):
-                chosen = np.nonzero(face_body[plume_faces] == i)[0]
-                return bodies[int(plume_from[chosen[np.argmax(warmer[chosen])]])]["name"]
-            messages.append(
-                "In the warm air that rises from a part below: " +
-                ", ".join(f"'{bodies[i]['name']}' (up to {most[i]:.0f} K warmer, from '{below(i)}')"
-                          for i in touched[:4]) +
-                (f" and {len(touched) - 4} more" if len(touched) > 4 else "") +
-                ". The air at these parts counts as warmer than the surroundings (an estimate); "
-                "the Airflow solver shows the real flow.")
+        for at_side, heading, counted in (
+                (False, "In the warm air that rises from a part below: ", "these parts"),
+                (True, "Beside the warm air that rises from another part: ",
+                 "the faces of these parts that look at it")):
+            those = np.nonzero(plume_beside == at_side)[0]
+            most = np.zeros(air_index + 1)
+            np.maximum.at(most, face_body[plume_faces[those]], warmer[those])
+            touched = [int(i) for i in np.argsort(-most) if most[i] >= 1.0]
+            if touched:
+                def below(i):
+                    chosen = those[face_body[plume_faces[those]] == i]
+                    return bodies[int(plume_from[chosen[np.argmax(warmer[chosen])]])]["name"]
+                messages.append(
+                    heading +
+                    ", ".join(f"'{bodies[i]['name']}' (up to {most[i]:.0f} K warmer, from '{below(i)}')"
+                              for i in touched[:4]) +
+                    (f" and {len(touched) - 4} more" if len(touched) > 4 else "") +
+                    f". The air at {counted} counts as warmer than the surroundings (an estimate); "
+                    "the Airflow solver shows the real flow.")
     # the vapour that condenses around the liquids: W per face of `dew`, and per part
     dew_flows, dew_total, condensation_results = np.zeros(0), 0.0, []
     if dew is not None:
@@ -8907,8 +9151,12 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                             "top are treated the same way.")
     if vents is not None:
         # the spaces whose openings carry most
-        carried = vents["through"] * (vents["inlet"] @ (T - ambient)) + np.bincount(
-            vents["space"], vents["exchange"] * (vents["beside"] @ (T - ambient)), vents["spaces"])
+        straight = np.bincount(vents["space"][vents["pieces"][0]],
+                               vents["blow"] * (vents["against"] @ (T - ambient)), vents["spaces"])
+        warmed = vents["warmed"]
+        carried = straight + vents["through"] * (vents["inlet"] @ (T - ambient) - warmed) + np.bincount(
+            vents["space"], vents["exchange"] * (vents["beside"] @ (T - ambient) - warmed[vents["space"]]),
+            vents["spaces"])
         openings = np.bincount(vents["space"], minlength=vents["spaces"])
         vent_area = np.bincount(vents["space"], vents["area"], vents["spaces"])
         busy = [int(space) for space in np.argsort(-carried)
@@ -8919,8 +9167,10 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                 f"Air passes through the opening{'s' if several else ''} of such a space "
                 f"({openings[space]} opening{'s' if several else ''}, "
                 f"{vent_area[space] * 1e4:.3g} cm²{' in all' if several else ''}): "
-                f"{vents['flow'][space] * 1e6:.3g} cm³/s take {carried[space]:.3g} W outside "
-                "(an estimate from the temperature of the air inside; the Airflow solver solves "
+                f"{vents['flow'][space] * 1e6:.3g} cm³/s take {carried[space]:.3g} W outside" +
+                (f", {straight[space]:.3g} W of it straight from the faces that the air coming in "
+                 "blows against" if straight[space] > 0.005 * passing else "") +
+                " (an estimate from the temperature of the air inside; the Airflow solver solves "
                 "this flow).")
         if len(busy) > 2:
             messages.append(f"The openings of {len(busy) - 2} more such space"

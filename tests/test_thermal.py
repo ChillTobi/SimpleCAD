@@ -64,16 +64,20 @@ WALLS = [((2, 70, 34), (-34, 0, 0), 0.0, "ABS"), ((2, 70, 34), (34, 0, 0), 0.0, 
          ((70, 2, 34), (0, -34, 0), 0.0, "ABS"), ((70, 2, 34), (0, 34, 0), 0.0, "ABS")]
 
 
-def housing(lid=(LID,), walls=WALLS):
-    return BOARD + [((70, 70, 2), (0, 0, -16), 0.0, "ABS")] + list(lid) + list(walls)
+FLOOR = ((70, 70, 2), (0, 0, -16), 0.0, "ABS")
 
 
-def lid_with_hole(hole):
-    """The lid with a square hole (side in mm) in its middle, as four blocks."""
+def housing(lid=(LID,), walls=WALLS, floor=(FLOOR,)):
+    return BOARD + list(floor) + list(lid) + list(walls)
+
+
+def lid_with_hole(hole, z=16):
+    """The lid with a square hole (side in mm) in its middle, as four blocks (the floor with
+    `z` = -16)."""
     rim = (70.0 - hole) / 2.0
     centre = (hole + rim) / 2.0
-    return [((70, rim, 2), (0, sign * centre, 16), 0.0, "ABS") for sign in (-1, 1)] + \
-        [((rim, hole, 2), (sign * centre, 0, 16), 0.0, "ABS") for sign in (-1, 1)]
+    return [((70, rim, 2), (0, sign * centre, z), 0.0, "ABS") for sign in (-1, 1)] + \
+        [((rim, hole, 2), (sign * centre, 0, z), 0.0, "ABS") for sign in (-1, 1)]
 
 
 def wall_with_slot(x, bottom, height, width):
@@ -489,6 +493,39 @@ class Conduction(unittest.TestCase):
         self.assertTrue(any("1 opening, 12 cm²" in message for message in side["messages"]))
         self.assertTrue(any("enclosed" in message for message in side["messages"]))
 
+    def test_housing_with_floor_hole(self):
+        # a hole of 20 mm in the floor right below the chip and a slot of 10 × 60 mm high in a
+        # wall: the outside air comes in through the hole and blows against the board before
+        # it has mixed with the air of the housing. Airflow with 150 000 cells: 19.6 cm³/s
+        # pass and the chip is 11.3 K cooler than closed (116.8 against 128.1 °C). Conduction
+        # took the heat of that air from the air of the housing only and found 5.5 K
+        closed = EXPECTED["fem_housing"]
+        floor = lid_with_hole(20.0, z=-16)
+        slot = self.check(housing(walls=[WALLS[0]] + wall_with_slot(34, 5, 10, 60) + WALLS[2:], floor=floor),
+                          EXPECTED["fem_housing_floor_hole"], tolerance=1.0, cell_mm=1.0)
+        self.assertAlmostEqual(closed - hottest(slot), 11.3, delta=2.0)
+        note = [message for message in slot["messages"] if message.startswith("Air passes through")]
+        self.assertEqual(len(note), 1)
+        self.assertAlmostEqual(float(note[0].split("): ")[1].split(" cm³/s")[0]), 19.6, delta=4.0)
+        self.assertIn("straight from the faces that the air coming in blows against", note[0])
+        self.assertAlmostEqual(float(note[0].split("outside, ")[1].split(" W")[0]), 0.17, delta=0.05)
+        self.assertLess(abs(slot["balance_error"]), 0.001)
+        # a hole of 20 mm in the lid above the chip instead of the slot: the warm air of the chip
+        # leaves straight through it and draws more air in below than the estimate of the flow
+        # finds. Airflow: 27.2 cm³/s and 15.2 K cooler than closed (112.9 °C); Conduction
+        # 17.8 cm³/s and 12.0 K (6.8 K before)
+        both = solve(housing(lid_with_hole(20.0), floor=floor), "thermal", cell_mm=1.0)
+        self.assertAlmostEqual(closed - hottest(both), 15.2, delta=4.5)
+        self.assertLess(abs(both["balance_error"]), 0.001)
+        # a slot of 6 × 40 mm in the floor beside the board, with the hole in the lid: the air
+        # that comes in meets no part, and nothing changes. The chip is 3.8 K cooler than
+        # closed in Airflow (124.3 °C) and 4.3 K here
+        beside = [((3, 70, 2), (-33.5, 0, -16), 0.0, "ABS"), ((61, 70, 2), (4.5, 0, -16), 0.0, "ABS")] + \
+            [((6, 15, 2), (-29, sign * 27.5, -16), 0.0, "ABS") for sign in (-1, 1)]
+        side = solve(housing(lid_with_hole(20.0), floor=beside), "thermal", cell_mm=1.0)
+        self.assertAlmostEqual(closed - hottest(side), 3.8, delta=1.0)
+        self.assertFalse(any("straight from the faces" in message for message in side["messages"]))
+
     def test_vent_slots_in_adjacent_walls(self):
         # the slots of test_housing_with_vent_slots in two walls next to each other instead of
         # in opposite ones. The air that lies in line with both slots is walled in on no plane
@@ -729,6 +766,27 @@ class Conduction(unittest.TestCase):
         self.assertAlmostEqual(far["bodies"][0]["mean"], EXPECTED["fem_plate_vertical"], delta=1.0)
         self.assertLess(far["bodies"][1]["mean"], 27.0)
         self.assertFalse(any(message.startswith("Upright air gap") for message in far["messages"]))
+
+    def test_boundary_layer_in_an_upright_gap(self):
+        # the two plates of test_upright_air_gap 5 and 10 mm apart: the air that the heated
+        # plate warms rises between them, and the passive plate takes heat from it. Airflow
+        # with 150 000 cells: 59.8 °C and 36.2 °C at 5 mm, 57.9 °C and 28.1 °C at 10 mm.
+        # Conduction only passed what the two faces lose in convection, and the passive plate
+        # read 31.6 °C and 26.5 °C (the heated one 60.7 °C and 59.6 °C)
+        plate = (100, 3, 100)
+        for gap, heated_air, passive_air, tolerance in ((5, 59.8, 36.2, 2.0), (10, 57.9, 28.1, 1.0)):
+            pair = solve([(plate, (0, 0, 0), 5.0, "Aluminium"), (plate, (0, 3 + gap, 0), 0.0, "Aluminium")],
+                         "thermal")
+            heated, passive = (body["mean"] for body in pair["bodies"])
+            self.assertAlmostEqual(heated, heated_air, delta=2.5)
+            self.assertAlmostEqual(passive, passive_air, delta=tolerance)
+            self.assertLess(abs(pair["balance_error"]), 0.001)
+        # the share of the conduction through still air that crosses: the boundary layer of
+        # a plate of 100 mm at 36 K reaches 19.5 mm, and nothing crosses a wider gap
+        self.assertAlmostEqual(float(sim._layer_share(36.0, 0.005, 0.1)), 0.553, delta=0.005)
+        self.assertAlmostEqual(float(sim._layer_share(36.0, 0.019, 0.1)), 0.0, delta=0.001)
+        self.assertEqual(float(sim._layer_share(36.0, 0.02, 0.1)), 0.0)
+        self.assertEqual(float(sim._layer_share(36.0, 0.0, 0.1)), 1.0)
 
     def test_upright_gap_with_conditions(self):
         # the two plates of test_upright_air_gap, with a face condition on the face of the
@@ -1534,14 +1592,15 @@ class Conduction(unittest.TestCase):
         # the cube below does not notice: no warm air sinks to it (115.7 °C alone)
         alone = solve([(cube, (0, 0, 0), 5.0, "Aluminium")], "thermal")
         self.assertAlmostEqual(lower, alone["bodies"][0]["mean"], delta=0.3)
-        # nor does a part beside the warm one (Airflow: 25.8 °C), and a warm part above a cold
-        # one keeps its temperature: its own air counts for it, as before
+        # nor does a part beside the warm one that does not reach above it (Airflow: 25.8 °C),
+        # and a warm part above a cold one keeps its temperature: its own air counts for it,
+        # as before
         for position in ((40, 0, 0), (0, 0, -50)):
             other = solve([(cube, (0, 0, 0), 5.0, "Aluminium"), (cube, position, 0.0, "Aluminium")],
                           "thermal")
             self.assertLess(other["bodies"][1]["mean"], 27.0)
             self.assertAlmostEqual(other["bodies"][0]["mean"], lower, delta=0.5)
-            self.assertFalse(any("rises from a part below" in message for message in other["messages"]))
+            self.assertFalse(any("air that rises from" in message for message in other["messages"]))
         # two plates of 60 × 60 × 3 mm, 20 mm apart, 5 W in each: the warmer air and the
         # better cooling of the upper one nearly cancel (Airflow with 200 000 cells: 107.4 °C
         # below and 107.7 °C above, 106.1 °C for one plate alone)
@@ -1550,6 +1609,71 @@ class Conduction(unittest.TestCase):
                      "thermal")
         self.assertAlmostEqual(both["bodies"][0]["mean"], 107.4, delta=2.5)
         self.assertAlmostEqual(both["bodies"][1]["mean"], 107.7, delta=4.5)
+
+    def test_part_beside_rising_air(self):
+        # an aluminium plate of 100 × 100 × 3 mm that stands 2 mm beside a strip of
+        # 100 × 3 × 10 mm at its foot, 5 W in the strip: the warm air that rises from the
+        # strip flows up along the plate. Airflow reads 48.2 °C for the plate with 150 000
+        # cells and 49.7 °C with 600 000 (two cells across the gap; 47.3 °C with 60 000).
+        # Conduction gave the plate the air of the room and read 31.8 °C. The strip reads
+        # 150.2 °C here (147.9 °C before: the plate takes less from it); Airflow finds
+        # 150.2 °C with 150 000 cells and 143.4 °C with 600 000, the strip being 3 mm thin
+        strip = ((100, 3, 10), (0, 0, -45), 5.0, "Aluminium")
+
+        def beside(gap, height=100, centre=0):
+            result = solve([strip, ((100, 3, height), (0, 3 + gap, centre), 0.0, "Aluminium")], "thermal")
+            self.assertLess(abs(result["balance_error"]), 0.001)
+            return result["bodies"][0]["mean"], result["bodies"][1]["mean"], \
+                [message for message in result["messages"] if message.startswith("Beside the warm air")]
+
+        warm, passive, note = beside(2)
+        self.assertAlmostEqual(warm, 150.2, delta=3.0)
+        self.assertAlmostEqual(passive, 48.2, delta=3.0)
+        self.assertEqual(len(note), 1)
+        self.assertIn("'B1'", note[0])
+        self.assertIn("from 'B0'", note[0])
+        # further away less of that air reaches the plate, and at 30 mm none: Airflow reads
+        # 32.4 °C at 10 mm (150 000 cells) and 25.2 °C at 30 mm (60 000); 25.3 °C and
+        # 25.2 °C here before
+        warm, passive, note = beside(10)
+        self.assertAlmostEqual(passive, 32.4, delta=2.5)
+        self.assertEqual(len(note), 1)
+        warm, passive, note = beside(30)
+        self.assertAlmostEqual(warm, 146.1, delta=0.5)        # as before
+        self.assertLess(passive, 25.5)
+        self.assertEqual(note, [])
+        # a plate of 60 mm that begins 20 mm above the strip: the air of the room flows in
+        # below it, and less of the warm air reaches it (Airflow with 150 000 and with
+        # 600 000 cells: 40.8 and 40.9 °C, against 48.2 and 49.7 °C for the plate from the
+        # foot; 25.0 °C here before)
+        warm, passive, note = beside(2, 60, 10)
+        self.assertAlmostEqual(passive, 40.8, delta=5.0)
+        self.assertEqual(len(note), 1)
+        # … and in a run over time: after 10 minutes the strip has reached 141 °C and the
+        # plate beside it, which is warmed through the air, 37.5 °C
+        timed = solve([strip, ((100, 3, 100), (0, 5, 0), 0.0, "Aluminium")], "thermal", cell_mm=1.5,
+                      analysis="transient", duration_s=600.0, time_steps=6)
+        self.assertTrue(any(message.startswith("Beside the warm air") for message in timed["messages"]))
+        self.assertAlmostEqual(timed["bodies"][0]["mean"], 140.6, delta=3.0)
+        self.assertAlmostEqual(timed["bodies"][1]["mean"], 37.5, delta=3.0)
+
+    def test_wall_beside_rising_air(self):
+        # a flat aluminium plate of 60 × 60 × 3 mm that gives off 5 W, and an upright one of
+        # 60 × 3 × 80 mm that stands 5 mm beside its edge from 10 mm below it upwards: the
+        # air that rises from the flat plate leans over to that wall. Airflow with 150 000
+        # cells: 103.6 °C and 30.0 °C for the wall; 25.3 °C here with the air of the room
+        flat = ((60, 60, 3), (0, 0, 0), 5.0, "Aluminium")
+        wall = solve([flat, ((60, 3, 80), (0, 36.5, 30), 0.0, "Aluminium")], "thermal")
+        self.assertAlmostEqual(wall["bodies"][0]["mean"], 103.6, delta=3.5)
+        self.assertAlmostEqual(wall["bodies"][1]["mean"], 30.0, delta=2.0)
+        self.assertTrue(any(message.startswith("Beside the warm air") and "'B1'" in message
+                            for message in wall["messages"]))
+        self.assertLess(abs(wall["balance_error"]), 0.001)
+        # an upright plate of 60 mm that begins 10 mm above the flat one stays in the air of
+        # the room, which flows in below it (Airflow with 150 000 cells: 25.7 °C)
+        above = solve([flat, ((60, 3, 60), (0, 36.5, 41.5), 0.0, "Aluminium")], "thermal")
+        self.assertLess(above["bodies"][1]["mean"], 26.5)
+        self.assertAlmostEqual(above["bodies"][0]["mean"], wall["bodies"][0]["mean"], delta=0.5)
 
     def test_narrow_gap_between_plates(self):
         # an aluminium plate of 60 × 60 × 3 mm that gives off 5 W, and an unheated one 5 mm
@@ -1668,9 +1792,14 @@ class Conduction(unittest.TestCase):
         # the air inside 20 K warmer: what comes in below goes out above, at less than the flow
         # without friction, c_d · A · √(2 · g · ΔT / T · H) with 1 / A² = 1 / A₁² + 1 / A₂²
         mean_k = 308.0
-        through, exchanged, flow = sim._vent_flow(np.array([20.0]), np.array([mean_k]), found)
+        through, exchanged, flow, pieces = sim._vent_flow(np.array([20.0]), np.array([mean_k]), found)
         ideal = sim.VENT_DISCHARGE * 48e-6 * np.sqrt(2.0 * sim.GRAVITY * 20.0 / mean_k * 0.009)
         self.assertTrue(0.6 * ideal < flow[0] < ideal)
+        # (piece by piece: in through the low slot, out through the high one)
+        self.assertEqual(pieces.shape, (80 + 60,))
+        self.assertTrue((pieces[found["pieces"][0] == low] < 0.0).all())
+        self.assertAlmostEqual(float(pieces[found["pieces"][0] == high].sum()), flow[0], delta=1e-3 * flow[0])
+        self.assertAlmostEqual(float(pieces.sum()), 0.0, delta=1e-3 * flow[0])
         self.assertAlmostEqual(through[0], sim.AIR_DENSITY * sim.AIR_HEAT_CAPACITY * sim.VENT_THROUGH *
                                flow[0], delta=0.02 * through[0])
         self.assertEqual(exchanged.shape, (2,))                # per opening
@@ -1681,6 +1810,13 @@ class Conduction(unittest.TestCase):
         # more with warmer air, none with air as cold as outside
         self.assertGreater(sim._vent_flow(np.array([40.0]), np.array([mean_k]), found)[2][0], 1.3 * flow[0])
         self.assertEqual(float(sim._vent_flow(np.array([0.0]), np.array([mean_k]), found)[2][0]), 0.0)
+        # the air that comes in meets no part: the opposite wall is 26 cells away, more than
+        # VENT_BLOW_REACH widths of either slot, and holds nothing up
+        cell, side, share, way = found["blown"]
+        self.assertTrue(np.allclose(way, 0.026))
+        self.assertTrue((share == 0.0).all())
+        self.assertLess(float(found["squeeze"].max()), 0.01)
+        self.assertEqual(float(sim._vent_blow(pieces, np.array([20.0]), np.array([mean_k]), found).sum()), 0.0)
         # every cell knows its nearest opening and how far it is: the cells in the slots are
         # at it, the middle of the housing is 13 cells from either wall
         self.assertEqual(float(found["distance"][2, 17, 6]), 0.0)
@@ -1694,8 +1830,8 @@ class Conduction(unittest.TestCase):
         single[30:32, 12:22, 6:18] = -1
         found = sim._vent_openings(enclose(single), 1, 0.001, ndimage)
         self.assertEqual(len(found["space"]), 1)
-        through, exchanged, flow = sim._vent_flow(np.array([20.0]), np.array([mean_k]),
-                                                  dict(found, friction=np.zeros(1)))
+        through, exchanged, flow, _pieces = sim._vent_flow(np.array([20.0]), np.array([mean_k]),
+                                                           dict(found, friction=np.zeros(1)))
         ideal = sim.VENT_DISCHARGE / 3.0 * 0.01 * np.sqrt(sim.GRAVITY * 20.0 / mean_k * 0.012 ** 3)
         self.assertAlmostEqual(flow[0], ideal, delta=0.05 * ideal)
         self.assertLess(through[0], 0.02 * exchanged[0])
@@ -1705,7 +1841,7 @@ class Conduction(unittest.TestCase):
         single = housing_grid()
         single[30:32, 12:22, 4:8] = -1
         found = sim._vent_openings(enclose(single), 1, 0.001, ndimage)
-        through, exchanged, flow = sim._vent_flow(np.array([20.0]), np.array([mean_k]), found)
+        through, exchanged, flow, _pieces = sim._vent_flow(np.array([20.0]), np.array([mean_k]), found)
         self.assertLess(exchanged[0], 0.1 * full * flow[0])
         # a hole in the lid: an opening that looks up, at one height
         hole = housing_grid()
@@ -1715,6 +1851,48 @@ class Conduction(unittest.TestCase):
                          (2, 0.022, 0.022))
         self.assertAlmostEqual(float(found["area"][0]), 100e-6)
         self.assertEqual(float(sim._vent_flow(np.array([20.0]), np.array([mean_k]), found)[2][0]), 0.0)
+        # a hole of 6 × 6 cells in the floor with a plate 3 cells above it, and the slot high in
+        # the +X wall: the air that comes in through the hole blows against the lower face of
+        # the plate, 1 - 3 / (VENT_BLOW_REACH · 6) of it. The plate leaves it the way out
+        # sideways, 24 × 3 cells for a hole of 36: (36 / 72)² on top of the loss of the hole
+        def below_a_plate(gap):
+            grid = housing_grid()
+            grid[14:20, 14:20, 2:4] = -1
+            grid[30:32, 12:22, 13:19] = -1
+            grid[10:24, 10:24, 4 + gap] = 2
+            return sim._vent_openings(enclose(grid), 1, 0.001, ndimage)
+
+        found = below_a_plate(3)
+        hole = int(found["axis"].argmax())
+        mine = found["pieces"][0] == hole
+        cell, side, share, way = found["blown"]
+        self.assertEqual(int(mine.sum()), 36)
+        self.assertTrue((cell[mine][:, 2] == 7).all() and (side[mine] == 4).all())
+        self.assertTrue(np.allclose(way[mine], 0.003))
+        self.assertTrue(np.allclose(share[mine], 1.0 - 3.0 / (sim.VENT_BLOW_REACH * 6.0)))
+        self.assertTrue((share[~mine] == 0.0).all())
+        self.assertTrue(np.allclose(found["squeeze"][hole], 0.25))
+        rise, mean = np.array([20.0]), np.array([mean_k])
+        through, exchanged, flow, pieces = sim._vent_flow(rise, mean, found)
+        open_flow = sim._vent_flow(rise, mean, dict(found, squeeze=np.zeros(2)))[2][0]
+        self.assertTrue(0.9 * open_flow < flow[0] < 0.99 * open_flow)
+        # what the faces give to the stream: nothing where the air leaves, and less than the
+        # stream carries; more with a faster stream, nothing without one
+        blow = sim._vent_blow(pieces, rise, mean, found)
+        carries = sim.AIR_DENSITY * sim.AIR_HEAT_CAPACITY * -pieces[mine].sum()
+        self.assertTrue((blow[~mine] == 0.0).all())
+        self.assertTrue(0.1 * carries < blow[mine].sum() < 0.3 * carries)
+        self.assertGreater(float(sim._vent_blow(2.0 * pieces, rise, mean, found).sum()), 1.5 * blow.sum())
+        self.assertEqual(float(sim._vent_blow(0.0 * pieces, rise, mean, found).sum()), 0.0)
+        # the nearer the plate, the more of the stream arrives and the less passes; nothing
+        # arrives 13 cells behind a hole of 6
+        nearer = below_a_plate(2)
+        self.assertTrue(np.allclose(nearer["blown"][2][mine], 1.0 - 2.0 / (sim.VENT_BLOW_REACH * 6.0)))
+        self.assertTrue(np.allclose(nearer["squeeze"][hole], 0.5625))
+        self.assertLess(float(sim._vent_flow(rise, mean, nearer)[2][0]), flow[0])
+        far = below_a_plate(13)
+        self.assertTrue((far["blown"][2][mine] == 0.0).all())
+        self.assertEqual(float(sim._vent_blow(sim._vent_flow(rise, mean, far)[3], rise, mean, far).sum()), 0.0)
 
     def test_faces_of_narrow_gaps(self):
         # two plates of 6 × 6 cells, 3 cells of air between them, and a third part far above
@@ -1792,13 +1970,15 @@ class Conduction(unittest.TestCase):
             direction.append(np.full(int(exposed.sum()), d))
         cells, direction = np.concatenate(cells), np.concatenate(direction)
         body = owner[tuple(cells.T)]
-        faces, share, source = sim._rising_air(owner, 3, [0, 1, 2], tuple(cells.T), direction, 0.005)
+        faces, share, source, beside = sim._rising_air(owner, 3, [0, 1, 2], tuple(cells.T), direction, 0.005)
         warm = np.zeros(len(body))
         warm[faces] = share
-        # nothing reaches the plate itself; the air comes from its top cells
+        # nothing reaches the plate itself; the air comes from its top cells, and both parts
+        # stand in it, not beside it
         self.assertFalse((body[faces] == 0).any())
         self.assertTrue((owner[source] == 0).all())
         self.assertTrue((source[2] == 1).all())
+        self.assertFalse(beside.any())
         # the part in the middle: below and at its sides the air has 0.6 / √(1 + z / 85 mm) of
         # the rise of the plate (z = 20 mm below it), on top a fifth of that at most
         under = (body == 1) & (direction == 4)
@@ -1818,8 +1998,87 @@ class Conduction(unittest.TestCase):
         owner[12:16, 6:10, 6:8] = -1
         owner[16:20, 6:10, 6:8] = 2
         I, J, K = np.nonzero(owner == 2)
-        faces, share, source = sim._rising_air(owner, 3, [0, 1, 2], (I, J, K), np.full(len(I), 4), 0.005)
+        faces = sim._rising_air(owner, 3, [0, 1, 2], (I, J, K), np.full(len(I), 4), 0.005)[0]
         self.assertEqual(len(faces), 0)
+
+    def test_faces_beside_rising_air(self):
+        # a bar of 3 × 12 × 3 cells of 2 mm (body 0) and upright walls of one cell along it:
+        # body 1 two cells beside it, from its foot to 30 cells above it; body 2 on its
+        # other side, as far away, but only from 6 cells above its top; body 3 behind body 1
+        def faces_of(owner):
+            I, J, K = np.nonzero(owner >= 0)
+            cells, direction = [], []
+            for d, (axis, side) in enumerate(((0, -1), (0, 1), (1, -1), (1, 1), (2, -1), (2, 1))):
+                beside = np.stack([I, J, K], axis=1)
+                beside[:, axis] += side
+                exposed = owner[tuple(beside.T)] == -1
+                cells.append(np.stack([I, J, K], axis=1)[exposed])
+                direction.append(np.full(int(exposed.sum()), d))
+            return np.concatenate(cells), np.concatenate(direction)
+
+        def shares(owner, groups):
+            cells, direction = faces_of(owner)
+            faces, share, source, beside = sim._rising_air(
+                owner, 4, list(groups), tuple(cells.T), direction, 0.002)
+            warm = np.zeros(len(direction))
+            warm[faces] = share
+            self.assertTrue(beside.all())
+            self.assertTrue((owner[source] == 0).all())
+            self.assertTrue((source[2] == 3).all())          # from the top cells of the bar
+            return cells, direction, owner[tuple(cells.T)], warm
+
+        owner = np.full((30, 16, 36), -1)
+        owner[12:15, 2:14, 1:4] = 0
+        owner[17, 4:12, 1:34] = 1
+        owner[9, 4:12, 10:34] = 2
+        owner[20, 4:12, 1:34] = 3
+        cells, direction, body, warm = shares(owner, (0, 1, 2, 3))
+        # body 1: only its faces that look at the bar, above the top of the bar. The rising
+        # air begins 2 cells (4 mm) from them in the first 2 layers and, drawn together to
+        # the middle column of the bar, 3 cells (6 mm) from them above; it is 6 + 6 mm wide
+        # beside the bar and 0.2 of the height more. The middle of the bar lies 4 mm inside
+        # its outline, so its air thins out above 4 · 8 mm, and beside a part by the root of
+        # that
+        looking = (body == 1) & (direction == 0)
+        self.assertTrue((warm[(body == 1) & ~looking] == 0).all())
+        self.assertTrue((warm[looking & (cells[:, 2] < 4)] == 0).all())
+        self.assertTrue((warm[looking & (cells[:, 2] >= 4)] > 0).all())
+        for layer, apart in ((4, 0.004), (5, 0.004), (6, 0.006), (30, 0.006)):
+            height = (layer - 3.5) * 0.002
+            expected = 0.6 / math.sqrt(1.0 + height / 0.085) * min(1.0, 0.032 / height) ** 0.5 * \
+                (1.0 - apart / (0.012 + 0.2 * height))
+            self.assertTrue(np.allclose(warm[looking & (cells[:, 2] == layer)], expected), layer)
+        # body 2 begins 12 mm above the bar: the air of the room comes in below it, the rising
+        # air does not lean over to it and is 6 mm wide plus 0.2 of the height
+        looking = (body == 2) & (direction == 1)
+        self.assertTrue((warm[(body == 2) & ~looking] == 0).all())
+        height = 6.5 * 0.002
+        expected = 0.6 / math.sqrt(1.0 + height / 0.085) * (1.0 - 0.006 / (0.006 + 0.2 * height))
+        self.assertTrue(np.allclose(warm[looking & (cells[:, 2] == 10)], expected))
+        self.assertLess(expected, warm[(body == 1) & (direction == 0) & (cells[:, 2] == 10)].max())
+        # body 3 stands behind body 1 and does not see the rising air; nothing reaches the bar
+        self.assertTrue((warm[(body == 3) | (body == 0)] == 0).all())
+        # further away less arrives: a wall 8 cells from the bar (18 mm from its middle) is
+        # reached where the air is wider than that, from 30 mm above the bar, and one 20 cells
+        # away not within these 60 mm
+        totals = [warm[(body == 1) & (direction == 0)].sum()]
+        for cells_apart in (5, 8, 20):
+            owner = np.full((40, 16, 36), -1)
+            owner[12:15, 2:14, 1:4] = 0
+            owner[15 + cells_apart, 4:12, 1:34] = 1
+            cells, direction, body, warm = shares(owner, (0, 1))
+            totals.append(warm.sum())
+            if cells_apart == 8:
+                self.assertTrue((warm[cells[:, 2] < 19] == 0).all())
+                self.assertTrue((warm[(body == 1) & (direction == 0) & (cells[:, 2] >= 24)] > 0).all())
+        self.assertTrue(all(far < 0.7 * near for near, far in zip(totals[:-1], totals[1:-1])))
+        self.assertEqual(totals[-1], 0.0)
+        # parts that touch are one group: the air around them is in their own correlations
+        owner = np.full((30, 16, 36), -1)
+        owner[12:15, 2:14, 1:4] = 0
+        owner[15, 4:12, 1:34] = 1
+        cells, direction = faces_of(owner)
+        self.assertEqual(len(sim._rising_air(owner, 4, [0, 0], tuple(cells.T), direction, 0.002)[0]), 0)
 
     def test_air_below_an_opening(self):
         # a box of 20 × 20 × 14 cells with enclosed air (owner 1) and a hole of 6 × 6 cells in
@@ -2887,6 +3146,8 @@ EXPECTED = {            # °C of the hottest body (packages: of the junction)
     "fem_housing_hole": 121.1,
     "fem_housing_slots": 118.8,             # slots of 10 × 60 mm low and high in opposite walls
     "fem_housing_side": 120.8,              # one opening of 20 × 60 mm in a wall
+    "fem_housing_floor_hole": 111.8,        # a hole of 20 mm in the floor below the chip and a slot high in a
+    #                                         wall (117.0 before the air that comes in blew against the board)
     "fem_housing_hood": 118.8,              # without its floor
     "fem_tube": 79.4,                       # a square tube that lies
     "fem_cup": 85.0,                        # an aluminium cup open at the top

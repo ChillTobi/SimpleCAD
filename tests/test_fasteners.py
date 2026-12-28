@@ -3,6 +3,7 @@ following their part into an assembly, and bolts made from screws in a Structura
 
 Run from the repository folder:   python -m unittest tests.test_fasteners
 """
+import itertools
 import math
 import os
 import sys
@@ -28,13 +29,23 @@ import simplecad_simulation as sim  # noqa: E402
 import simplecad_structural as structural  # noqa: E402
 
 
-def block(name, size, z0, hole_d, hole_from=None, material="Aluminium"):
+def block(name, size, z0, hole_d, hole_from=None, material="Aluminium", chamfer=0.0, sink=None, bore=None):
     """A block (x, y, z) standing on z0 with a hole along Z through its centre (from
-    `hole_from` upwards: a blind hole), as a project object with face records."""
+    `hole_from` upwards: a blind hole), as a project object with face records. `chamfer`: of both
+    ends of the hole, `sink`: diameter of a 90° countersink at the top, `bore`: (diameter, height
+    of the floor) of a counterbore there."""
     body = manifold3d.Manifold.cube(list(size)).translate([-size[0] / 2, -size[1] / 2, z0])
     low = z0 - 1 if hole_from is None else hole_from
     body = body - manifold3d.Manifold.cylinder(z0 + size[2] + 1 - low, hole_d / 2, hole_d / 2, 48) \
         .translate([0, 0, low])
+    top, r, cone = z0 + size[2], hole_d / 2, manifold3d.Manifold.cylinder
+    up = chamfer if sink is None else sink / 2 - r
+    if up:
+        body = body - cone(up + 1e-4, r, r + up, 48).translate([0, 0, top - up])
+    if chamfer and hole_from is None:
+        body = body - cone(chamfer + 1e-4, r + chamfer, r, 48).translate([0, 0, z0 - 1e-4])
+    if bore:
+        body = body - cone(top + 1 - bore[1], bore[0] / 2, bore[0] / 2, 48).translate([0, 0, bore[1]])
     mesh = body.to_mesh()
     V = np.asarray(mesh.vert_properties, float)[:, :3].tolist()
     T = [tuple(int(i) for i in t) for t in np.asarray(mesh.tri_verts)]
@@ -173,6 +184,79 @@ class Placement(unittest.TestCase):
         np.testing.assert_allclose(plan["parts"][3][2], [0, 0, -1], atol=1e-12)
         self.assertEqual(plan["joint"]["thread"], "nut")
         self.assertAlmostEqual(plan["joint"]["clamped"], 20.0)
+
+    def heights(self, objects, host, kind="cap", washer=False, size=6.0):
+        """of the parts of a joint with a nut, its head up, and the clamped thickness"""
+        fit = cad.fastener_fit(cad.fastener_hole(host, hole_face(host, 3.3), objects), objects, np.array([0, 0, 1.0]))
+        fit = fit if fit["axis"][2] > 0 else fit["flipped"]
+        plan = cad.fastener_plan({"kind": kind, "size": size}, fit, washer=washer, nut=True)
+        return [round(float(origin[2]), 2) for _p, origin, _a in plan["parts"]], round(plan["joint"]["clamped"], 2)
+
+    def test_chamfered_hole(self):
+        """head and nut lie on the surface, not at the bottom of the chamfers"""
+        for chamfer in (0.0, 0.3, 0.5, 1.0, 1.5):
+            for kind in ("cap", "hex", "countersunk"):
+                with self.subTest(chamfer=chamfer, kind=kind):
+                    plate = block("Plate", (60, 40, 10), 0, 6.6, chamfer=chamfer)
+                    self.assertEqual(self.heights([plate], plate, kind), ([10.0, 0.0], 10.0))
+            plate = block("Plate", (60, 40, 10), 0, 6.6, chamfer=chamfer)
+            self.assertEqual(self.heights([plate], plate, washer=True), ([11.6, 10.0, 0.0, -1.6], 10.0))
+
+    def test_countersunk_hole(self):
+        """the head lies flush, or lower when the countersink is wider than the head"""
+        for sink, seat in ((12.0, 10.0), (13.44, 10.0), (16.0, 8.72)):
+            with self.subTest(sink=sink):
+                plate = block("Plate", (60, 40, 10), 0, 6.6, sink=sink)
+                (head, nut), clamped = self.heights([plate], plate, "countersunk")
+                self.assertAlmostEqual(head, seat, delta=0.03)
+                self.assertAlmostEqual(clamped, seat, delta=0.03)
+                self.assertEqual(nut, 0.0)
+
+    def test_stack_in_any_order(self):
+        """plates count from the hole outwards, however they were made and with chamfers between them"""
+        for chamfer in (0.0, 0.5, 1.0, 1.5):
+            plates = [block(name, (60, 40, high - low), low, 6.6, chamfer=chamfer)
+                      for name, low, high in (("A", 0, 10), ("B", 10, 16), ("C", 16, 20), ("D", 20, 25))]
+            for objects in itertools.permutations(plates):
+                for host in plates:
+                    with self.subTest(chamfer=chamfer, order="".join(o["name"] for o in objects), host=host["name"]):
+                        self.assertEqual(self.heights(list(objects), host), ([25.0, 0.0], 25.0))
+
+    def test_gap_ends_the_stack(self):
+        plates = [block("A", (60, 40, 10), 0, 6.6), block("B", (60, 40, 5), 12, 6.6)]
+        self.assertEqual(self.heights(plates, plates[0]), ([10.0, 0.0], 10.0))
+
+    def test_counterbore(self):
+        """the head goes in when it fits, in the clicked part and in one on top of it"""
+        own = block("Plate", (60, 40, 10), 0, 6.6, bore=(11, 4))
+        self.assertEqual(self.heights([own], own), ([4.0, 0.0], 4.0))
+        base, top = block("Base", (60, 40, 10), 0, 6.6), block("Top", (60, 40, 10), 10, 6.6, bore=(11, 14))
+        self.assertEqual(self.heights([base, top], base), ([14.0, 0.0], 14.0))
+        narrow = block("Plate", (60, 40, 10), 0, 6.6, bore=(9, 4))
+        self.assertEqual(self.heights([narrow], narrow), ([10.0, 0.0], 10.0))
+
+    def test_washer_wider_than_the_counterbore(self):
+        """stays on the surface"""
+        base, top = block("Base", (60, 40, 10), 0, 6.6), block("Top", (60, 40, 10), 10, 6.6, bore=(11, 14))
+        self.assertEqual(self.heights([base, top], base, washer=True), ([21.6, 20.0, 0.0, -1.6], 20.0))
+
+    def test_insert_in_its_own_hole(self):
+        """a lid on top does not lift it"""
+        base, lid = block("Base", (60, 40, 10), 0, 4.0), block("Lid", (60, 40, 3), 10, 4.0)
+        fit = cad.fastener_fit(cad.fastener_hole(base, hole_face(base, 2.0), [base, lid]), [base, lid])
+        (part, origin, _axis), = cad.fastener_plan({"kind": "insert", "size": 3}, fit)["parts"]
+        self.assertEqual((part["kind"], round(float(origin[2]), 3)), ("insert", 10.0))
+
+    def test_wall_beside_the_hole(self):
+        """it does not lift the head"""
+        plate = block("Plate", (60, 40, 10), 0, 6.6, chamfer=0.5)
+        V, T = plate["solid"]
+        body = manifold3d.Manifold(manifold3d.Mesh(np.asarray(V, np.float32), np.asarray(T, np.uint32)))
+        mesh = (body + manifold3d.Manifold.cube([10, 40, 40]).translate([4.5, -20, 0])).to_mesh()
+        V = np.asarray(mesh.vert_properties, float)[:, :3].tolist()
+        T = [tuple(int(i) for i in t) for t in np.asarray(mesh.tri_verts)]
+        plate.update(solid=(V, T), triangles=T, mesh_vertices=V, faces=sim.segment_faces(V, T))
+        self.assertEqual(self.heights([plate], plate), ([10.0, 0.0], 10.0))
 
     def test_placement_frame(self):
         position, rotation = cad.fastener_placement([1.0, 2.0, 3.0], [1.0, 0.0, 0.0])

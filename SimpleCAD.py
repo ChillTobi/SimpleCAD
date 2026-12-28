@@ -24226,6 +24226,44 @@ def joint_material(name):
     return "Stainless steel" if "stainless" in lower else "Aluminium"
 
 
+_MESH_ARRAYS = {}        # meshes as arrays while a fastener is placed (dropped when its panel closes)
+
+
+def mesh_arrays(entry):
+    """(vertices N×3, triangles M×3) of a solid as arrays. Those of the last solids are kept: a
+    preview asks for them at every change of a value."""
+    V, T = entry["solid"][:2]
+    kept = _MESH_ARRAYS.get(id(V))
+    if kept is None or kept[0] is not V or kept[1] is not T:
+        if len(_MESH_ARRAYS) >= 200:
+            _MESH_ARRAYS.clear()
+        kept = V, T, np.array(V, float).reshape(-1, 3), np.array(T, int).reshape(-1, 3), {}
+        if isinstance(V, list):                              # (an array may be changed in place)
+            _MESH_ARRAYS[id(V)] = kept
+    return kept[2], kept[3]
+
+
+def mesh_near_axis(entry, point, axis, radius):
+    """The triangles (M×3×3) of a solid that come near an axis (at least all within `radius`)."""
+    V, T = mesh_arrays(entry)
+    foot = point - float(point @ axis) * axis
+    line = axis if float(axis[int(np.argmax(np.abs(axis)))]) > 0.0 else -axis
+    key = (*np.round(foot, 6), *np.round(line, 9), radius)
+    kept = _MESH_ARRAYS.get(id(entry["solid"][0]))
+    near = {} if kept is None else kept[4]
+    if key not in near:
+        u = _unit(np.cross(line, np.eye(3)[int(np.argmin(np.abs(line)))]))
+        flat = (V - foot) @ np.column_stack((u, np.cross(line, u)))
+        side = (flat[:, 0] > radius, flat[:, 0] < -radius, flat[:, 1] > radius, flat[:, 1] < -radius)
+        away = np.zeros(len(T), bool)
+        for beyond in side:                                  # (all three corners on the far side of one edge)
+            away |= beyond[T[:, 0]] & beyond[T[:, 1]] & beyond[T[:, 2]]
+        if len(near) >= 20:
+            near.clear()
+        near[key] = V[T[~away]]
+    return near[key]
+
+
 def hole_along_axis(vertices, point, axis, radius):
     """(low, high) extent along the axis (from `point`) of the mesh vertices inside the hole's
     cylinder, or None: the two ends of a bore, measured from its mesh."""
@@ -24248,8 +24286,7 @@ def fastener_hole(entry, face_index, objects):
     feats = [o for o in objects if o.get("type") == "feature" and o.get("parent") is entry
              and (o.get("feat") or {}).get("type") == "thread" and o["feat"].get("kind") == "internal"
              and o.get("visible", True)]
-    V = np.asarray(entry["solid"][0], float)
-    T = np.asarray(entry["solid"][1], int).reshape(-1, 3)
+    V, T = mesh_arrays(entry)
     face = entry["faces"][face_index]
     tri_ids = np.asarray(list(face.get("tris", ())), int)
     if not len(tri_ids):
@@ -24296,27 +24333,44 @@ def fastener_hole(entry, face_index, objects):
     return hole
 
 
-def fastener_stack(hole, objects, outward, reach=None, counted=None):
-    """Thickness of the other solids stacked on a hole's open end: how far their bores reach
-    along the axis beyond the end the screw enters from (0 without clamped parts), with the
-    material of the first of them. Hidden solids are left out, or those not in `counted` (ids)."""
+def fastener_stack(hole, objects, outward, reach=None, counted=None, older=False):
+    """Thickness of the other solids stacked on a hole's open end, taken from the hole outwards: how
+    far their bores reach along the axis beyond the end the screw enters from (0 without clamped
+    parts), with the material of the first of them. Hidden solids are left out, or those not in
+    `counted` (ids). `older`: as versions before did, to find the joints they made: in the order
+    the solids were made, and with their chamfers."""
     axis = hole["axis"] * outward
     start = hole["point"] + hole["axis"] * (hole["high"] if outward > 0 else hole["low"])
     reach = reach or 12.0 * 2.0 * hole["radius"]
-    top, material = 0.0, None
+    def around(entry):
+        """heights above the hole's end and distances from its axis of the vertices near it"""
+        rel = mesh_arrays(entry)[0] - start
+        t = rel @ axis
+        rho = np.linalg.norm(rel - np.outer(t, axis), axis=1)
+        near = (rho <= 1.6 * hole["radius"] + 0.3) & (t > -0.05) & (t < reach)
+        return t[near], rho[near]
+    found = []
     for other in objects:
         if other is hole["entry"] or not _assembly_is_solid(other) or other.get("fastener") or \
                 not (other.get("visible", True) if counted is None else id(other) in counted):
             continue
-        V = np.asarray(other["solid"][0], float).reshape(-1, 3)
-        rel = V - start
-        t = rel @ axis
-        rho = np.linalg.norm(rel - np.outer(t, axis), axis=1)
-        near = (rho <= 1.6 * hole["radius"] + 0.3) & (t > -0.05) & (t < reach)
-        if int(near.sum()) >= 6 and float(t[near].min()) < top + 0.6:
-            if material is None:
-                material = other.get("material")
-            top = max(top, float(t[near].max()))
+        t, rho = around(other)
+        if len(t) >= 6:
+            bore = rho <= 1.03 * float(rho.min()) + 0.05     # (the head may go into a counterbore)
+            found.append((float(t.min()), float(t[bore].max()), float(t.max()), other.get("material")))
+    top, material = 0.0, None
+    if older:
+        for low, _high, outer, own in found:
+            if low < top + 0.6:
+                material = own if material is None else material
+                top = max(top, outer)
+        return top, material
+    own, _rho = around(hole["entry"])                        # the surface around the hole: above its chamfer
+    surface = float(max((t for t in own if t < hole["radius"] + 0.5), default=0.0))
+    for low, high, outer, own in sorted(found, key=lambda item: item[:3]):
+        if low < max(top, surface) + 0.6 and outer > 0.05:
+            material = own if material is None else material
+            top, surface = max(top, high), max(surface, outer)
     return top, material
 
 
@@ -35831,17 +35885,18 @@ class MagnetPanel(ElementPanel):
                 "Motion: Spring ▾ → Electromagnet; Thermal: Heat from the coils")
 
 
-def fastener_fit(hole, objects, view_dir=None, counted=None):
+def fastener_fit(hole, objects, view_dir=None, counted=None, older=False):
     """How a fastener goes into a hole: {"threaded", "size", "pitch" (None when no standard
     screw fits), "through", "outward" (+1 / −1 along the hole axis: the side the head is on),
     "start" (centre of the hole's end on that side), "axis" (pointing out of the hole),
     "depth", "clamped", "clamped_material", "behind" (parts stacked on the far side),
-    "host", "host_material", "diameter"}."""
+    "host", "host_material", "diameter", "solids" and "rests" (see fastener_seat)}. `older`: as versions before placed it, at the bottom of
+    the hole's chamfers."""
     feat = hole["thread"]
     low_open, high_open = hole["open"]
     through = low_open and high_open
-    stacks = {+1: fastener_stack(hole, objects, +1, counted=counted) if high_open else (0.0, None),
-              -1: fastener_stack(hole, objects, -1, counted=counted) if low_open else (0.0, None)}
+    stacks = {+1: fastener_stack(hole, objects, +1, counted=counted, older=older) if high_open else (0.0, None),
+              -1: fastener_stack(hole, objects, -1, counted=counted, older=older) if low_open else (0.0, None)}
     if not through:
         outward = 1 if high_open or not low_open else -1
     elif stacks[1][0] > 1e-6 or stacks[-1][0] > 1e-6:
@@ -35865,6 +35920,8 @@ def fastener_fit(hole, objects, view_dir=None, counted=None):
         if fitting and diameter <= 1.35 * max(fitting) + 0.5:
             size = max(fitting)
             pitch = fastener_coarse_pitch(size)
+    solids = [(o, True) for o in objects if _assembly_is_solid(o) and not o.get("fastener") and
+              (o is hole["entry"] or (o.get("visible", True) if counted is None else id(o) in counted))]
     def fit(side):
         return {"threaded": feat is not None, "size": size, "pitch": pitch, "through": through,
                 "outward": side, "axis": hole["axis"] * side,
@@ -35872,7 +35929,7 @@ def fastener_fit(hole, objects, view_dir=None, counted=None):
                 "depth": hole["high"] - hole["low"], "clamped": stacks[side][0],
                 "clamped_material": stacks[side][1], "behind": stacks[-side][0],
                 "host": hole["entry"]["name"], "host_material": hole["entry"].get("material"),
-                "diameter": diameter}
+                "diameter": diameter, "solids": [] if older else solids, "rests": {}}
     result = fit(outward)
     result["flipped"] = fit(-outward) if through else None
     return result
@@ -35894,20 +35951,19 @@ def fastener_fit_apart(fit, up, under, material=None):
         return fit
     for x in ends:
         x["behind" if x is end else "clamped"] += distance
+        x["rests"] = {}
         if x is not end and x["clamped_material"] is None:
             x["clamped_material"] = material
     return dict(ends[0], flipped=ends[1])
 
 
-def _spans_along(V, T, base, up, u, v, points):
+def _spans_along(entry, base, up, u, v, points):
     """Where the lines through `points` (N×2, along u and v from `base`) in the direction `up` run
-    inside a closed mesh: per line [(from, to)], heights above `base`."""
-    rel = np.asarray(V, float).reshape(-1, 3) - base
-    flat, height = np.column_stack((rel @ u, rel @ v)), rel @ up
-    T = np.asarray(T, int).reshape(-1, 3)
-    corners = flat[T]
+    inside a solid: per line [(from, to)], heights above `base`."""
+    rel = mesh_near_axis(entry, base, up, max(25.0, 1.01 * float(np.abs(points).max()))) - base
+    corners, heights = np.stack((rel @ u, rel @ v), axis=-1), rel @ up
     near = np.all(corners.min(1) <= points.max(0), axis=1) & np.all(corners.max(1) >= points.min(0), axis=1)
-    corners, heights = corners[near], height[T[near]]
+    corners, heights = corners[near], heights[near]
     e1, e2 = corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]
     area = e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0]
     solid = np.abs(area) > 1e-12
@@ -35924,13 +35980,13 @@ def _spans_along(V, T, base, up, u, v, points):
     return lines
 
 
-def fastener_nut_rests(solids, under, up, radii, reach, end=None):
+def fastener_nut_rests(solids, under, up, radii, reach, end=None, around=3):
     """Where a nut (or its washer) that stood at the point `under` comes to rest on the `solids`
     [(solid entry, shown)]: there, if a part still has its face there; at the end of what was put in
     front of it; else at the point `end` of the parts stacked on the hole when that is further out
     now (a tube that became higher), else at the next face towards the head, less than `reach` away.
-    `radii`: of the hole, of the circle the nut bears on and of its outer edge. A hidden solid counts, unless it is
-    in the same place as one that is shown (an older version of it). Gives (the point, the solid it
+    `radii`: of the hole, of the circle the nut bears on and of its outer edge; `around`: in how many
+    of 12 directions a face has to be there. A hidden solid counts, unless it is in the same place as one that is shown (an older version of it). Gives (the point, the solid it
     rests on), or (None, None) when there is no face."""
     up = np.asarray(up, float)
     u = _unit(np.cross(up, np.eye(3)[int(np.argmin(np.abs(up)))]))
@@ -35952,7 +36008,7 @@ def fastener_nut_rests(solids, under, up, radii, reach, end=None):
         return result
     lines, single, owners = [[] for _ in angles], [[] for _ in points], []
     for entry, shown in sorted(solids, key=lambda item: not item[1]):
-        spans = _spans_along(*entry["solid"][:2], under, up, u, v, points)
+        spans = _spans_along(entry, under, up, u, v, points)
         own = [merged(span for circle in range(len(circles)) for span in spans[12 * circle + index])
                for index in range(12)]
         if not shown and sum(any(min(b, d) - max(a, c) > 0.3 for a, b in mine for c, d in line)
@@ -35970,7 +36026,7 @@ def fastener_nut_rests(solids, under, up, radii, reach, end=None):
         return sum(any(low < height < high for low, high in line) for line in of)
 
     def is_face(height):
-        return material(height + 0.04) >= 3 and material(height - 0.04) < 3
+        return material(height + 0.04) >= around and material(height - 0.04) < around
 
     def on_edge(height):
         """a countersink wider than that circle holds the nut at its outer edge"""
@@ -35997,7 +36053,7 @@ def fastener_nut_rests(solids, under, up, radii, reach, end=None):
         if not faces or low > faces[-1] + 0.04:
             faces.append(low)
     faces = [height for height in faces if is_face(height)]
-    if material(-0.04) >= 3:                                 # something is in front of it
+    if material(-0.04) >= around:                                 # something is in front of it
         for height in reversed([height for height in faces if height < 0.0]):
             if sum(any(height - 0.6 < high < height - 0.01 for _low, high in line) for line in lines) < 3:
                 return result(height)
@@ -36034,6 +36090,40 @@ def mesh_movement(sample):
     return R, b - R @ a
 
 
+def fastener_bearing(data, part):
+    """(radius on which it bears all round, radius of its outer edge) of the face of a "head", "nut"
+    or "washer" of a fastener with this fastener_data."""
+    if part == "washer":
+        return 0.485 * data["washer"][1], 0.5 * data["washer"][1]
+    if part == "nut":
+        return 0.48 * data["nut"][0], 0.57 * data["nut"][0]
+    if data["kind"] == "hex":
+        return 0.48 * data["s"], 0.57 * data["s"]
+    return 0.485 * data["dk"], 0.5 * data["dk"]
+
+
+def fastener_seat(fit, bearing, far=False):
+    """How far from the hole's end (along "axis"; `far`: from its other end, the other way) a face
+    with this fastener_bearing rests on the parts there: on their surface, not at the bottom of a
+    chamfer or countersink; in a counterbore when it fits in."""
+    along = fit["behind"] if far else fit["clamped"]
+    key = far, round(along, 6), bearing
+    if key not in fit["rests"]:
+        out = -fit["axis"] if far else fit["axis"]
+        base = fit["start"] - fit["axis"] * fit["depth"] if far else fit["start"]
+        point = None
+        if fit["solids"] and 0.5 * fit["diameter"] < bearing[1]:
+            point, _solid = fastener_nut_rests(fit["solids"], base + out * along, -out,
+                                               (0.5 * fit["diameter"], *bearing), 0.0, around=8)
+        fit["rests"][key] = along if point is None else max(0.0, float((point - base) @ out))
+    return fit["rests"][key]
+
+
+def fastener_far_end(fit, bearing):
+    """The point where a nut (or its washer) with this fastener_bearing rests on the far side."""
+    return fit["start"] - fit["axis"] * (fit["depth"] + fastener_seat(fit, bearing, True))
+
+
 def fastener_plan(parameters, fit, washer=False, nut=False):
     """Where the parts of a screw joint go for a hole: {"length" (suggested), "longest" (None or
     what the hole allows), "parts": [(parameters, origin, axis)], "joint" (settings for the
@@ -36055,30 +36145,33 @@ def fastener_plan(parameters, fit, washer=False, nut=False):
             if fit["depth"] < data["insert_length"] - 1e-6:
                 notes.append(f"The hole is only {fit['depth']:.2f} mm deep; the insert is "
                              f"{data['insert_length']:g} mm long.")
+        seat = 0.0 if kind == "insert" else fastener_seat(fit, fastener_bearing(data, kind))
         return {"length": p["length"], "longest": None, "notes": notes, "joint": None,
-                "parts": [(p, start + axis * fit["clamped"], axis)]}
+                "parts": [(p, start + axis * seat, axis)]}
     if washer and kind == "countersunk":
         notes.append("A countersunk head takes no washer.")
         washer = False
     washer_h = data["washer"][2] if washer else 0.0
     nut = bool(nut and fit["through"] and not fit["threaded"])
     host_material = joint_material(fit["host_material"])
+    clamped = fastener_seat(fit, fastener_bearing(data, "washer" if washer else "head"))
+    behind = fastener_seat(fit, fastener_bearing(data, "washer" if washer else "nut"), True) if nut else 0.0
     if nut:
-        grip = fit["clamped"] + fit["depth"] + fit["behind"] + (2.0 * washer_h if washer else 0.0)
+        grip = clamped + fit["depth"] + behind + (2.0 * washer_h if washer else 0.0)
         needed, longest = grip + data["nut"][1] + 2.0 * P, None
     else:
-        grip = fit["clamped"] + washer_h
+        grip = clamped + washer_h
         needed = grip + min(fastener_engagement(host_material) * d, fit["depth"])
         longest = grip + fit["depth"] - (0.0 if fit["through"] else 0.5 * P)
     head = data["k"] if kind == "countersunk" else 0.0       # a countersunk head lies in the part
     length = fastener_standard_length(needed + head, None if longest is None else longest + head)
-    seat = start + axis * (fit["clamped"] + washer_h)
+    seat = start + axis * (clamped + washer_h)
     parts.append((dict(p), seat, axis))
     wp = dict(p, kind="washer")
     if washer:
-        parts.append((wp, start + axis * fit["clamped"], axis))
+        parts.append((wp, start + axis * clamped, axis))
     if nut:
-        far = start - axis * (fit["depth"] + fit["behind"])
+        far = start - axis * (fit["depth"] + behind)
         if washer:
             parts.append((wp, far, -axis))
         parts.append((dict(p, kind="nut"), far - axis * washer_h, -axis))
@@ -36093,6 +36186,8 @@ def fastener_plan(parameters, fit, washer=False, nut=False):
         notes.append(f"The hole is made for {wanted}.")
     if longest is not None and p["length"] - head > longest + 1e-6:
         notes.append(f"The screw is too long for the hole: at most {longest + head:.1f} mm.")
+    if nut and p["length"] - head < grip + data["nut"][1] - 1e-6:
+        notes.append(f"The screw is too short for the nut: at least {grip + data['nut'][1] + head:.1f} mm.")
     if not nut and p["length"] - head - grip < 0.8 * d - 1e-6:
         notes.append(f"Only {max(0.0, p['length'] - head - grip):.1f} mm of thread engage; "
                      f"use at least {0.8 * d:.1f} mm.")
@@ -36200,7 +36295,8 @@ class FastenerPanel(ElementPanel):
     def resume(self, edit):
         """An existing joint: its size and length stay, washer, nut and side as they are."""
         self._edit = edit
-        self.fit, self._no_hole, self._auto_length = edit["fit"], "", False
+        self.fit, self._no_hole = edit["fit"], ""
+        self._auto_length = bool(edit.get("suggested"))      # (an older joint put right: its length too)
         for box, checked in ((self.washer, edit["washer"]), (self.nut, edit["nut"]), (self.flip, edit["flip"])):
             box.blockSignals(True); box.setChecked(checked); box.blockSignals(False)
         for box, roles in ((self.washer, {"washer", "far washer"}), (self.nut, {"nut"})):
@@ -36291,7 +36387,7 @@ class FastenerPanel(ElementPanel):
     def stems(self, p):
         stems = {}
         for role, (part, _origin, _axis) in fastener_roles(self.plan()["parts"]).items():
-            data = fastener_data(part)
+            data = fastener_data(dict(part, length=p["length"]) if role == "main" else part)
             stems[role] = data["label"] if data["kind"] not in FASTENER_SCREWS else \
                 f"{FASTENER_KINDS[data['kind']].split(' (')[0].replace(' screw', '')} {data['label']}"
         return stems
@@ -36333,7 +36429,8 @@ class FastenerPanel(ElementPanel):
         """Settings of the joint check after an edit: those made by hand stay, those that come
         from the hole and the screw follow the new values."""
         before = self._edit["data"].get("joint")
-        given = self._edit["data"].get("placed") or self._edit["joint"]     # (older parts do not keep it)
+        given = self._edit["data"].get("placed") or self._edit.get("older") or self._edit["joint"]
+        #                                                      (older parts do not keep it)
         if p["kind"] not in FASTENER_SCREWS:
             return None
         if joint is None or before is None:
@@ -48342,6 +48439,8 @@ class MainWindow(ToolbarRows, QMainWindow):
                      "Esc cancels")
             panel.resume(edit)
             edit["old"] = panel.parameters()
+            if edit.get("suggested"):                        # (the panel has already put its length right)
+                edit["old"]["length"] = edit["data"]["length"]
             self._element_preview["host"] = edit.get("host")
             self.view3d.replaced = {id(member) for member in edit["members"].values()}
         panel.changed.connect(self._queue_element_preview)
@@ -48544,7 +48643,8 @@ class MainWindow(ToolbarRows, QMainWindow):
         movements = [host, (np.eye(3), np.zeros(3))]
         if any(o is nut["on"][0] for o in self.state["objects"]):
             movements.insert(0, mesh_movement(nut["on"]))
-        under = start + up * (end["clamped"] - nut["grip"])  # (as far from the head as it was)
+        head = fastener_seat(end, nut["head"])
+        under = start + up * (head - nut["grip"])            # (as far from the head as it was)
         for R, t in (movement for movement in movements if movement is not None):
             point = R @ nut["under"] + t
             on_axis = start + float((point - start) @ up) * up
@@ -48552,8 +48652,8 @@ class MainWindow(ToolbarRows, QMainWindow):
                     float((start - on_axis) @ up) > 0.1:
                 under = on_axis
                 break
-        point, solid = self._nut_rests(nut, under, up, float((start - under) @ up) + end["clamped"],
-                                       start - up * (end["depth"] + end["behind"]))
+        point, solid = self._nut_rests(nut, under, up, float((start - under) @ up) + head,
+                                       fastener_far_end(end, nut["radii"][1:]))
         return fastener_fit_apart(fit, up, point, None if solid is None else solid.get("material"))
 
     def _fastener_seats(self, entry, objects):
@@ -48594,6 +48694,8 @@ class MainWindow(ToolbarRows, QMainWindow):
         fit = self._fastener_fit_at(solid, face, axis, counted)
         if fit is None:
             return None
+        before = self._fastener_fit_at(solid, face, axis, counted, older=True)
+        before = [end for end in (before, before["flipped"]) if end is not None]
         frames = [(o, *fastener_frame(o)) for o in mates]
         screw = main["fastener"]["kind"] in FASTENER_SCREWS
         alone = sum(o["fastener"]["kind"] in FASTENER_SCREWS for o in mates) == 1
@@ -48618,10 +48720,9 @@ class MainWindow(ToolbarRows, QMainWindow):
                 places = nut_side(stored)
                 if not stands(places):
                     continue
-                washer = size["washer"][1]
-                nut = {"under": places["far washer"], "up": up, "grip": stored["clamped"], "radii":
-                       (0.5 * fit["diameter"], *((0.45 * washer, 0.5 * washer) if stored["washer"] else
-                                                 (0.48 * size["nut"][0], 0.57 * size["nut"][0])))}
+                nut = {"under": places["far washer"], "up": up, "grip": stored["clamped"],
+                       "head": fastener_bearing(size, "washer" if stored["washer"] else "head"), "radii":
+                       (0.5 * fit["diameter"], *fastener_bearing(size, "washer" if stored["washer"] else "nut"))}
                 if stored is own_settings and given:         # (a thickness by hand: only if it is right)
                     under, _on = self._nut_rests(nut, nut["under"], up, stored["clamped"])
                     if under is None or float(np.linalg.norm(under - nut["under"])) > 1e-6:
@@ -48629,7 +48730,7 @@ class MainWindow(ToolbarRows, QMainWindow):
                         continue
                 placed_at, grip_then = places, stored["clamped"]
         if nut is not None:
-            ends = [end["start"] - end["axis"] * (end["depth"] + end["behind"]) for end in (fit, fit["flipped"])
+            ends = [fastener_far_end(end, nut["radii"][1:]) for end in (fit, fit["flipped"], *before)
                     if end is not None and float(end["axis"] @ up) > 0.9999]
             usual = any(float(np.linalg.norm(end - nut["under"])) < 0.02 for end in ends)
             reach = max([nut["grip"]] + [float((end["start"] - nut["under"]) @ up) for end in
@@ -48649,6 +48750,10 @@ class MainWindow(ToolbarRows, QMainWindow):
             for washer in (True, False) if screw else (False,):
                 for with_nut in (True, False) if screw and side["through"] and not side["threaded"] else (False,):
                     plan = fastener_roles(fastener_plan(main["fastener"], side, washer, with_nut)["parts"])
+                    # (placed by an older version: at the bottom of the hole's chamfers)
+                    older = fastener_plan(main["fastener"], next((end for end in before if float(
+                        end["axis"] @ side["axis"]) > 0.0), side), washer, with_nut)
+                    deep, sunk = fastener_roles(older["parts"]), False
                     if washer and "washer" not in plan:
                         continue
                     members, exact, grip = {}, 0, None
@@ -48658,6 +48763,10 @@ class MainWindow(ToolbarRows, QMainWindow):
                                 and (o is main) == (role == "main")
                                 and not any(o is m for m in members.values())]
                         there = [o for o, off in fits if off < 0.02]
+                        if not there:
+                            there = [o for o, point, _theirs in frames if any(o is x for x, _off in fits)
+                                     and float(np.linalg.norm(point - deep[role][1])) < 0.02]
+                            sunk = sunk or bool(there)
                         exact += bool(there)
                         if not there and role in placed_at:
                             # the parts have changed since: they are where the old face was
@@ -48679,7 +48788,8 @@ class MainWindow(ToolbarRows, QMainWindow):
                     rank = (len(members), not (screw and wide), exact, len(members) - len(plan), usual)
                     if best is None or rank > best["rank"]:
                         best = {"members": members, "washer": washer, "nut": with_nut, "flip": flip, "fit": fit,
-                                "grip": grip, "nut_at": nut, "rank": rank}
+                                "grip": grip, "nut_at": nut, "rank": rank, "older": older["joint"] if sunk else None,
+                                "suggested": sunk and abs(older["length"] - main["fastener"].get("length", 0.0)) < 1e-6}
         return best
 
     def _apply_element_edit(self, p):
@@ -49083,6 +49193,7 @@ class MainWindow(ToolbarRows, QMainWindow):
         self._element_timer.stop(); self._element_results_timer.stop()
         message = self._element_preview["panel"].message
         message.hide(); message.deleteLater()                # (the rest goes with the next panel)
+        _MESH_ARRAYS.clear()
         self._element_preview = None
         self.view3d.see_through, self.view3d.replaced = set(), set()
         self._dock_element.hide()
@@ -49439,7 +49550,7 @@ class MainWindow(ToolbarRows, QMainWindow):
             face = best[1] if best else None
         return None if entry is None or face is None else (entry, face)
 
-    def _fastener_fit_at(self, entry, face, view_dir, counted=None):
+    def _fastener_fit_at(self, entry, face, view_dir, counted=None, older=False):
         """How a fastener goes into the hole this face belongs to; None when it is no hole.
         `counted`: ids of the solids that can be stacked on it, else those shown."""
         objects = [o for o in self.state["objects"] if not o.get("preview")]
@@ -49450,7 +49561,7 @@ class MainWindow(ToolbarRows, QMainWindow):
             hole = fastener_hole(entry, face, objects)
         except Exception:
             return None
-        return None if hole is None else fastener_fit(hole, objects, view_dir, counted)
+        return None if hole is None else fastener_fit(hole, objects, view_dir, counted, older)
 
     def _picks_holes(self):
         """The Fastener tool is open: a click takes the face of an imported part too."""

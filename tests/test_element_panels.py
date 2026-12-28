@@ -83,8 +83,9 @@ class Case(unittest.TestCase):
         self.window._mark_dirty()
 
     def click_hole(self, body):
-        face = next(i for i, f in enumerate(body["faces"]) if not f.get("planar"))
-        self.window._select_face(body, face)
+        round_faces = [i for i, f in enumerate(body["faces"]) if not f.get("planar")]
+        fitted = [i for i in round_faces if (cad._fit_curved_surface(body, i) or [None])[0] == "cylinder"]
+        self.window._select_face(body, (fitted or round_faces)[0])   # (not its chamfer)
 
 
 class Tools(Case):
@@ -1439,6 +1440,104 @@ class EditFastener(Case):
         self.window._mark_dirty()
         self.window._edit_element(parts[0]); self.panel.length.setValue(50.0); self.apply_now()
         np.testing.assert_allclose(parts[0]["rotation"], [0.0, 0.0, 15.0])
+
+    def test_chamfered_hole(self):
+        """an unchanged joint stays as it is; one of an older version, at the bottom of the
+        chamfers, is found and lifted to the surface"""
+        for old in (False, True):
+            for washer in (False, True):
+                for flip in (False, True):
+                    with self.subTest(old=old, washer=washer, flip=flip):
+                        self.put([])
+                        body = self.add_block("Plate", (60, 40, 10), 0, 6.6, chamfer=1.0)
+                        deep = mock.patch.object(cad, "fastener_seat", side_effect=lambda fit, _bearing, far=False:
+                                                 fit["behind"] if far else fit["clamped"])
+                        if old:
+                            deep.start()
+                        try:
+                            _body, parts = self.place(washer, True, flip, body=body)
+                        finally:
+                            if old:
+                                deep.stop()
+                        if old:
+                            parts[0]["fastener"].pop("placed")
+                            self.assertAlmostEqual(parts[0]["fastener"]["joint"]["clamped"], 8.0, 4)
+                        state = self.window._project_state()
+                        self.window._edit_element(parts[-1])
+                        self.assertEqual(len(self.window._element_preview["edit"]["members"]), 2 + 2 * washer)
+                        self.apply_now()
+                        if not old:
+                            self.assertEqual(self.window._project_state(), state)
+                        self.assertAlmostEqual(parts[0]["fastener"]["joint"]["clamped"], 10.0, 4)
+                        height = 1.6 * washer
+                        ends = sorted(p["position"][2] for p in parts if p["fastener"]["kind"] != "washer")
+                        np.testing.assert_allclose(ends, [-height, 10.0 + height], atol=1e-4)
+
+    def older_joint(self, plates, host, washer=False):
+        """as versions before made it: [the parts], without "placed\""""
+        fit = cad.fastener_fit
+        with mock.patch.object(cad, "fastener_fit", side_effect=lambda *args: fit(*args[:4], older=True)):
+            _body, parts = self.place(washer, True, body=next(o for o in plates if o["name"] == host))
+        parts[0]["fastener"].pop("placed")
+        return parts
+
+    def test_older_joint_of_several_plates(self):
+        """found again although plates were missed or chamfers left out, and put right: also the
+        thickness, a length that was the suggested one and the name"""
+        def two(chamfer):
+            return [("Bottom", 0, 10, chamfer), ("Top", 10, 20, chamfer)]
+        three = [("C", 16, 20, 0.0), ("B", 10, 16, 0.0), ("A", 0, 10, 0.0)]
+        for sizes, host, wrong in ((two(0.5), "Bottom", 19.5), (two(0.5), "Top", 19.5), (two(1.0), "Bottom", 8.0),
+                                   (two(1.0), "Top", 8.0), (three, "A", 16.0)):
+            for washer in (False, True):
+                with self.subTest(plates=len(sizes), host=host, wrong=wrong, washer=washer):
+                    self.put([])
+                    plates = [self.add_block(name, (60, 40, high - low), low, 6.6, chamfer=chamfer)
+                              for name, low, high, chamfer in sizes]
+                    parts = self.older_joint(plates, host, washer)
+                    self.assertAlmostEqual(parts[0]["fastener"]["joint"]["clamped"], wrong, 4)
+                    self.window._edit_element(parts[0])
+                    self.assertEqual(len(self.window._element_preview["edit"]["members"]), 2 + 2 * washer)
+                    self.apply_now()
+                    self.assertAlmostEqual(parts[0]["fastener"]["joint"]["clamped"], 20.0, 4)
+                    ends = sorted(p["position"][2] for p in parts if p["fastener"]["kind"] != "washer")
+                    np.testing.assert_allclose(ends, [-1.6 * washer, 20.0 + 1.6 * washer], atol=1e-4)
+                    length = 35.0 if washer else 30.0
+                    self.assertEqual(parts[0]["fastener"]["length"], length)
+                    self.assertEqual(parts[0]["name"], f"Socket head cap M6×{length:g}")
+                    state = self.window._project_state()
+                    self.window._edit_element(parts[0]); self.apply_now()
+                    self.assertEqual(self.window._project_state(), state)
+
+    def test_length_by_hand_of_an_older_joint(self):
+        """stays, with a note when the screw does not reach through the nut"""
+        plates = [self.add_block("Bottom", (60, 40, 10), 0, 6.6, chamfer=1.0),
+                  self.add_block("Top", (60, 40, 10), 10, 6.6, chamfer=1.0)]
+        parts = self.older_joint(plates, "Top")
+        self.window._edit_element(parts[0]); self.panel.length.setValue(12.0); self.update()
+        self.assertIn("too short for the nut", self.panel.message.text())
+        self.window._cancel_element()
+        parts[0]["fastener"]["length"] = 12.0
+        self.window._edit_element(parts[0]); self.update()
+        self.assertEqual(self.panel.length.value(), 12.0)
+        self.window._cancel_element()
+
+    def test_chamfered_plate_changes(self):
+        """the nut follows its new face; its chamfer is not taken for the end of the plate"""
+        for low in (-14, -26):
+            with self.subTest(low=low):
+                self.put([])
+                body = self.add_block("Plate", (60, 40, 10), 0, 6.6, chamfer=1.0)
+                bottom = self.add_block("Bottom", (60, 40, 20), -20, 6.6, chamfer=1.0)
+                _body, parts = self.place(True, True, True, body=body)
+                nut = next(o for o in parts if o["fastener"]["kind"] == "nut")
+                self.assert_nut_side(parts[0], nut, -20)
+                other = fasteners.block("Bottom", (60, 40, -low), low, 6.6, chamfer=1.0)
+                V, T = other["solid"]
+                bottom.update(solid=(V, T), triangles=T, mesh_vertices=V, faces=other["faces"])
+                self.keep_faces(bottom); self.window._mark_dirty()
+                self.window._edit_element(parts[0]); self.apply_now()
+                self.assert_nut_side(parts[0], nut, low)
 
 
 class BearingWindow(unittest.TestCase):

@@ -2860,9 +2860,28 @@ def _saturation_pressure(t):
     return np.minimum(610.94 * np.exp(17.625 * t / (t + 243.04)), 101325.0)
 
 
+def _saturation_temperature(pressure):
+    """°C at which water vapour is saturated at `pressure` Pa (_saturation_pressure, inverted)."""
+    level = math.log(pressure / 610.94)
+    return 243.04 * level / (17.625 - level)
+
+
 EVAPORATION_HEAT = 2.45e6           # J/kg, water
 VAPOUR_LEWIS = 0.87                 # air: conductivity / (density · heat capacity · diffusivity of water vapour)
 VAPOUR_LIFT = 0.61                  # air gets lighter by this share per mass fraction of water vapour
+# The level of the vapour whose differences drive it is its potential ψ = −ln(1 − y), y its mass
+# fraction (see _vapour_potential), which has no end at the boiling point, where y = 1. It is
+# followed up to this mass fraction: saturated air at 98.39 °C (VAPOUR_MOST_T), 0.88 K below the
+# boiling point of _saturation_pressure (99.27 °C), where ψ = 3.0 and rises by 1.1 per K
+# (VAPOUR_MOST_SLOPE). Beyond, the two solvers differ, see _vapour_excess. (Followed up to 0.99,
+# 99.09 °C, where ψ = 4.6 and rises by 5.8 per K, the faces above a liquid that passed that
+# temperature on its way went tens of K past the liquid in the Conduction solver, and the
+# damping that this set off stayed: water under a lid with a hole of 4 mm with 8 and 9 W,
+# 95.5 and 97.8 °C, had 0.03 K of change left after 60 iterations.)
+VAPOUR_MOST = 0.95
+# K by which the Conduction solver follows the tangent further per iteration, in a space with
+# faces colder than the bound in which vapour condenses (see dew_coefficients)
+VAPOUR_ONWARD = 2.0
 VAPOUR_FILM = 0.003                 # m: how far the vapour of a free surface reaches into the air above it
                                     # (ρ·D over the film of a free surface, about 0.01 kg/m²s: e-fold)
 HOLE_PASS = 3.0                     # the holes of a lid pass this many times what a free surface of their size gives off
@@ -2905,7 +2924,7 @@ COVER_EXCHANGE = 0.15
 # for a cover, reads the water under a cover 9 to 25 mm above the rim up to 4 K too warm.)
 DEW_RELAX = 0.5                     # share of a newly found condensation taken per surface iteration
 DEW_STEEP = 2.0                     # the conductance of a face that takes vapour, at most this times the chord
-DEW_LEAST = 1e-9                    # mass fraction of vapour below which a face counts as taking none
+DEW_LEAST = 1e-9                    # potential of the vapour below which a face counts as taking none
 VAPOUR_RELAX_LEAST = 0.02           # … of the level that a liquid evaporates against, at least (see vapour_step)
 VAPOUR_RELAX = 0.3                  # share of the newly solved rate of a liquid surface taken per iteration
 VAPOUR_TOLERANCE = 0.02             # settled: surfaces and air within this share of the evaporation
@@ -2920,7 +2939,7 @@ VAPOUR_BURSTS = 0.05
 VAPOUR_FLOOR = 1e-3
 # the vapour is solved again while the set of faces that it condenses on changes, at most this
 # often per iteration (see vapour_step)
-VAPOUR_SET_LEAST = 1e-6             # mass fraction above its saturated level from which a face takes vapour
+VAPOUR_SET_LEAST = 1e-6             # potential above its saturated level from which a face takes vapour
 VAPOUR_SET_PASSES = 3
 VAPOUR_SUNK = 1e-3                  # share of a space's vapour that condenses on parts, from which it counts
 VAPOUR_CATCH_UP = 4.0               # what condenses may run ahead of its lagging rates by this factor
@@ -2928,16 +2947,56 @@ VAPOUR_CATCH_UP = 4.0               # what condenses may run ahead of its laggin
 VAPOUR_NAMED = 5e-4
 
 
-def _vapour_excess(t_surface, t_air, humidity=0.5, floor=0.0):
-    """Mass fraction of water vapour at a water surface of t_surface °C above that of room air
-    of t_air °C and 50 % humidity, not below `floor`: zero where the air of the room reaches (a
-    surface colder than its dew point takes no moisture from it: not followed), -inf in a
-    sealed space, where the level of the room means nothing."""
+def _vapour_potential(fraction):
+    """ψ = −ln(1 − y) of air with the mass fraction y of water vapour (at most VAPOUR_MOST): the
+    level whose differences drive the vapour. Air cannot pass the surface of a liquid, nor a
+    face that vapour condenses on, so the vapour that diffuses away from the surface takes the
+    mixture along (Stefan flow), and what flows is ρ·D·∇y / (1 − y) = ρ·D·∇ψ. Through still
+    air ψ obeys the equation of diffusion that y obeys while there is little vapour, and
+    through a film of the conductance g the flow is g·(ψ at the surface − ψ of the air)
+    = g·ln(1 + B), B = (y_s − y_air) / (1 − y_s): against the room 4 % more than g·(y_s − y_air)
+    at 45 °C, 8 % at 60 °C, 15 % at 72 °C, 53 % at 90 °C."""
+    return -np.log1p(-np.minimum(np.asarray(fraction, float), VAPOUR_MOST))
+
+
+def _vapour_fraction(potential):
+    """The mass fraction of water vapour in air of the potential ψ: 1 − exp(−ψ)."""
+    return -np.expm1(-np.asarray(potential, float))
+
+
+def _vapour_bound(most):
+    """(°C at which saturated air holds the mass fraction `most` of vapour, the slope of its
+    potential there per K), with the formula of _saturation_pressure."""
+    pressure = 101325.0
+    ps = pressure * most / (0.622 + 0.378 * most)
+    t = _saturation_temperature(ps)
+    return t, ps * 17.625 * 243.04 / (t + 243.04) ** 2 * 0.622 * pressure / (
+        (pressure - ps) * (pressure - 0.378 * ps))
+
+
+VAPOUR_MOST_T, VAPOUR_MOST_SLOPE = _vapour_bound(VAPOUR_MOST)
+
+
+def _vapour_excess(t_surface, t_air, humidity=0.5, floor=0.0, onward=0.0):
+    """Potential of the water vapour (see _vapour_potential) at a water surface of t_surface °C
+    above that of room air of t_air °C and 50 % humidity, not below `floor`: zero where the air
+    of the room reaches (a surface colder than its dew point takes no moisture from it: not
+    followed), -inf in a sealed space, where the level of the room means nothing.
+    Above VAPOUR_MOST_T the potential rises no more, or it goes on along its tangent there
+    for `onward` K (one value, or one per surface; np.inf: all the way). That is for the
+    Conduction solver: what boils off takes any heat, so a liquid whose vapour has a way out
+    stays within a few K of its boiling point, and the potential has no kink at which the
+    surface coefficients swing. The Airflow solver, which hands the heat of the vapour to the faces one iteration
+    after it left the liquid, keeps the bound: along the tangent, water with 5 W in a cup
+    under a closed lid (84 °C) had not settled after 800 iterations, the air above it not at
+    rest; 100 iterations with the bound (20 000 cells)."""
     pressure = 101325.0
     ps = _saturation_pressure(np.clip(t_surface, -40.0, 100.0))
-    # vapour mass fractions at the surface and in the room (bounded by 1 at boiling)
-    ys = 0.622 * ps / (pressure - 0.378 * ps)
-    return np.maximum(ys - _vapour_room(t_air, humidity), floor)
+    # the potentials of saturated air at the surface and of the air of the room
+    level = _vapour_potential(0.622 * ps / (pressure - 0.378 * ps))
+    beyond = np.maximum(np.asarray(t_surface, float) - VAPOUR_MOST_T, 0.0)
+    level = level + VAPOUR_MOST_SLOPE * np.minimum(beyond, onward)
+    return np.maximum(level - _vapour_potential(_vapour_room(t_air, humidity)), floor)
 
 
 def _vapour_room(t_air, humidity=0.5):
@@ -2946,23 +3005,33 @@ def _vapour_room(t_air, humidity=0.5):
     return 0.622 * pa / (101325.0 - 0.378 * pa)
 
 
-def _surface_vapour(t_surface, t_air, share, sealed):
-    """Mass fraction of water vapour at the surface of a liquid above that of the room air.
-    `share`: what a mixture gives off beside water (1 for water). Where the air of the room
-    reaches, the share of water's excess over the room, not below zero. In a sealed space the
-    share of the vapour of water itself: the room means nothing there, and what condenses on a
-    colder face does not depend on it."""
-    if sealed:
-        return share * _vapour_excess(t_surface, t_air, floor=-np.inf) - (1.0 - share) * _vapour_room(t_air)
-    return share * _vapour_excess(t_surface, t_air)
+def _vapour_above_room(excess, t_air):
+    """Mass fraction of water vapour above that of room air of t_air °C, in air whose potential
+    lies `excess` above the room's: what makes the air lighter (VAPOUR_LIFT)."""
+    return (1.0 - _vapour_room(t_air)) * _vapour_fraction(excess)
 
 
-def _evaporation_h(t_surface, t_air, h_air, share, humidity=0.5):
+def _surface_vapour(t_surface, t_air, share, sealed, onward=0.0):
+    """Potential of the water vapour at the surface of a liquid above that of the room air.
+    `share`: what a mixture gives off beside water (1 for water): the air at its surface holds
+    that share of the mass fraction of vapour that it holds at water. Where the air of the
+    room reaches, of what it holds more than the room, not below zero. In a sealed space of
+    the mass fraction itself: the room means nothing there, and what condenses on a colder
+    face does not depend on it. `onward`: see _vapour_excess."""
+    room = _vapour_room(t_air)
+    water = _vapour_excess(t_surface, t_air, floor=-np.inf if sealed else 0.0, onward=onward)
+    # the mass fraction at the surface of water, from its potential, and of the mixture
+    fraction = 1.0 - (1.0 - room) * np.exp(-water)
+    mixed = _vapour_potential(share * fraction if sealed else room + share * (fraction - room)) - \
+        _vapour_potential(room)
+    return np.where(np.asarray(share) >= 1.0, water, mixed)
+
+
+def _evaporation_h(t_surface, t_air, h_air, share, onward=0.0):
     """Extra heat transfer coefficient W/(m²·K) for evaporation from an open liquid surface into
-    room air of 50 % humidity (Lewis analogy from the convective coefficient h_air)."""
-    if share <= 0:
-        return np.zeros_like(np.asarray(t_surface, float))
-    q = share * np.asarray(h_air, float) / 1005.0 * _vapour_excess(t_surface, t_air, humidity) * \
+    room air of 50 % humidity (Lewis analogy from the convective coefficient h_air). `share`,
+    `onward`: see _surface_vapour."""
+    q = np.asarray(h_air, float) / 1005.0 * _surface_vapour(t_surface, t_air, share, False, onward) * \
         EVAPORATION_HEAT
     return q / np.maximum(np.asarray(t_surface, float) - t_air, 0.5)
 
@@ -6088,9 +6157,11 @@ def _dew_cover(air, enclosed, cells, roof, closed, h):
     above these cells, as if that air were mixed, "rim": m², the open sides of the layer,
     "gap": m, their height, "through": the share of the open sides that lead to the air above
     the part of the same surface that is not below the part (through a hole of a lid),
-    "opening": m², the opening that the part leaves for this air (inf: none), and
+    "opening": m², the opening that the part leaves for this air (inf: none),
     "depth": m, the volume of the layer that is not above the surface over its rim (the
-    length of the narrow way out: above a rim)}. The layer:
+    length of the narrow way out: above a rim), and "stacked": whether a second part lies
+    above the opening of the first (a plate above a lid with a hole: all of the surface then
+    counts as below a part)}. The layer:
     the air between the level of the surface and the part, as far as it lies between two
     faces. Where the layer opens to the air above the part of the same surface that is not
     below the part (a lid with a hole, a plate over half of the surface), that air holds the
@@ -6223,7 +6294,8 @@ def _dew_cover(air, enclosed, cells, roof, closed, h):
             "shape": shape, "passage": passage,
             "rim": rim, "gap": h * (side_faces / len(sides) if sides else k_roof - k_low),
             "through": to_own / float(open_faces.sum()), "opening": opening if opening > 0.0 else math.inf,
-            "depth": max(int((~mixed).sum()) * h ** 3 / rim, 0.5 * h)}
+            "depth": max(int((~mixed).sum()) * h ** 3 / rim, 0.5 * h),
+            "stacked": bool((roof[under] > k_part).any())}
 
 
 def _dew_spaces(owner, air_index, tops, pit_cells, h, ndi):
@@ -6724,6 +6796,48 @@ def detect_contacts(jobs, settings, progress=None):
             count[divmod(key, air + 1)] += n
     area = grid["h_mm"] ** 2
     return sorted(((a, b, n * area) for (a, b), n in count.items()), key=lambda item: -item[2])
+
+
+# Conduction: the shapes for which its estimates of the air are known to read far from the
+# Airflow solver (5 K and more; see the solver comparison in the documentation). Where
+# solve_thermal recognises one from what the estimates have found, it says so in one warning
+# with the size of the deviation: the single estimates only say that they are estimates.
+# Housings whose openings carry much heat: a plate with 10 W in a housing of 150 × 150 × 60 mm
+# reads 100 °C with holes of 40 mm in floor and lid, 109 °C with slots of 10 × 120 mm low and
+# high and 114 °C with a grille of seven slots in the lid, against 88, 99 and 98 °C in the
+# Airflow solver (150 000 cells; the last two did not settle). With cells of 2 mm the air
+# that passes takes 2.8 and 2.2 W there and the air that rises through the grille 0.75 W
+# (0.73 W with cells of 1 mm). In the housing of 70 mm with a chip of 1.5 or 3 W far less:
+# at most 0.56 W pass (holes of 20 mm in floor and lid, 3 W: 4.4 K too warm against 150 000
+# cells, 0.9 K against 60 000) and at most 0.26 W rise through an opening in the top (a lid
+# hole of 40 mm: 2 K too cool).
+# Not so a space with an opening as high as itself in a side, which the air passes straight
+# through: 1.63 of 5 W leave a tube of 40 mm that lies, which reads 80 °C in both solvers
+POOR_VENT_HEAT = 1.0          # W that the air passing through the openings of a space takes outside,
+POOR_COLUMN_HEAT = 0.45       # W that rise through openings in the top: from here on too warm
+# A small hole in the top right above a heated part, with an opening further down: the warm
+# air of the part leaves straight through the hole and draws in more air than _vent_flow
+# finds. With holes of 10 mm in floor and lid the chip of the housing of 70 mm reads 6.4 K
+# too warm (6.1 K cooler than closed, Airflow 12.5 K), with holes of 20 mm 0.8 K (2.5 K with
+# cells of 1 mm), with holes of 40 mm 4 K too cool
+POOR_HOLE = 0.015             # m: holes narrower than this
+# A board or a cover on posts: the air below it is a space with openings as high as itself on
+# three or four sides. A warm plate 12 mm above a plastic base reads 5 K too warm (99 against
+# 94 °C; the air takes 0.70 of its 3 W outside), a heated plate under a cover on posts 3 K too
+# cool (66 against 69 °C at 12 mm, 63 against 66 °C at 30 mm; 0.99 and 1.89 of 5 W). A board
+# with a 2 W chip on standoffs above an aluminium base, where 0.04 W leave with the air, reads
+# 158 against 156 °C
+POOR_POSTS = 3                # openings as high as the space, in its sides
+# A part that reaches above a warm one close beside it (an upright gap that passes its heat,
+# and the air that rises from the warm part): a plate of 100 mm, 3 mm beside a heated one of
+# half its height, reads 40 °C against 45 °C (46 °C with 600 000 cells), with 0.93 of the 5 W
+# crossing the gap; a strip of 3 mm with 5 W 1 and 2 mm beside the plate reads 144 and 150 °C
+# against 133 and 143 °C with 600 000 cells (1.58 and 0.88 W cross). A cube 5 mm beside a
+# taller block passes 0.135 of its 5 W to it: the block agrees within 0.5 K, the cube within 2 K
+POOR_SHARE = 0.1              # share of the heat that leaves the space on posts with its air, or that
+#                               crosses the gap between the two parts, from here on;
+POOR_BESIDE_GAP = 0.0025      # m: in a gap up to this width the warm part reads too warm as well
+POOR_NAMED = 4                # shapes that the warning names, the largest deviations first
 
 
 def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), contacts=()):
@@ -8031,6 +8145,9 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                            # _surface_vapour)
                            "sealed": np.bincount(group, [len(faces) for faces in wet_faces], spaces) == 0,
                            "dry": np.zeros(spaces, bool),
+                           # … and K above VAPOUR_MOST_T up to which the potential of its vapour
+                           # goes on along its tangent (see dew_coefficients)
+                           "onward": np.zeros(spaces),
                            # per exposed face: the share of its free evaporation that counts
                            # (see dew_coefficients)
                            "weight": np.ones(n_faces),
@@ -8088,15 +8205,44 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
         left = np.ones(n_faces)
         t_each, t_up = dew["low"] @ T, dew["at_faces"] @ T
         least = np.where(dew["sealed"][dew["space"]], -np.inf, 0.0)
-        e_up = _vapour_excess(t_up, ambient, floor=least)    # (the condensate is water, also of a mixture)
-        steepness = _vapour_excess(t_up + 0.5, ambient, floor=least) - _vapour_excess(t_up - 0.5, ambient, floor=least)
+        # (the potential beyond its bound along the tangent, see _vapour_excess, in a space in
+        # which vapour condenses. Not in one that is dry, as all are in the first solution:
+        # there the liquid, which no vapour cools, may be far above its boiling point, and
+        # along the tangent the faces took 500 times its heat at once. With 5 W in a cup in a
+        # closed housing, 179 °C in the first solution, the liquid then swung between 130 and
+        # 44 °C for 23 iterations and had not settled after 60; 21 with this.
+        # Nor all of the tangent at once where a face of the space is colder than the bound:
+        # the liquid, still far above the bound when the vapour first condenses, gave the
+        # cold faces so much that the next solution had it near their temperature, the one
+        # after far above the bound again, and so on. The cup in the closed housing with 8
+        # and 10 W, 75.7 and 80.1 °C, had 72 and 58 K of change left after 60 iterations,
+        # and three cups with 0.5, 3 and 8 W in one housing took 49. There the tangent is
+        # followed for a length that starts at zero and grows by VAPOUR_ONWARD with every
+        # call in which the warmest surface lies beyond it, so a liquid that ends above the
+        # bound has all of it by then: 22, 20 and 24 iterations. Where every face is above
+        # the bound (under a closed lid) the levels of the faces follow the tangent as well,
+        # and one that is shorter than the liquid needs leaves no face below the level of
+        # the liquid: the cup with 8 W under a closed lid, 104.7 °C, swung by 29 K with it,
+        # and takes 18 iterations with the whole tangent.)
+        beyond = np.zeros(len(dew["dry"]))
+        np.maximum.at(beyond, dew["group"], t_each - VAPOUR_MOST_T)
+        coldest = np.full(len(dew["dry"]), np.inf)
+        np.minimum.at(coldest, dew["space"], t_up)
+        onward = np.where(dew["dry"], 0.0, np.where(coldest >= VAPOUR_MOST_T, np.inf, dew["onward"]))
+        dew["onward"] = np.where(~dew["dry"] & (beyond > dew["onward"]), dew["onward"] + VAPOUR_ONWARD,
+                                 dew["onward"])
+        # (the condensate is water, also of a mixture)
+        e_up = _vapour_excess(t_up, ambient, floor=least, onward=onward[dew["space"]])
+        steepness = _vapour_excess(t_up + 0.5, ambient, floor=least, onward=onward[dew["space"]]) - \
+            _vapour_excess(t_up - 0.5, ambient, floor=least, onward=onward[dew["space"]])
         new, load = np.zeros(len(dew["of"])), np.zeros(len(dew["of"]))
         weight = np.ones(n_faces)
         for position in range(len(dew["dry"])):
             mine = np.nonzero(dew["space"] == position)[0]
             surfaces = np.nonzero(dew["group"] == position)[0]
             sealed = bool(dew["sealed"][position])
-            e_each = np.array([float(_surface_vapour(t_each[n], ambient, dew["share"][n], sealed)) for n in surfaces])
+            e_each = np.array([float(_surface_vapour(t_each[n], ambient, dew["share"][n], sealed,
+                                                     onward=onward[position])) for n in surfaces])
             dew["dry"][position] = True
             # the least vapour that the air can hold: that of the room, or in a sealed space
             # that of saturated air at its coldest face. (With a margin: a run starts with one
@@ -8118,8 +8264,11 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
             e_above = float((above * e_up[mine]).sum() / above.sum())
             mean_k = 0.5 * (t_each[surfaces] + t_above) + 273.15
             height = np.maximum(dew["height"][surfaces], h)
-            film = 2.0 * AIR_CONDUCTIVITY * _layer_nusselt(
-                t_each[surfaces] - t_above + VAPOUR_LIFT * (e_each - e_above) * mean_k, height, mean_k) / \
+            # (K by which the air at each surface is lighter than that at the faces: warmer,
+            # and by the mass fraction of the vapour that it holds more)
+            lighter = t_each[surfaces] - t_above + VAPOUR_LIFT * mean_k * (
+                _vapour_above_room(e_each, ambient) - _vapour_above_room(e_above, ambient))
+            film = 2.0 * AIR_CONDUCTIVITY * _layer_nusselt(lighter, height, mean_k) / \
                 height / (AIR_HEAT_CAPACITY * VAPOUR_LEWIS)                          # kg/(m²·s)
             g_each = film * area
             # the cells of a surface below a part that does not end the air (a plate that
@@ -8136,7 +8285,7 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                 cover = dew["cover"][n]
                 if cover is None:
                     continue
-                rise = max(float(t_each[n] - t_above + VAPOUR_LIFT * (e_each[at] - e_above) * mean_k[at]), 0.0)
+                rise = max(float(lighter[at]), 0.0)
                 drive = GRAVITY * 0.5 * rise / mean_k[at]
                 inertia = GAP_INERTIA * math.sqrt(drive * cover["gap"])
                 friction = drive * cover["gap"] ** 3 / (GAP_FRICTION * AIR_VISCOSITY / AIR_DENSITY * cover["depth"])
@@ -8243,6 +8392,7 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
     def face_coefficients(T):
         """(convection h, radiation h) per exposed face for the nodal temperatures T."""
         face_t = T[face_nodes].mean(1)
+        face_ambient[wet] = ambient        # (the air at the open surfaces: set anew below)
         # (the open surfaces as far as they give vapour into the air above them, see
         # dew_coefficients)
         counts = np.ones(len(face_t)) if dew is None else dew["weight"]
@@ -8431,7 +8581,7 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                     h_air = h_air * lessened
             # (none from a surface that is not warmer than the room, as in the Airflow solver)
             extra = np.zeros(len(face_t))
-            extra[wet] = face_evaporation[wet] * _evaporation_h(face_t[wet], ambient, h_air, 1.0) * \
+            extra[wet] = _evaporation_h(face_t[wet], ambient, h_air, face_evaporation[wet], onward=np.inf) * \
                 (face_t[wet] > ambient)
             extra[wet] *= counts[wet]
             if pits is not None and len(pits["wet"]):
@@ -8452,9 +8602,10 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                 supply = np.bincount(of, extra[faces] * face_area[faces] *
                                      np.maximum(face_t[faces] - ambient, 0.5), count)
                 take = PIT_TAKE * np.bincount(
-                    of, face_evaporation[faces] * _vapour_excess(face_t[faces], ambient) * giving, count) / area
+                    of, _surface_vapour(face_t[faces], ambient, face_evaporation[faces], False, onward=np.inf) * giving,
+                    count) / area
                 carried = AIR_DENSITY * EVAPORATION_HEAT * PIT_FLOW * pits["opening"] * take * np.sqrt(
-                    GRAVITY * pits["height"] * (pits["lift"] + VAPOUR_LIFT * take))
+                    GRAVITY * pits["height"] * (pits["lift"] + VAPOUR_LIFT * _vapour_above_room(take, ambient)))
                 # what the rim holds back falls with the size of the surface that the air
                 # sweeps over. For every liquid of the space: that of its own extent, and that
                 # of the extent of all the liquids together as far as the others give off as
@@ -8512,11 +8663,24 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
             evaporation_h[:] = extra
             # the vapour leaves into the air of the room, whatever the air at the surface
             # counts as (a bath in a space open at the top, in rising air): both together
-            # are one coefficient towards a temperature between the two
-            warmed = wet[face_ambient[wet] != ambient]
-            face_ambient[warmed] = (convection[warmed] * face_ambient[warmed] + extra[warmed] * ambient) / \
-                np.maximum(convection[warmed] + extra[warmed], 1e-30)
-            convection = convection + extra
+            # are one coefficient towards a temperature between the two. The evaporation
+            # enters along its tangent at the temperature of the surface (where that is
+            # steeper than the chord to the room), which gives the same flow at this
+            # temperature: with the potential of the vapour it rises by 8 % per K at 90 °C and
+            # by 29 % at 98 °C, and along the chord, taken part of the way per iteration, a
+            # liquid near its boiling point did not settle (80 W in the open cup of 40 mm:
+            # 21 K of change left after 60 iterations, the heat balance off by 78 %; 10 W under
+            # a lid with a hole of 4 mm: 2.9 K left, 11 % off; 8 and 23 iterations with the
+            # tangent), and a cooler one took longer (5 W in the open cup: 24 iterations, now 5)
+            giving = wet[extra[wet] > 0.0]
+            level = [_surface_vapour(face_t[giving] + by, ambient, face_evaporation[giving], False, onward=np.inf)
+                     for by in (-0.5, 0.0, 0.5)]
+            steep = np.maximum((face_t[giving] - ambient) * (level[2] - level[0]) / np.maximum(level[1], 1e-30), 1.0)
+            tangent = extra.copy()
+            tangent[giving] *= steep
+            face_ambient[giving] = (convection[giving] * face_ambient[giving] + tangent[giving] * (
+                face_t[giving] - (face_t[giving] - ambient) / steep)) / (convection[giving] + tangent[giving])
+            convection = convection + tangent
         elif dew is not None:              # a closed container: no open surface, nothing leaves
             dew_coefficients(T, np.zeros(n_faces))
         if conditions:
@@ -8827,6 +8991,12 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
             else:
                 convection_c = (1.0 - relaxation) * convection_c + relaxation * convection
                 radiation_c = (1.0 - relaxation) * radiation_c + relaxation * radiation
+                # (the open surfaces of liquids whole: the tangent of their evaporation goes
+                # with the temperature that face_coefficients set as their air, and part of
+                # one with the whole of the other is not the flow of the estimate: the cup
+                # under a plate 3 mm above its rim with 10 W ended with the heat balance off
+                # by 0.05 %, 0.001 % with this)
+                convection_c[wet] = convection[wet]
             if dynamic:
                 ratio = tabled_ratio(T)
                 if ratio_c is None:
@@ -9069,6 +9239,9 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
     # of what enters and leaves
     passing = max(total_in, 0.5 * (abs(q_convection) + abs(q_radiation) + abs(q_liquid) +
                                    float(np.abs(reaction).sum())), 1e-12)
+    # the shapes for which the estimates below are known to read far from the Airflow solver
+    # (see POOR_VENT_HEAT): one warning for all of them, with the deviation that is documented
+    poor = []                                                # (K, text)
     if len(plume_faces):
         warmer = plume_share * np.maximum(T[plume_nodes].mean(1) - ambient, 0.0)
         for at_side, heading, counted in (
@@ -9175,6 +9348,40 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
         if len(busy) > 2:
             messages.append(f"The openings of {len(busy) - 2} more such space"
                             f"{'' if len(busy) == 3 else 's'} are treated the same way.")
+        as_high = vents["high"] - vents["low"] >= 0.9 * (vents["top"] - vents["bottom"])[vents["space"]]
+        around = np.bincount(vents["space"][as_high & (vents["axis"] != 2)], minlength=vents["spaces"])
+        for space in busy:
+            several = openings[space] != 1
+            which = (f"the space with {openings[space]} opening{'s' if several else ''} "
+                     f"({vent_area[space] * 1e4:.3g} cm²{' in all' if several else ''})")
+            if carried[space] >= POOR_VENT_HEAT and not around[space]:
+                poor.append((15.0, f"the parts in {which}, whose air takes {carried[space]:.3g} W outside, "
+                                   "can read up to about 15 K too warm (more air passes than estimated)"))
+            if around[space] >= POOR_POSTS and carried[space] >= POOR_SHARE * passing:
+                poor.append((6.0, f"the parts at {which}, the air below a board or a cover on posts, can "
+                                  "read up to about 6 K too warm (a warm part above a cold base) or 4 K too "
+                                  "cool (a warm part below a cover)"))
+        # a small hole in the top of a space with an opening further down, and the heated
+        # parts straight below it (those that the air would blow against if it came in there)
+        highest = np.full(vents["spaces"], -np.inf)
+        lowest = np.full(vents["spaces"], np.inf)
+        np.maximum.at(highest, vents["space"], vents["high"])
+        np.minimum.at(lowest, vents["space"], vents["low"])
+        holes = (vents["axis"] == 2) & (vents["narrow"] < POOR_HOLE) & np.isin(vents["space"], busy) & \
+            (vents["high"] > highest[vents["space"]] - 0.5 * h) & (vents["low"] > lowest[vents["space"]] + 1.5 * h)
+        ahead = vents["blown"][0]
+        struck = ahead[holes[vents["pieces"][0]] & (ahead[:, 0] >= 0)]
+        for index in np.unique(owner[tuple(struck.T)]):
+            if profile_peak_power(bodies[index]["profile"], bodies[index]["power"]) > 0:
+                poor.append((6.0, f"'{bodies[index]['name']}', right below an opening narrower than "
+                                  f"{POOR_HOLE * 1000.0:g} mm in the top of a space that air passes through, "
+                                  "can read up to about 6 K too warm (its warm air leaves straight through "
+                                  "the opening and draws in more air than estimated)"))
+    q_openings = float(convection_flow[column_faces].sum())
+    if abs(q_openings) >= POOR_COLUMN_HEAT:
+        poor.append((15.0, f"the parts below the openings in the top of enclosed spaces, through which "
+                           f"{q_openings:.3g} W rise, can read up to about 15 K too warm (more air passes "
+                           "than estimated)"))
     q_gaps = 0.0
     if gaps is not None:
         # the gaps whose air is exchanged slowly, the widest areas first
@@ -9228,6 +9435,25 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
             more = len(named) - 2
             messages.append(f"{more} more upright air gap{' passes' if more == 1 else 's pass'} "
                             f"{float(np.abs(upright[named[2:]]).sum()):.3g} W the same way.")
+        # a part that reaches above a warm one close beside it
+        for n in named if len(plume_faces) else ():
+            warm, cold = divmod(int(beside[n]), air_index + 1)
+            if upright[n] < 0.0:
+                warm, cold = cold, warm
+            if abs(upright[n]) < POOR_SHARE * passing or not (
+                    plume_beside & (plume_from == warm) & (face_body[plume_faces] == cold) & (warmer >= 1.0)).any():
+                continue
+            members = np.nonzero(sides == n)[0]
+            weight = gaps["side_area"][members] * gaps["c"][4 * (len(gaps["lower"]) + members)]
+            width = float(np.average(gaps["across"][members], weights=np.maximum(weight, 1e-30)))
+            if width <= POOR_BESIDE_GAP:
+                poor.append((10.0, f"'{bodies[warm]['name']}', {width * 1000.0:.3g} mm beside "
+                                   f"'{bodies[cold]['name']}', which reaches above it, can read up to about "
+                                   f"10 K too warm, and '{bodies[cold]['name']}' up to about 6 K too cool"))
+            else:
+                poor.append((6.0, f"'{bodies[cold]['name']}', which stands {width * 1000.0:.3g} mm beside the "
+                                  f"warm '{bodies[warm]['name']}' and reaches above it, can read up to about "
+                                  "6 K too cool"))
     if abs(balance_error) > (0.05 if transient else 0.02):
         messages.append(f"⚠ Heat balance off by {balance_error:+.1%}; the result is not converged"
                         + (" (use more time steps)." if transient else "."))
@@ -9435,6 +9661,27 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
             messages.append(f"⚠ Liquid bath '{c['name']}': wetted faces reach "
                             f"{entry['wall_max']:.1f} °C; {c['fluid']} "
                             f"{FLUIDS[c['fluid']]['limit_text']}.")
+    if dew is not None:
+        for number in np.unique(dew["group"]):
+            together = np.unique(dew["body"][dew["group"] == number])
+            if len(together) > 1:
+                poor.append((8.0, "of the liquids " + ", ".join(f"'{bodies[i]['bath']['name']}'" for i in together) +
+                             f", which share the air above them, the cooler one{'' if len(together) == 2 else 's'} "
+                             "can read up to about 8 K too warm, and one below the holes of a lid up to about "
+                             "7 K too cool"))
+        for at, cover in enumerate(dew["cover"]):
+            if cover is not None and cover["stacked"]:
+                poor.append((10.0, f"Liquid bath '{bodies[dew['body'][at]]['bath']['name']}', below a part "
+                                   "with an opening and a second part above that opening, can read up to "
+                                   "about 10 K too warm (all of its surface counts as covered)"))
+    if poor:
+        poor.sort(key=lambda entry: -entry[0])
+        messages.append(
+            ("⚠ A shape" if len(poor) == 1 else "⚠ Shapes") +
+            " for which Conduction is known to read far from the Airflow solver: " +
+            "; ".join(text for _kelvin, text in poor[:POOR_NAMED]) +
+            (f"; and {len(poor) - POOR_NAMED} more" if len(poor) > POOR_NAMED else "") +
+            ". Use the Airflow solver where these temperatures matter.")
     if transient and channels:
         for number, channel in enumerate(channels):
             coolant_series[number, 0] = channel["condition"]["inlet_c"]
@@ -9475,7 +9722,6 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
             (f" and {len(condensation_results) - 4} more" if len(condensation_results) > 4 else "") +
             "); the condensate is taken to run back into the liquid. An estimate from the layer of air "
             "above the liquid; the Airflow solver follows the vapour")
-    q_openings = float(convection_flow[column_faces].sum())
     if abs(q_openings) > 0.005 * passing:
         summary.append(f"With the air that rises through openings in the top: {q_openings:.3g} W "
                        "of the convection")
@@ -11535,9 +11781,11 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
                             "floor": 0.0 if (above & outer_air).any() else -np.inf,
                             "above": cells + 1, "face": np.unravel_index(cells, shape),
                             "rate": None, "back": None, "sums": [np.zeros(3)], "scale": np.ones(2),
-                            "sink": 0.0, "miss": (None, VAPOUR_RELAX), "sunk": False, "condensed": 0.0})
-    # the water vapour in the air, as its mass fraction above that of the air of the room: solved
-    # with the flow where a liquid evaporates (see vapour_step)
+                            "sink": 0.0, "miss": (None, VAPOUR_RELAX), "sunk": False, "condensed": 0.0,
+                            # (whether it is above VAPOUR_MOST_T, and how often it got there: see energy)
+                            "hot": False, "risen": 0})
+    # the water vapour in the air, as its potential (see _vapour_potential) above that of the air
+    # of the room: solved with the flow where a liquid evaporates (see vapour_step)
     vapour = np.zeros(shape) if evaporation else None
     # kg/s that evaporate into the air, that leave the air box, that the surfaces give off, that
     # condense on the parts as solved, and as the parts take them (see vapour_step); and of what
@@ -12165,7 +12413,7 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
             cv = np.broadcast_to(along(cv_length[2], 2) * flow_area[2], Sc)
             buoyancy = rho * GRAVITY * beta * (T_face - ambient)
             if vapour is not None:                    # air with water vapour in it is lighter
-                W_pad = np.pad(vapour, pad, mode="edge")
+                W_pad = np.pad(_vapour_above_room(vapour, ambient), pad, mode="edge")
                 buoyancy = buoyancy + rho * GRAVITY * VAPOUR_LIFT * 0.5 * (
                     W_pad[sl(2, 0, -1)] + W_pad[sl(2, 1, None)])
             for r, region in enumerate(regions):      # liquids: density from the table
@@ -12624,10 +12872,28 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
                 q0 = EVAPORATION_HEAT * surface_vapour(item, t_top)
                 slope = EVAPORATION_HEAT * (surface_vapour(item, t_top + 0.5) -
                                             surface_vapour(item, t_top - 0.5))
-            # at least the chord to the temperature of the room: from 100 °C the excess of
-            # vapour rises no more, and with a flat slope the bath of the first iterations
-            # (far too warm, the air does not move yet) would be cooled far below the room
+            # at least the chord to the temperature of the room: from VAPOUR_MOST_T the
+            # potential of the vapour rises no more, and with a flat slope the bath of the
+            # first iterations (far too warm, the air does not move yet) would be cooled far
+            # below the room
             slope = np.maximum(slope, np.maximum(q0, 0.0) / np.maximum(t_top - ambient, 0.5))
+            # … and for a bath that has come back above VAPOUR_MOST_T the chord to 1 K below
+            # it, from where the tangent leads on: the chord to the room sent it far below its
+            # temperature, where the tangent is flat, and from there it came back far above
+            # the bound, time and again. (20 W in the open cup of 40 mm, 82.4 °C: 85 K of
+            # change left after 800 iterations and the heat balance off by 80 % with the chord
+            # to the room alone; 20 000 cells.) Not the first time, which is the start of the
+            # run: held near the boiling point while the air begins to move, the bath sets the
+            # air above it off with all the lift of its vapour, and the air above water deep
+            # in a cup, which can settle in two ways, did not come to rest (10 W, 20 mm below
+            # the rim, 60 000 cells: not settled in 800 iterations, 425 with this).
+            hot = bool((t_top > VAPOUR_MOST_T).any())
+            if hot and not item["hot"]:
+                item["risen"] += 1
+            item["hot"] = hot
+            if item["risen"] > 1:
+                slope = np.where(t_top > VAPOUR_MOST_T, np.maximum(slope, np.maximum(q0, 0.0) / np.maximum(
+                    t_top - (VAPOUR_MOST_T - 1.0), 1.0)), slope)
             np.add.at(flat_aP, item["cells"], slope)
             np.add.at(flat_b, item["cells"], slope * t_top - q0)
         # condensation: what vapour_step found to condense on every face of the parts hands it
@@ -12826,7 +13092,7 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
 
     def wall_vapour(W_air):
         """(kg/s that condense on the faces of `condensing` out of air with the vapour W_air
-        beside them, the vapour of saturated air at the faces, kg/s per mass fraction of the
+        beside them, the vapour of saturated air at the faces, kg/s per potential of the
         half cells of air at them, the share of the latent heat that the part takes). The
         face lies between the two half cells: without condensation at T_part·s + T_air·(1 − s),
         s = g_face / g_air (1 for a metal). The latent heat warms it by (1 − s)·L·ṁ / g_air,
@@ -12840,11 +13106,13 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
         to_solid = np.clip(condensing["g_face"] / g_air, 0.0, 1.0)
         g_vapour = g_air / (cp * VAPOUR_LEWIS)
         t_dry = to_solid * flat_T[condensing["solid"]] + (1.0 - to_solid) * flat_T[condensing["air"]]
-        warming = (1.0 - to_solid) * EVAPORATION_HEAT / (cp * VAPOUR_LEWIS)      # K per mass fraction
+        warming = (1.0 - to_solid) * EVAPORATION_HEAT / (cp * VAPOUR_LEWIS)      # K per potential
         least = vapour_least.ravel()[condensing["air"]]
         low = t_dry
         high = t_dry + warming * np.maximum(W_air - _vapour_excess(t_dry, ambient, floor=least), 0.0)
-        for _halving in range(24):
+        # (27 halvings: that range is 2800 K per potential that the air holds above the dry
+        # face, and near the boiling point the potential reaches several units)
+        for _halving in range(27):
             middle = 0.5 * (low + high)
             warmer = middle - t_dry < warming * np.maximum(
                 W_air - _vapour_excess(middle, ambient, floor=least), 0.0)
@@ -12853,7 +13121,12 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
         return g_vapour * np.maximum(W_air - level, 0.0), level, g_vapour, to_solid
 
     def vapour_step(refresh):
-        """Solves the water vapour in the air with the flow of the moment: convection and
+        """Solves the water vapour in the air with the flow of the moment, as its potential
+        ψ = −ln(1 − y) above that of the room (see _vapour_potential): what crosses a face
+        between two cells, a liquid surface or a face that takes vapour is ρ·D·∇ψ, which holds
+        the flow that the evaporation itself drives away from a surface (Stefan flow; exact
+        in still air). With that flow, −D·∇ψ, beside the flow that is solved, ψ obeys the
+        equation that the mass fraction of a little vapour obeys: convection and
         diffusion between the air cells (the heat conductances of their faces over c_p · Le,
         which holds the eddies and the cut cells), saturation at the liquid surfaces, the air
         of the room at the open sides of the air box, and saturation at every face of a part
@@ -12865,9 +13138,9 @@ def solve_airflow(jobs, settings, progress=None, cancelled=None, conditions=(), 
         G = energy_parts["G"]
         aP = np.zeros(shape)
         b = np.zeros(shape)
-        leave = np.zeros(shape)                 # kg/s per mass fraction that leave the air box
+        leave = np.zeros(shape)                 # kg/s per potential that leave the air box
         leave_level = np.zeros(shape)           # … less this (kg/s): cold sides are not at zero
-        cold = []                               # (side or condition, cells, kg/s per mass fraction, level)
+        cold = []                               # (side or condition, cells, kg/s per potential, level)
         nb = {}
         from_beside = np.zeros(shape)           # the sum of the coefficients of the neighbours
         for c in range(3):

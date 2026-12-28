@@ -36052,9 +36052,10 @@ class FastenerPanel(ElementPanel):
         self.show_rows(self.parameters())
         edit["joint"] = self.plan()["joint"]             # what the hole and these values gave
 
-    def move_to(self, fit, direction):
-        """The edited joint goes into another hole, its head on the side of `direction`."""
-        self._edit["moved"] = True
+    def move_to(self, fit, direction, moved):
+        """The edited joint goes into another hole (or back into its own: `moved` False), its head
+        on the side of `direction`."""
+        self._edit["moved"] = moved
         self.flip.blockSignals(True)
         self.flip.setChecked(fit.get("flipped") is not None and float(fit["axis"] @ direction) < 0.0)
         self.flip.blockSignals(False)
@@ -36155,6 +36156,10 @@ class FastenerPanel(ElementPanel):
                 joint = plan["joint"] if self._edit is None else self._edited_joint(plan["joint"], p)
                 if joint is not None:
                     data["joint"] = dict(joint, host=host) if host else joint
+                if plan["joint"] is not None:                # (to tell later what was set by hand)
+                    data["placed"] = {key: plan["joint"][key] for key in JOINT_PLACEMENT}
+                elif self._edit is not None and self._edit["data"].get("placed") and joint is not None:
+                    data["placed"] = self._edit["data"]["placed"]
             if host:
                 data["host"] = host
             name = (kept or {}).get(role) or _free_name(stems[role], taken)
@@ -36171,19 +36176,19 @@ class FastenerPanel(ElementPanel):
     def _edited_joint(self, joint, p):
         """Settings of the joint check after an edit: those made by hand stay, those that come
         from the hole and the screw follow the new values."""
-        before, given = self._edit["data"].get("joint"), self._edit["joint"]
+        before = self._edit["data"].get("joint")
+        given = self._edit["data"].get("placed") or self._edit["joint"]     # (older parts do not keep it)
         if p["kind"] not in FASTENER_SCREWS:
             return None
         if joint is None or before is None:
             return before if joint is None else joint
 
-        def same(a, b):
-            return abs(a - b) < 1e-6 if isinstance(a, float) and isinstance(b, float) else a == b
-        # another hole, or now with a nut instead of a thread: the values of the placement made by
-        # hand were for the old one
-        anew = given is None or self._edit["moved"] or before.get("thread") != joint["thread"]
-        return dict(before, **{key: joint[key] for key in JOINT_PLACEMENT
-                               if anew or same(before.get(key), given[key])})
+        def by_hand(key):
+            a, b = before.get(key), given.get(key)
+            return abs(a - b) > 0.0051 if isinstance(a, float) and isinstance(b, float) else a != b  # (OK rounds)
+        # another hole, or now with a nut instead of a thread: what was set by hand was for the old one
+        anew = given is None or self._edit["moved"] or given.get("thread") != joint["thread"]
+        return dict(before, **{key: joint[key] for key in JOINT_PLACEMENT if anew or not by_hand(key)})
 
 
 ELEMENT_PANELS = {"bearing": BearingPanel, "spring": SpringPanel, "magnet": MagnetPanel, "fan": FanPanel,
@@ -46575,10 +46580,53 @@ class MainWindow(ToolbarRows, QMainWindow):
 
     def _mark_dirty(self):
         self._dirty = True; self._update_title()
-        self._proj_hist.push(self._project_state())      # every project change = undo step
+        self._history_push()                             # every project change = undo step
         self._queue_element_preview()                    # (the part a fastener sits in may have moved)
 
     # ── undo / redo ───────────────────────────────────────────────────────────
+    def _history_push(self):
+        """The project as it is now becomes an undo step, if it has changed."""
+        before = self._proj_hist.cur
+        changed = self._proj_hist.push(self._project_state())
+        if changed and self._step_names:
+            self._renamed_steps.append((hash(before), hash(self._proj_hist.cur), self._step_names))
+            del self._renamed_steps[:-self._proj_hist.limit]
+        self._step_names = []
+
+    def _note_renamed(self, what, old, new, shared=False):
+        """A part ("name") or fan ("set") gets a new name, for _follow_step_names; called before
+        anything follows it. `shared`: another one has the old or the new name, so only what names
+        it by now is meant."""
+        self._step_names.append((what, old, new, [item for item, key in self._open_names(what)
+                                                  if item.get(key) == old] if shared else None))
+
+    def _open_names(self, what):
+        """[(dict, key)] of what names parts or fans in the open assembly and the open study."""
+        found = []
+        for data in (self._assembly, getattr(self, "_thermal_study", None) or {}):
+            for component in data.get("components") or []:
+                if what == "name" and component.get("kind") == "project":
+                    found.append((component, "source_name"))
+                elif what == "set" and component.get("flow"):
+                    found.append((component["flow"], "source"))
+        return found
+
+    def _follow_step_names(self, left, now):
+        """After undo / redo: the open assembly and the open study are no part of the restored
+        project. Names that were given in this step (or are taken back by it) are followed there."""
+        for before, after, names in self._renamed_steps:
+            if (before, after) == (hash(left), hash(now)):
+                changes = [(what, old, new, only) for what, old, new, only in names]
+            elif (after, before) == (hash(left), hash(now)):
+                changes = [(what, new, old, only) for what, old, new, only in reversed(names)]
+            else:
+                continue
+            for what, old, new, only in changes:
+                for item, key in self._open_names(what):
+                    if item.get(key) == old and (only is None or any(item is x for x in only)):
+                        item[key] = new
+            return
+
     def _project_state(self):
         """The project as JSON text (an undo state; also tells whether anything changed).
         The data of an "Assembly" or "CAM" entry holds every mesh of its parts and is only ever
@@ -46669,7 +46717,6 @@ class MainWindow(ToolbarRows, QMainWindow):
         self._sync_sketch_counter(keep=True)
         self._dirty = True; self._update_title()
         self._rebuild_tree()
-        self._follow_restored_names()
         self._cam_follow_restore(cam_text)
 
     def _undo(self):  self._history_step(undo=True)
@@ -46701,7 +46748,8 @@ class MainWindow(ToolbarRows, QMainWindow):
         else:
             self._flush_import_position_history()
             hist, restore, where = self._proj_hist, self._restore_project_state, "project"
-            self._proj_hist.push(self._project_state())
+            self._history_push()
+        left = hist.cur
         s = hist.undo() if undo else hist.redo()
         if s is None:
             self._st(f"Nothing to {word.lower()} ({where})"); return
@@ -46716,6 +46764,8 @@ class MainWindow(ToolbarRows, QMainWindow):
             restore(hist.cur)
             self.view3d.update()
             self._st(f"{word}: this step cannot be restored and was left out ({ex})"); return
+        if where == "project":
+            self._follow_step_names(left, s)
         self.view3d.update()
         self._st(f"{word} ({where}) — {len(hist.undo_stack)} undo / "
                  f"{len(hist.redo_stack)} redo step(s) left")
@@ -48012,7 +48062,8 @@ class MainWindow(ToolbarRows, QMainWindow):
 
     # ── machine elements: one panel with a live preview for seven tools ──────
     def _build_element_dock(self):
-        self._renamed_names = []            # ("name" / "set", old, new) of the parts, for Undo
+        self._step_names = []               # renamings since the last undo step, see _history_push
+        self._renamed_steps = []            # [(state before, state after, renamings)], for Undo
         self._element_preview = None        # the running tool: {"kind", "panel", "entries", …}
         self._last_elements = {}            # the values each tool was last used with
         self._element_timer = QTimer(self); self._element_timer.setSingleShot(True)
@@ -48181,17 +48232,24 @@ class MainWindow(ToolbarRows, QMainWindow):
 
             def apart(a, b):
                 """how little two parts seem to belong together"""
-                places = [np.concatenate([np.asarray(o.get(key, (0.0, 0.0, 0.0)), float)
-                                          for key in ("position", "rotation")]) for o in (a, b)]
+                (at, turn), (at_b, turn_b) = ([np.asarray(o.get(key, (0.0, 0.0, 0.0)), float)
+                                               for key in ("position", "rotation")] for o in (a, b))
+                off = float(np.linalg.norm(at - at_b))
                 named = [o["name"] == f"{data['set']} {o[kind]['role']}" for o in (a, b)]
-                return (not np.allclose(*places, atol=1e-6), named[0] != named[1],
+                return (off > 1e-6 or not np.allclose(turn, turn_b), named[0] != named[1], round(off, 6),
                         abs(same[id(a)][1] - same[id(b)][1]))
-            rivals = [o for o, _index in same.values() if o[kind]["role"] == role]
-            for other_role in sorted({o[kind]["role"] for o, _index in same.values()} - {role}):
-                nearest = min((o for o, _index in same.values() if o[kind]["role"] == other_role),
-                              key=lambda o: apart(entry, o))
-                if min(rivals, key=lambda o: apart(o, nearest)) is entry:
-                    members[other_role] = nearest
+            by_role = {}
+            for o, _index in same.values():
+                by_role.setdefault(o[kind]["role"], []).append(o)
+            for other_role in sorted(set(by_role) - {role}):     # each part goes to one of the others
+                pairs = sorted(((a, b) for a in by_role[role] for b in by_role[other_role]),
+                               key=lambda pair: apart(*pair))
+                used = set()
+                for a, b in pairs:
+                    if id(a) not in used and id(b) not in used:
+                        used |= {id(a), id(b)}
+                        if a is entry:
+                            members[other_role] = b
         return {"data": data, "title": data.get("set") if len(members) > 1 else entry["name"],
                 "set": data.get("set"), "members": members, "clicked": entry,
                 "roles": self._element_roles(kind, data)}
@@ -48225,8 +48283,19 @@ class MainWindow(ToolbarRows, QMainWindow):
         solids = [o for o in objects if _assembly_is_solid(o) and not o.get("fastener")]
         shown = {id(o) for o in solids if entry_visible(o)}
         ways = [shown] + ([{id(o) for o in solids}] if len(shown) < len(solids) else [])
-        edit = {"set": None, "clicked": entry, "moved": False, "skip": set(),
-                "host_there": any(o["name"] == entry["fastener"].get("host") for o in solids)}
+        edit = {"set": None, "clicked": entry, "moved": False, "skip": set()}
+
+        def clamps(main):
+            """whether the part a screw names as its host is one it goes through"""
+            seat, axis = fastener_frame(main)
+            for solid in solids:
+                if solid["name"] == main["fastener"].get("host"):
+                    rel = np.asarray(solid["solid"][0], float).reshape(-1, 3) - seat
+                    t = rel @ axis
+                    near = t[np.linalg.norm(rel - np.outer(t, axis), axis=1) < 2.0 * main["fastener"]["size"]]
+                    reach = main["fastener"].get("length", 0.0) + main["fastener"]["size"]
+                    return bool(len(near)) and float(near.min()) < 0.1 and float(near.max()) > -reach
+            return False
         for main in mains:
             best = None
             for host in self._fastener_seats(main, objects):
@@ -48241,10 +48310,11 @@ class MainWindow(ToolbarRows, QMainWindow):
                 if best is not None and best[0][2] == 0 and best[0][3] and best[0][0] == len(mates):
                     break                            # (everything there is in this hole)
             if best is not None:
-                return dict(edit, data=main["fastener"], title=main["name"],
-                            roles=tuple(best[1]["members"]), **best[1])
+                return dict(edit, data=main["fastener"], title=main["name"], host_there=clamps(main),
+                            home_counted=best[1]["counted"], roles=tuple(best[1]["members"]), **best[1])
         return dict(edit, data=entry["fastener"], title=entry["name"], members={"main": entry},
-                    roles=("main",), host=None, fit=None, flip=False, washer=False, nut=False, counted=None)
+                    roles=("main",), host=None, fit=None, flip=False, washer=False, nut=False, counted=None,
+                    home_counted=None, host_there=clamps(entry))
 
     def _fastener_seats(self, entry, objects):
         """The holes around a fastener's axis: [(solid, face, view direction, its rotation)], its
@@ -48287,6 +48357,7 @@ class MainWindow(ToolbarRows, QMainWindow):
         screw = main["fastener"]["kind"] in FASTENER_SCREWS
         alone = sum(o["fastener"]["kind"] in FASTENER_SCREWS for o in mates) == 1
         seat, up = fastener_frame(main)
+        own = main["fastener"].get("host")
         best = None
         for flip in (False, True) if fit.get("flipped") else (False,):
             side = fit["flipped"] if flip else fit
@@ -48304,9 +48375,10 @@ class MainWindow(ToolbarRows, QMainWindow):
                         there = [o for o, off in fits if off < 0.02]
                         exact += bool(there)
                         if not there and role in ("nut", "far washer") and alone:
-                            # the thickness has changed since: the one on the far side of the only screw
-                            far = [o for o, point, _theirs in frames
-                                   if any(o is x for x, _off in fits) and float((point - seat) @ up) < 0.0]
+                            # the plate has become thicker since: it is inside the plate now
+                            far = [o for o, point, _theirs in frames if any(o is x for x, _off in fits)
+                                   and own and o["fastener"].get("host") == own
+                                   and float((point - seat) @ up) < 0.0 < float((point - origin) @ up)]
                             there = far if len(far) == 1 else []
                         if there:
                             members[role] = there[0]
@@ -48359,8 +48431,11 @@ class MainWindow(ToolbarRows, QMainWindow):
                     kept[role] = member["name"]
             panel.finish(entries, taken, p, kept)
             title = ", ".join(entry["name"] for entry in entries)
+        reshaped = preview["key"][0] != edit["key"][0] or not self._element_unmoved(edit, entries)
         old_objects = [o for o in objects if not o.get("preview")]
-        old_values = [(member, dict(member)) for member in members.values()]
+        built_on = any(entry_descendants(member, objects) for member in members.values())
+        old_values = [(o, dict(o), copy.deepcopy(vars(o["sketch"])) if built_on and o.get("sketch") is not None
+                       else None) for o in old_objects]
         for entry in entries:
             role, look = entry.pop("role"), entry.pop("_look")
             entry.pop("preview")
@@ -48389,18 +48464,13 @@ class MainWindow(ToolbarRows, QMainWindow):
         self.state["objects"][:] = [o for o in objects[:last + 1] if id(o) not in leave] + added + \
             [o for o in objects[last + 1:] if id(o) not in leave]
         try:                                                 # what is built on the parts follows them
-            for member, _old in old_values:
+            for member in members.values() if reshaped else ():
                 self._regenerate(member)
             self._apply_cuts()
         except Exception as ex:
             _trace(f"Editing {edit['title']} failed:\n{traceback.format_exc()}")
-            for member, old in old_values:
-                self.view3d.release_buffers(member)
-                member.clear(); member.update(old)
             self.state["objects"][:] = old_objects
-            for member, _old in old_values:
-                self._regenerate(member)
-            self._apply_cuts()
+            self._put_back(old_values)
             self._close_element_tool()
             self._rebuild_tree(); self.view3d.update()
             self._st(f"{edit['title']} stays as it was: what is built on it cannot follow ({ex})")
@@ -48418,6 +48488,22 @@ class MainWindow(ToolbarRows, QMainWindow):
         self._select_after_element(selected)
         self._st(f"Updated {title}{note}")
 
+    def _put_back(self, old_values):
+        """Objects get the values they had: [(object, its old dict, the old values of its sketch)]."""
+        buffers = ("_vbo_id", "_edge_vbo_id")
+        for entry, old, sketch in old_values:
+            same = entry.get("solid") is old.get("solid")
+            if not same:
+                self.view3d.release_buffers(entry)
+            drawn = {key: entry[key] for key in buffers if key in entry}
+            entry.clear()
+            entry.update({key: value for key, value in old.items() if key not in buffers}, **drawn)
+            if sketch is not None:
+                vars(entry["sketch"]).clear()
+                vars(entry["sketch"]).update(sketch)
+            if not same and entry.get("solid"):
+                self._cache_normals(entry)
+
     def _set_part_names(self):
         """The names the parts of all sets would have by themselves: a renamed fan keeps its
         "Fan 1", so another one must not be called that."""
@@ -48432,37 +48518,12 @@ class MainWindow(ToolbarRows, QMainWindow):
         """Fan items of simulation studies name the fan of the project whose curve they follow."""
         if kind != "fan" or any((o.get(kind) or {}).get("set") == old for o in self.state["objects"]):
             return
-        self._renamed_names.append(("set", old, new))
+        self._note_renamed("set", old, new)
         for study in [getattr(self, "_thermal_study", None) or {}] + \
                 [o.get("study_data") or {} for o in self.state["objects"] if o.get("type") == "thermal"]:
             for component in study.get("components") or []:
                 if (component.get("flow") or {}).get("source") == old:
                     component["flow"]["source"] = new
-
-    def _follow_restored_names(self):
-        """After undo / redo: the open assembly and the open study are no part of the restored
-        project; what they name by a name that was given or taken back in this step follows."""
-        objects = self.state["objects"]
-
-        def there(what, name):
-            """the name this object has now, over the renamings made since the program started"""
-            present = {o["name"] for o in objects} if what == "name" else \
-                {(o.get("fan") or {}).get("set") for o in objects}
-            known, line = {name}, [name]
-            for current in line:
-                if current in present:
-                    return current
-                for kind, old, new in reversed(self._renamed_names):
-                    for a, b in ((old, new), (new, old)) if kind == what else ():
-                        if a == current and b not in known:
-                            known.add(b); line.append(b)
-            return name
-        for data in (self._assembly, getattr(self, "_thermal_study", None) or {}):
-            for component in data.get("components") or []:
-                if component.get("kind") == "project" and component.get("source_name"):
-                    component["source_name"] = there("name", component["source_name"])
-                if (component.get("flow") or {}).get("source"):
-                    component["flow"]["source"] = there("set", component["flow"]["source"])
 
     def _select_after_element(self, entry):
         self.state["selected"] = entry
@@ -48711,7 +48772,7 @@ class MainWindow(ToolbarRows, QMainWindow):
         """Whether the preview has the same parts at the same places as those being edited."""
         members = edit["members"]
         return {entry["role"] for entry in entries} == set(members) and all(
-            np.allclose(entry["position"], members[entry["role"]].get("position", (0.0, 0.0, 0.0)), atol=1e-3)
+            np.allclose(entry["position"], members[entry["role"]].get("position", (0.0, 0.0, 0.0)), atol=0.02)
             and np.allclose(_import_rotation_matrix(entry["rotation"]), _import_rotation_matrix(
                 members[entry["role"]].get("rotation", (0.0, 0.0, 0.0))), atol=1e-4) for entry in entries)
 
@@ -49123,11 +49184,19 @@ class MainWindow(ToolbarRows, QMainWindow):
         if edit is not None:                                 # the head stays on its side
             now = panel.active_fit()
             direction = now["axis"] if now is not None else fastener_frame(edit["members"]["main"])[1]
-            same = self._fastener_fit_at(*chosen, direction, edit["counted"])
-            if host is not None and same is not None and chosen[0] is host[0] and any(
-                    side is not None and float(side["axis"] @ now["axis"]) > 0.9999 and
-                    float(np.linalg.norm(side["start"] - now["start"])) < 0.02 for side in (same, same["flipped"])):
+            def is_hole(fit, side):
+                return fit is not None and side is not None and any(
+                    end is not None and float(end["axis"] @ side["axis"]) > 0.9999 and
+                    float(np.linalg.norm(end["start"] - side["start"])) < 0.02 for end in (fit, fit["flipped"]))
+            if host is not None and chosen[0] is host[0] and \
+                    is_hole(self._fastener_fit_at(*chosen, direction, edit["counted"]), now):
                 panel.set_no_hole("")                        # (another face of the hole it is in)
+                return
+            home = self._fastener_fit_at(*chosen, direction, edit["home_counted"])
+            if edit["host"] is not None and chosen[0] is edit["host"][0] and is_hole(home, edit["fit"]):
+                edit["counted"] = edit["home_counted"]
+                preview["host"] = (*chosen, direction, self._turned(chosen[0]))
+                panel.move_to(home, direction, False)
                 return
             fit = self._fastener_fit_at(*chosen, direction)
             if fit is not None and abs(float(fit["axis"] @ direction)) < 0.5:       # (a hole across)
@@ -49136,7 +49205,7 @@ class MainWindow(ToolbarRows, QMainWindow):
             if fit is not None:
                 edit["counted"] = None
                 preview["host"] = (*chosen, direction, self._turned(chosen[0]))
-                panel.move_to(fit, direction)
+                panel.move_to(fit, direction, True)
                 return
         fit = self._fastener_fit_at(*chosen, view_dir)
         if fit is not None:
@@ -53682,7 +53751,8 @@ class MainWindow(ToolbarRows, QMainWindow):
         mine = next((o is entry for o in objects if o is entry or
                      (o["name"] == old and _assembly_is_solid(o))), True)    # (else they mean the other one)
         if entry["type"] in ("extrusion", "imported") and mine:  # assembly components follow their source
-            self._renamed_names.append(("name", old, new_name))
+            self._note_renamed("name", old, new_name, any(
+                o is not entry and o["name"] in (old, new_name) for o in objects))
             for component in self._assembly["components"]:
                 if component["kind"] == "project" and component.get("source_name") == old:
                     component["source_name"] = new_name
@@ -54761,7 +54831,7 @@ class MainWindow(ToolbarRows, QMainWindow):
         self._mesh_position_timer.start(400)
 
     def _record_import_position_history(self):
-        self._proj_hist.push(self._project_state())
+        self._history_push()
 
     def _flush_import_position_history(self):
         timer = getattr(self, "_mesh_position_timer", None)
@@ -57771,6 +57841,9 @@ class MainWindow(ToolbarRows, QMainWindow):
                             e["fastener"]["host"] = str(od["fastener"]["host"])
                         if isinstance(od["fastener"].get("joint"), dict):
                             e["fastener"]["joint"] = joint_settings(od["fastener"]["joint"])
+                        if isinstance(od["fastener"].get("placed"), dict):
+                            placed = joint_settings(od["fastener"]["placed"])
+                            e["fastener"]["placed"] = {key: placed[key] for key in JOINT_PLACEMENT}
                     except ValueError:
                         pass
                 if e["source_format"] == "bridge":

@@ -622,22 +622,36 @@ class Edit(Case):
         np.testing.assert_allclose(np.asarray(self.objects[1]["frame"][0], float), after, atol=1e-6)
 
     def test_what_is_built_on_it_cannot_follow(self):
-        """then nothing is changed at all"""
-        rotor, _frame = self.make("fan")
+        """then nothing is changed at all, and the parts are drawn anew"""
+        spring = self.make("spring")[0]
+        sketch = cad.Sketch("XY", "on the spring")
+        child = {"type": "sketch", "name": sketch.name, "sketch": sketch, "parent": spring,
+                 "visible": True, "tree_item": None}
+        self.put([spring, child])
         state = self.window._project_state()
-        self.edit(rotor); self.set("diameter", 200.0); self.update()
-        real, calls = self.window._regenerate, []
 
-        def fails_once(entry, *args):
-            calls.append(entry)
-            if len(calls) == 1:
-                raise ValueError("no such face")
-            return real(entry, *args)
-        with mock.patch.object(self.window, "_regenerate", fails_once):
+        def half_done(_entry, *_args):
+            sketch.name = "changed"
+            child["visible"] = False
+            raise ValueError("no such face")
+        for _twice in range(2):
+            self.edit(spring); self.set("coil_d", 14.0); self.update()
+            spring["_vbo_id"] = 7
+            with mock.patch.object(self.window, "_regenerate", half_done):
+                self.window.btn_element_ok.click()
+            self.assertIsNone(self.window._element_preview)
+            self.assertEqual(self.window._project_state(), state)
+            self.assertNotIn("_vbo_id", spring)
+            self.assertIn("stays as it was", self.window.statusBar().currentMessage())
+        self.window.view3d._pending_buffer_deletes.clear()
+
+    def test_value_without_a_new_shape(self):
+        """what is built on the part need not follow then"""
+        rotor, _frame = self.make("fan")
+        self.edit(rotor); self.set("speed", 1234.0); self.update()
+        with mock.patch.object(self.window, "_regenerate", side_effect=ValueError("no such face")):
             self.window.btn_element_ok.click()
-        self.assertIsNone(self.window._element_preview)
-        self.assertEqual(self.window._project_state(), state)
-        self.assertIn("stays as it was", self.window.statusBar().currentMessage())
+        self.assertEqual(rotor["fan"]["speed"], 1234.0)
 
     def test_nothing_left(self):
         """only parts that were deleted before would be made: a reason, and no Apply"""
@@ -673,6 +687,49 @@ class Edit(Case):
             step()
             self.assertEqual(component["source_name"], f"Compression spring {name}")
             self.assertIn(component["source_name"], [o["name"] for o in self.objects])
+
+    def test_names_used_again(self):
+        """undo and redo take back the renaming of their step, no other one"""
+        first, second = self.make("spring", lambda p: self.set("coil_d", 10.0))[0], \
+            self.make("spring", lambda p: self.set("coil_d", 12.0))[0]
+        first["spring"]["free_length"] = 31.0                       # (to tell it from the other one)
+        self.window._mark_dirty()
+        component = {"name": "s", "kind": "project", "source_name": first["name"]}
+        self.window._assembly["components"].append(component)
+        self.addCleanup(self.window._assembly["components"].clear)
+        self.window._rename_entry(first, "B")
+        self.window._rename_entry(second, "Compression spring 1×11")
+        for step in (self.window._undo, self.window._undo, self.window._redo, self.window._redo,
+                     self.window._undo, self.window._redo):
+            step()
+            named = next(o for o in self.objects if o["name"] == component["source_name"])
+            self.assertEqual(named["spring"]["free_length"], 31.0)
+
+    def test_deleted_source_stays_missing(self):
+        """a new part that gets the old name of a deleted one is not taken for it"""
+        bearing = self.make("bearing")[0]
+        name = bearing["name"]
+        component = {"name": "b", "kind": "project", "source_name": name}
+        self.window._assembly["components"].append(component)
+        self.addCleanup(self.window._assembly["components"].clear)
+        self.window._rename_entry(bearing, "Front")
+        self.put([])
+        self.assertEqual(self.make("bearing")[0]["name"], name)
+        self.make("spring")
+        self.window._undo()
+        self.assertEqual(component["source_name"], "Front")
+
+    def test_parts_of_equal_sets_moved_apart(self):
+        sets = [self.make("magnet"), self.make("magnet")]
+        for side, parts in zip(("Left", "Right"), sets):
+            for part in parts:
+                part["name"] = f"{side} {part['magnet']['role']}"
+                part["magnet"]["set"] = "Plunger solenoid 1"
+                part["position"] = [60.0 * (side == "Right"), 0.0, 2.0 * (part["magnet"]["role"] == "armature")]
+        for parts in sets:
+            for part in parts:
+                found = self.window._element_edit(part, "magnet")["members"].values()
+                self.assertEqual({id(o) for o in found}, {id(o) for o in parts})
 
     def test_other_part_of_the_same_name(self):
         """the assembly means the first of two parts called the same: it does not follow the second"""
@@ -891,6 +948,7 @@ class EditFastener(Case):
         self.assertEqual(len(self.window._element_preview["edit"]["members"]), 4)
         self.apply_now()
         self.assertAlmostEqual(far["position"][2], -4.0)
+        self.assertAlmostEqual(screw["fastener"]["joint"]["clamped"], 14.0)
         self.assertLess(nut["position"][2], -5.0)
 
     def test_moved_to_another_hole(self):
@@ -911,6 +969,56 @@ class EditFastener(Case):
         self.panel.nut.click(); self.apply_now()
         self.window._edit_element(parts[0]); self.click_hole(body); self.apply_now()
         self.assertEqual(len([o for o in self.objects if "fastener" in o]), 1)
+
+    def test_moved_there_and_back(self):
+        """back in its own hole before Apply: what was set by hand stays"""
+        body, (screw, *_rest) = self.sorted_place()
+        other = self.add_block("Other", (60, 40, 20), 50, 6.6)
+        screw["fastener"]["joint"].update(clamped=7.0, clamped_material="Steel")
+        self.window._mark_dirty()
+        self.window._edit_element(screw)
+        self.click_hole(other); self.update(); self.click_hole(body)
+        self.panel.grade.setCurrentIndex(self.panel.grade.findData("10.9")); self.apply_now()
+        joint = screw["fastener"]["joint"]
+        self.assertEqual((joint["clamped"], joint["clamped_material"], joint["host"]), (7.0, "Steel", "Plate"))
+
+    def test_loose_nut_elsewhere(self):
+        """a nut in another plate on the same axis, and one pulled off by hand, stay where they are"""
+        body, (screw, washer, nut, far) = self.sorted_place()
+        for host in ("Plate", "Other"):
+            for part, z in ((far, -20.0), (nut, -30.0)):
+                part["position"] = [0.0, 0.0, z]; part["fastener"]["host"] = host
+            self.window._mark_dirty()
+            for part in (screw, nut, far):
+                state = self.window._project_state()
+                self.window._edit_element(part); self.update()
+                members = self.window._element_preview["edit"]["members"].values()
+                self.assertFalse(any(o is nut or o is far for o in members) and any(o is screw for o in members))
+                self.apply_now()
+                self.assertEqual(self.window._project_state(), state)
+
+    def test_thread_set_by_hand(self):
+        body, (screw, *_rest) = self.sorted_place()
+        screw["fastener"]["joint"].update(thread="insert", engagement=8.0, clamped_material="Steel")
+        self.put(self.window._objects_from_data(json.loads(json.dumps(self.window._project_data()))))
+        screw = next(o for o in self.objects if o.get("fastener", {}).get("kind") == "cap")
+        self.window._edit_element(screw)
+        self.panel.grade.setCurrentIndex(self.panel.grade.findData("10.9")); self.apply_now()
+        joint = screw["fastener"]["joint"]
+        self.assertEqual((joint["thread"], joint["engagement"], joint["clamped_material"]), ("insert", 8.0, "Steel"))
+
+    def test_joint_check_closed_with_ok(self):
+        """its rounded values are not taken for ones set by hand"""
+        self.add_block("Lid", (60, 40, 3.175), 10, 6.6)
+        body, parts = self.place(False, False, body=self.add_block("Plate", (60, 40, 10), 0, 5.0))
+        screw, joint = parts[0], parts[0]["fastener"]["joint"]
+        joint.update(clamped=round(joint["clamped"], 2), engagement=round(joint["engagement"], 2))
+        before = joint["engagement"]
+        self.window._mark_dirty()
+        self.window._edit_element(screw)
+        self.panel.length.setValue(screw["fastener"]["length"] - 4.0); self.apply_now()
+        self.assertNotAlmostEqual(screw["fastener"]["joint"]["engagement"], before, 2)
+        self.assertAlmostEqual(screw["fastener"]["joint"]["clamped"], 3.175, 4)
 
     def test_to_countersunk(self):
         body, parts = self.place(True, True)

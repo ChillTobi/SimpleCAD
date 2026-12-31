@@ -247,6 +247,11 @@ def between_parts(result):
     return float(lines[0].split(": ")[1].split(" W")[0]) if lines else 0.0
 
 
+# a plastic cover on posts 30 mm above a plate of 100 mm with 5 W
+COVER_ON_POSTS = [((100, 100, 3), (0, 0, -1.5), 5.0, "Aluminium"), ((100, 100, 2), (0, 0, 31), 0.0, "ABS")] + \
+    [((6, 6, 30), (x, y, 15), 0.0, "ABS") for x in (-47, 47) for y in (-47, 47)]
+
+
 def far_off(result):
     """The warning of a Conduction run that names the shapes whose estimates of the air are
     known to read far from the Airflow solver ("" without one)."""
@@ -607,22 +612,74 @@ class Conduction(unittest.TestCase):
         self.assertAlmostEqual(hottest(holes), 100.0, delta=1.5)
         note = far_off(holes)
         self.assertTrue(note.startswith("⚠ Shapes for which Conduction is known to read far from the Airflow "
-                                        "solver: the parts in the space with 2 openings (32 cm² in all), whose "
-                                        "air takes "), note)
+                                        "solver: the parts in the space around 'B0' with 2 openings (32 cm² in "
+                                        "all), whose air takes "), note)
         self.assertTrue(note.endswith(". Use the Airflow solver where these temperatures matter."), note)
         self.assertAlmostEqual(float(note.split("whose air takes ")[1].split(" W")[0]), 2.8, delta=0.4)
-        # … and the air that rises through the hole in the lid (0.53 W): two shapes
+        # … and the air that rises through the hole in the lid (0.53 W): two shapes. (That heat
+        # counts per housing: see test_warning_per_housing)
         self.assertEqual(note.count("can read up to about 15 K too warm (more air passes than estimated)"), 2)
         grille = solve(inside + walls + plate(-29) +
                        plate(29, slots=tuple(range(-48, 49, 16)), width=6.0, length=100.0), "thermal", cell_mm=2.0)
         self.assertAlmostEqual(hottest(grille), 114.0, delta=1.5)
         note = far_off(grille)
         self.assertTrue(note.startswith("⚠ A shape for which Conduction is known to read far from the Airflow "
-                                        "solver: the parts below the openings in the top of enclosed spaces, "
-                                        "through which "), note)
+                                        "solver: the parts below the openings in the top of the space around "
+                                        "'B0', through which "), note)
         self.assertAlmostEqual(float(note.split("through which ")[1].split(" W")[0]), 0.75, delta=0.15)
         self.assertIn("W rise, can read up to about 15 K too warm", note)
         self.assertLess(abs(holes["balance_error"]) + abs(grille["balance_error"]), 0.001)
+
+    def test_warning_per_housing(self):
+        # two of the small housings with a hole of 40 mm in the lid: 0.25 W rise through each,
+        # too little for the warning, and each chip reads what it reads alone (the two were
+        # added up, 0.51 W, and both housings were said to read up to 15 K too warm)
+        one = housing(lid_with_hole(40.0))
+        two = one + [(size, (at[0] + 150, at[1], at[2]), power, material) for size, at, power, material in one]
+        alone, both = (solve(blocks, "thermal", cell_mm=1.0, max_cells=800000) for blocks in (one, two))
+        self.assertAlmostEqual(hottest(alone), hottest(both), delta=0.1)
+        self.assertEqual([far_off(alone), far_off(both)], ["", ""])
+
+    def test_warning_beside_another_source(self):
+        # the plate of 100 mm, 3 mm beside a heated one of half its height (5 W), reads 6 K too
+        # cool, also with another warm plate 200 mm away: the 0.98 W that cross the gap count
+        # against the heat of the warm plate beside it. (They counted against that of all
+        # sources, 10 W, and the warning was gone)
+        plates = [((100, 3, 50), (0, 0, -25), 5.0, "Aluminium"), ((100, 3, 100), (0, 6, 0), 0.0, "Aluminium"),
+                  ((100, 3, 100), (0, 200, 0), 5.0, "Aluminium")]
+        result = solve(plates, "thermal")
+        self.assertAlmostEqual(result["bodies"][1]["mean"], 40.6, delta=1.5)
+        self.assertIn("'B0'", far_off(result))
+        self.assertIn("6 K too cool", far_off(result))
+        # the same for the 1.9 of 5 W that the air below a cover on posts takes outside, with
+        # another plate that gives off 50 W
+        away = solve(COVER_ON_POSTS + [((100, 100, 3), (200, 0, -1.5), 50.0, "Aluminium")], "thermal", cell_mm=2.0)
+        self.assertAlmostEqual(away["bodies"][0]["mean"], 62.6, delta=1.0)
+        self.assertIn("4 K too cool", far_off(away))
+
+    def test_warning_follows_the_rise(self):
+        # a strip with 1 W, 33 K above the room, 2 mm beside a plate that is 7 K above it:
+        # Airflow with 150 000 cells finds the strip 1.4 K and the plate 0.3 K cooler. The
+        # 10 K too warm and 6 K too cool found with 5 W are no claim to make here
+        weak = solve([((100, 3, 10), (0, 0, -45), 1.0, "Aluminium"), ((100, 3, 100), (0, 5, 0), 0.0, "Aluminium")],
+                     "thermal")
+        self.assertAlmostEqual(weak["bodies"][0]["mean"], 58.2, delta=1.5)
+        self.assertEqual(far_off(weak), "")
+        # and a plate whose far face is held at the temperature of the room is not 6 K too cool
+        held = solve([((100, 3, 50), (0, 0, -25), 5.0, "Aluminium"), ((100, 3, 100), (0, 6, 0), 0.0, "Aluminium")],
+                     "thermal", conditions=[("fixed", ((1, 3),), {"temperature_c": 25.0})])       # (+Y)
+        self.assertAlmostEqual(held["bodies"][1]["mean"], 25.0, delta=0.1)
+        self.assertEqual(far_off(held), "")
+
+    def test_warning_names_parts_together(self):
+        # two covers on posts: one entry for both, which names the plate below each (it was
+        # there twice, word for word the same)
+        note = far_off(solve(COVER_ON_POSTS + [(size, (at[0] + 130, at[1], at[2]), power, material)
+                                               for size, at, power, material in COVER_ON_POSTS],
+                             "thermal", cell_mm=2.0))
+        self.assertEqual(note.count("the air below a board or a cover on posts"), 1)
+        self.assertIn("'B0'", note)
+        self.assertIn("'B6'", note)
 
     def test_board_and_cover_on_posts(self):
         # a board of 100 × 80 mm with a 2 W chip on four standoffs of 8 mm above an aluminium
@@ -640,16 +697,14 @@ class Conduction(unittest.TestCase):
         # a plastic cover on posts 30 mm above a plate of 100 mm with 5 W: Airflow 66.3 °C (the
         # plate alone 67.0 °C). The estimate for its four tall openings takes too much heat
         # out, and the plate reads 3 to 4 K too cool
-        cover = [((100, 100, 3), (0, 0, -1.5), 5.0, "Aluminium"), ((100, 100, 2), (0, 0, 31), 0.0, "ABS")] + \
-            [((6, 6, 30), (x, y, 15), 0.0, "ABS") for x in (-47, 47) for y in (-47, 47)]
-        result = solve(cover, "thermal", cell_mm=2.0)
+        result = solve(COVER_ON_POSTS, "thermal", cell_mm=2.0)
         self.assertAlmostEqual(hottest(result), EXPECTED["fem_cover_on_posts"], delta=1.0)
         self.assertAlmostEqual(hottest(result), 66.3, delta=5.0)
         self.assertLess(abs(result["balance_error"]), 0.001)
         # … which the warning says (1.89 of the 5 W leave with the air of that space)
-        self.assertIn("the parts at the space with 4 openings (106 cm² in all), the air below a board or a "
-                      "cover on posts, can read up to about 6 K too warm (a warm part above a cold base) or "
-                      "4 K too cool (a warm part below a cover)", far_off(result))
+        self.assertIn("the parts at the space around 'B0' with 4 openings (106 cm² in all), the air below a "
+                      "board or a cover on posts, can read up to about 3 K too warm (a warm part above a cold "
+                      "base) or 4 K too cool (a warm part below a cover)", far_off(result))
 
     def test_tube(self):
         # a square aluminium tube of 40 mm with walls of 3 mm, 40 mm long, 5 W: lying, the warm
@@ -1054,10 +1109,12 @@ class Conduction(unittest.TestCase):
         # empty cup. The air that takes the vapour comes in as dry as the room's and the
         # vapour makes it lighter, so the evaporation is held back far less than the
         # convection: by the rim, which keeps the air off a small surface. The Airflow solver,
-        # which follows the vapour: the water at 61.0 / 60.2 / 62.2 °C with 2.07 / 2.16 /
-        # 2.09 W of evaporation on 60 000 / 150 000 / 300 000 cells, and at 63.3 °C with
-        # 1.93 W on 150 000 cells when the solver starts differently: the air above it settles
-        # in one of two patterns. (With the coefficient of the face, which is low because the
+        # which follows the vapour: the water at 60.8 / 60.6 °C with 2.09 / 2.14 W of
+        # evaporation on 60 000 / 150 000 cells. (Before the flow of the evaporation was
+        # counted: 61.0 / 60.2 / 62.2 °C with 2.07 / 2.16 / 2.09 W on 60 000 / 150 000 /
+        # 300 000 cells, and 63.3 °C with 1.93 W on 150 000 cells when the solver started
+        # differently: the air above it settles in one of two patterns.)
+        # (With the coefficient of the face, which is low because the
         # air has been warmed on its way, the water read 73.6 °C with 1.05 W, and 65.1 °C with
         # the cup filled to the rim; with the exchange through the opening as the only limit,
         # 57.1 °C.)
@@ -1083,8 +1140,8 @@ class Conduction(unittest.TestCase):
         self.assertLess(share, 82.0)
         self.assertLess(float(note[0].split("faces give off ")[1].split(" W")[0]), 0.2)
         self.assertLess(abs(result["balance_error"]), 0.001)
-        # filled to the rim it is a free surface: Airflow 57.0 °C with 2.38 W (60 000 cells),
-        # 57.7 °C with 2.37 W (150 000)
+        # filled to the rim it is a free surface: Airflow 56.4 °C with 2.44 W (60 000 cells),
+        # 57.0 °C with 2.42 W (150 000)
         full = solve(cup(40, 40, 40, 3, 5.0), "thermal", cell_mm=1.5,
                      conditions=[("bath", (TOP,), {"fill_auto": False, "fill_z": 20.0, "evaporation": True})])
         self.assertAlmostEqual(full["liquids"][0]["t_liquid"], 57.3, delta=1.0)
@@ -1100,8 +1157,8 @@ class Conduction(unittest.TestCase):
     def test_bath_in_a_wide_cup(self):
         # the rim holds the vapour of a wide surface back far less than that of a narrow one:
         # water 30 mm below the rim of an aluminium cup of 80 mm (74 mm inside) with 14 W.
-        # Airflow (60 000 cells): 52.8 °C with 7.96 W of evaporation and 0.62 W from the
-        # surface to the air; filled to the rim 54.1 °C with 8.12 W. (With the exchange through
+        # Airflow (60 000 cells): 52.2 °C with 8.15 W of evaporation and 0.57 W from the
+        # surface to the air; filled to the rim 53.5 °C with 8.24 W. (With the exchange through
         # the opening as the only limit and the surface held back like the dry faces: 56.1 °C,
         # and 0.08 W from the surface to the air.)
         def run(level, blocks=cup(80, 80, 40, 3, 14.0)):
@@ -1133,10 +1190,10 @@ class Conduction(unittest.TestCase):
         # the same cup with the water 10 mm below its rim, under a plastic lid with a hole: the
         # vapour leaves with what the hole exchanges, and part of it condenses on the lid, which
         # is colder than the water, and hands it its heat of evaporation. From the open cup to
-        # the closed one: 62.9 °C (2.02 W of evaporation), a hole of 20 mm 63.8 °C (1.70 W),
-        # of 10 mm 73.1 °C (0.98 W, of which 0.24 W condense), closed 79.8 °C (0.42 W, all of
-        # which condense). The Airflow solver with 60 000 cells: 63.6 °C, 62.4 °C (1.87 W, of
-        # which 0.12 W condense), 72.1 °C (1.11 W, 0.33 W), 79.8 °C (0.44 W): a lid with a hole
+        # the closed one: 62.1 °C (2.10 W of evaporation), a hole of 20 mm 63.1 °C (1.77 W),
+        # of 10 mm 72.4 °C (1.06 W, of which 0.25 W condense), closed 79.7 °C (0.45 W, all of
+        # which condense). The Airflow solver with 60 000 cells: 62.8 °C, 61.7 °C (1.93 W, of
+        # which 0.13 W condense), 71.5 °C (1.18 W, 0.34 W), 79.7 °C (0.47 W): a lid with a hole
         # of 20 mm holds back little more than the rim does. (The air under a lid with a hole
         # counted as free air because of the liquid in it: 1.7 W left through the hole of
         # 10 mm. And nothing evaporated under a closed lid: 81.2 °C, Airflow 81.5 °C.)
@@ -1167,7 +1224,7 @@ class Conduction(unittest.TestCase):
         self.assertLess(large["t_liquid"] + 6.0, small["t_liquid"])
         self.assertLess(small["t_liquid"] + 5.0, none["t_liquid"])
         # under the closed lid no vapour leaves: all that evaporates condenses on the lid,
-        # which so takes 0.42 W more from the water than the still air hands it
+        # which so takes 0.45 W more from the water than the still air hands it
         self.assertAlmostEqual(none["t_liquid"], 79.8, delta=1.0)
         self.assertAlmostEqual(none["evaporation"], 0.43, delta=0.08)
         # (the next three hold by the bookkeeping: they guard the entries, not the physics)
@@ -1194,10 +1251,10 @@ class Conduction(unittest.TestCase):
         self.assertEqual([far_off(run) for run in (_open, wide, narrow, _closed)], [""] * 4)
         # a plate 3 mm above the cup filled to the rim: the vapour leaves through the air of
         # the gap, mostly by diffusion, and more than a third of it condenses on the plate.
-        # Airflow: 71.0 °C with 1.57 W, of which 0.60 W condense. (Without the condensation
-        # 72.5 °C with 1.16 W in both solvers.) Under a plate of aluminium, which
-        # stays colder, 67.8 °C with 1.93 W, of which 1.13 W condense (Airflow 67.7 °C, 1.94 W,
-        # 1.11 W).
+        # Airflow: 70.1 °C with 1.66 W, of which 0.61 W condense. (Without the condensation
+        # 71.5 °C with 1.25 W.) Under a plate of aluminium, which
+        # stays colder, 67.0 °C with 2.00 W, of which 1.15 W condense (Airflow 66.8 °C, 2.02 W,
+        # 1.13 W).
         def plate(material):
             result = solve(cup(40, 40, 40, 3, 5.0) + [((60, 60, 3), (0, 0, 24.5), 0.0, material)], "thermal",
                            cell_mm=1.5, conditions=[("bath", (TOP,), {"fill_auto": False, "fill_z": 20.0,
@@ -1222,9 +1279,9 @@ class Conduction(unittest.TestCase):
         self.assertAlmostEqual(cold["t_liquid"], 67.7, delta=1.5)
         self.assertLess(cold["t_liquid"] + 1.5, bath["t_liquid"])
         # a plate 30 or 60 mm above the rim of the cup with the water 10 mm below it is no lid:
-        # nothing condenses on it (Airflow: 0.001 W and none, the plate at 34.0 and 29.7 °C).
+        # nothing condenses on it (Airflow: none on either, the plate at 33.1 and 30.9 °C).
         # (Any part above a space open at the top counted, at any height: 0.24 and 0.20 W on
-        # these plates, 42 and 38 °C.) 15 mm above the rim it takes 0.26 W (Airflow 0.25 W).
+        # these plates, 42 and 38 °C.) 15 mm above the rim it takes 0.27 W (Airflow 0.21 W).
         def above(gap):
             result = solve(cup(40, 40, 40, 3, 5.0) + [((60, 60, 3), (0, 0, 21.5 + gap), 0.0, "ABS")], "thermal",
                            cell_mm=2.0, conditions=[("bath", (TOP,), {"fill_auto": False, "fill_z": 10.0,
@@ -1244,7 +1301,7 @@ class Conduction(unittest.TestCase):
     def test_baths_under_lids(self):
         # two cups in one closed plastic housing, mirror images of each other, 3 W each and one
         # bath condition per cup: their vapour fills the same air and condenses on the walls
-        # of the housing, and both read the same, 60.7 °C. (The air went to the first liquid
+        # of the housing, and both read the same, 59.9 °C. (The air went to the first liquid
         # alone: 65 °C with all the condensation for that one, 87 °C and none for the other,
         # whichever came first in the list.)
         def shifted(blocks, dx):
@@ -1272,19 +1329,21 @@ class Conduction(unittest.TestCase):
             self.assertIn("of the liquids 'C0', 'C1', which share the air above them, the cooler one can read "
                           "up to about 8 K too warm", far_off(result))
         # with a lid with a hole of 12 mm on the left cup and a plate 12 mm above that lid, the
-        # warning lists both shapes, the larger deviation first
+        # warning lists both shapes. (The 10 K for a surface below two parts were found with
+        # 5 W, 65 K above the room: 8 K here)
         capped = solve(blocks + [((40, 14, 2), (-30, sign * 13, 21), 0.0, "ABS") for sign in (-1, 1)] +
                        [((14, 12, 2), (-30 + sign * 13, 0, 21), 0.0, "ABS") for sign in (-1, 1)] +
                        [((40, 40, 2), (-30, 0, 35), 0.0, "ABS")], "thermal", cell_mm=2.0,
                        conditions=[bath((0, TOP)), bath((5, TOP))])
         note = far_off(capped)
         self.assertTrue(note.startswith("⚠ Shapes for which Conduction is known to read far from the Airflow "
-                                        "solver: Liquid bath 'C0', below a part with an opening and a second "
-                                        "part above that opening, can read up to about 10 K too warm"), note)
-        self.assertIn("; of the liquids 'C0', 'C1', which share the air above them", note)
+                                        "solver: "), note)
+        self.assertIn("Liquid bath 'C0', below a part with an opening and a second part above that opening, can "
+                      "read up to about 7 K too warm", note)
+        self.assertIn("of the liquids 'C0', 'C1', which share the air above them", note)
         # one bath condition over two cups under a lid each, 5 W in the left one and none in
         # the right one: the vapour of each stays under its own lid. The heated cup reads
-        # 80 °C with 0.45 W on its lid, the other stays at the 25 °C of the room, as with one
+        # 80 °C with 0.49 W on its lid, the other stays at the 25 °C of the room, as with one
         # condition per cup. (One level of vapour for the whole condition put 1.1 W on the lid
         # and walls of the cold cup: 32.7 °C there, 76.6 °C in the heated one.)
         def lid(dx):
@@ -1328,7 +1387,7 @@ class Conduction(unittest.TestCase):
         # evaporation of the cold one, 65.1 °C (66.2 °C while the flow that the evaporation
         # drives was not counted). (One film from the mean of both surfaces: the cold water
         # weakened it, 68.1 °C. The Airflow solver, for cups with 8 and 1 W in an
-        # aluminium housing held at 25 °C: 73.55 °C with and 73.62 °C without the evaporation
+        # aluminium housing held at 25 °C: 71.68 °C with and 71.73 °C without the evaporation
         # of the cool one.)
         blocks = shifted(cup(40, 40, 40, 3, 5.0), -30.0) + shifted(cup(40, 40, 40, 3, 0.0), 30.0) + housing(144)
         both = solve(blocks, "thermal", cell_mm=2.0, conditions=[bath((0, TOP)), bath((5, TOP))])
@@ -1378,7 +1437,7 @@ class Conduction(unittest.TestCase):
         # side, water on an unheated plate on the other, 10 mm lower. Under a lid with a slot
         # of 10 mm, and under a plate 3 mm above the rim, the air of the container holds more
         # vapour than the cold water can give off, so the warm water reads the same whether
-        # the cold one is set to evaporate or not: 63.7 and 65.2 °C. (What leaves through the
+        # the cold one is set to evaporate or not: 63.0 and 64.5 °C. (What leaves through the
         # opening was estimated from the free evaporation of both: the cold water was
         # credited with 0.14 W under the slot and the warm one read 65.0 for 63.8 °C. And the
         # plate above the cold water took vapour only while that one evaporated as well:
@@ -1390,8 +1449,8 @@ class Conduction(unittest.TestCase):
                     ((86, 3, 40), (0, -18.5, 0), 0.0, "ABS"), ((86, 3, 40), (0, 18.5, 0), 0.0, "ABS")] + top
 
         # With a slot of 30 mm the air of the container is drier and the cold water gives off
-        # 0.09 W: the warm one reads 59.6 against 59.8 °C (Airflow solver, 20 000 cells: 58.9
-        # against 59.4 °C). (The extent of both liquids counted in full for what the rim holds
+        # 0.08 W: the warm one reads 58.9 against 59.1 °C (Airflow solver, 20 000 cells: 58.2
+        # against 58.7 °C). (The extent of both liquids counted in full for what the rim holds
         # back, also of one that gives next to nothing: 59.1 °C.)
         tops = {"slot": ([((38, 40, 3), (-24, 0, 21.5), 0.0, "ABS"), ((38, 40, 3), (24, 0, 21.5), 0.0, "ABS")], 63.7, 0.01),
                 "cover": ([((100, 60, 3), (0, 0, 24.5), 0.0, "ABS")], 65.2, 0.01),
@@ -1410,8 +1469,8 @@ class Conduction(unittest.TestCase):
         # the container with a partition 5 mm below its rim, without a lid, the water 10 mm
         # below the rim on both sides. With 5 W on each side the two liquids give off the same,
         # and the rim holds back what it holds back for one surface of their size together:
-        # 57.3 and 57.9 °C, and 57.9 °C as one bath condition on both plates (Airflow solver,
-        # 20 000 cells: 57.8 °C). (By the extent of each liquid alone: 61.1 and 61.8 °C.)
+        # 56.7 and 57.2 °C, and 57.2 °C as one bath condition on both plates (Airflow solver,
+        # 20 000 cells: 58.1 °C). (By the extent of each liquid alone: 61.1 and 61.8 °C.)
         def container(second):
             return [((38.5, 34, 3), (-20.75, 0, -18.5), 5.0, "Aluminium"), ((38.5, 34, 3), (20.75, 0, -18.5), second, "Aluminium"),
                     ((3, 34, 35), (0, 0, -2.5), 0.0, "ABS"),
@@ -1427,8 +1486,8 @@ class Conduction(unittest.TestCase):
         for liquid in two["liquids"]:
             self.assertAlmostEqual(liquid["t_liquid"], one["liquids"][0]["t_liquid"], delta=1.0)
         # beside an unheated liquid, which gives off a quarter as much, most of what the rim
-        # holds back for the warm one stays: 53.3 °C, and 55.4 °C with the unheated one not
-        # set to evaporate (Airflow: 53.5 and 54.1 °C). (With the extent of both in full:
+        # holds back for the warm one stays: 53.0 °C, and 55.0 °C with the unheated one not
+        # set to evaporate (Airflow: 53.7 and 54.2 °C). (With the extent of both in full:
         # 51.9 °C.)
         beside, alone = (solve(container(0.0), "thermal", cell_mm=2.0, conditions=[bath((0,)), bath((1,), on)])
                          for on in (True, False))
@@ -1439,7 +1498,7 @@ class Conduction(unittest.TestCase):
             self.assertLess(abs(result["balance_error"]), 0.001)
         # three liquids in compartments of 60, 16 and 60 mm with 5 W, about 2.5 W and none:
         # the first and the second give off about the same per area. The result changes
-        # smoothly with the power of the second: 50.87 and 50.91 °C with 2.50 and 2.55 W, and
+        # smoothly with the power of the second: 50.48 and 50.53 °C with 2.50 and 2.55 W, and
         # it settles between them. (With the extent of the liquid that gives off the most per
         # area alone, the first one read 50.79 and 51.85 °C, and between the two powers the
         # run switched from one to the other in every iteration and did not settle.)
@@ -1490,11 +1549,11 @@ class Conduction(unittest.TestCase):
         self.assertFalse(any("above its surface" in message for message in bare["messages"]))
         # a part far above the surface, and slats of 4 mm, 4 mm apart, 8 mm above the rim, hold
         # nothing back: here 66.4 and 66.5 °C against 66.3 °C without a part; Airflow solver
-        # 69.7 °C for the plate against 69.8 °C (the slats, while the flow that the evaporation
-        # drives was not counted: 69.9 against 71.2 °C). (The layer had no upper limit at what
-        # the free surface gives off, and the air between the slats counted as that of the
-        # housing: 67.2 and 62.4 °C, and 61.4 °C under a plate 30 mm above the rim in a higher
-        # housing.)
+        # 69.7 °C for the plate and 68.6 °C for the slats against 69.8 °C (the slats, while the
+        # flow that the evaporation drives was not counted: 69.9 against 71.2 °C). (The layer
+        # had no upper limit at what the free surface gives off, and the air between the slats
+        # counted as that of the housing: 67.2 and 62.4 °C, and 61.4 °C under a plate 30 mm
+        # above the rim in a higher housing.)
         slats = run([((60, 4, 2), (0, y, 29.0), 0.0, "ABS") for y in (-16, -8, 0, 8, 16)])
         # (nor does a plate of 30 mm, a little smaller than the surface, 14 mm above the rim:
         # the limit for the holes of a lid, below, once counted the strip of the surface
@@ -1502,8 +1561,9 @@ class Conduction(unittest.TestCase):
         narrower = run([((30, 30, 2), (0, 0, 35.0), 0.0, "ABS")])
         for result in (far, slats, narrower):
             self.assertAlmostEqual(result["liquids"][0]["t_liquid"], bare["liquids"][0]["t_liquid"], delta=1.0)
-        # (a housing 40 mm higher, the plate 30 mm above the rim: 67.4 against 67.4 °C; Airflow,
-        # while the flow that the evaporation drives was not counted, 68.2 against 68.0 °C)
+        # (a housing 40 mm higher, the plate 30 mm above the rim: 67.4 against 67.4 °C; Airflow
+        # 67.0 against 66.9 °C, and 68.2 against 68.0 °C while the flow that the evaporation
+        # drives was not counted)
         tall = [((84, 64, 2), (0, 0, -31), 0.0, "ABS"), ((84, 64, 2), (0, 0, 81), 0.0, "ABS"),
                 ((2, 64, 110), (-41, 0, 25), 0.0, "ABS"), ((2, 64, 110), (41, 0, 25), 0.0, "ABS"),
                 ((80, 2, 110), (0, -31, 25), 0.0, "ABS"), ((80, 2, 110), (0, 31, 25), 0.0, "ABS")]
@@ -1529,17 +1589,17 @@ class Conduction(unittest.TestCase):
         # … and with the water 10 mm below the lid. Through its holes a lid passes no more
         # than three times what a free surface of their size gives off, whatever their number:
         # 76.6 °C with one hole of 12 mm and with nine holes of 4 mm (Airflow, 60 000 cells:
-        # 78.2 and 78.3 °C). (While the flow that the evaporation drives was not counted:
-        # 78.6 °C for both, Airflow 79.9 and 81.3 °C, and 69.2 °C without the lid. The sides of
-        # the layer below the holes grow with their number: 75.3 °C with one hole, and 69.2 °C
-        # with nine, as without the lid.)
+        # 78.2 and 78.3 °C, and 68.5 °C without the lid). (While the flow that the evaporation
+        # drives was not counted: 78.6 °C for both, Airflow 79.9 and 81.3 °C, and 69.2 °C
+        # without the lid. The sides of the layer below the holes grow with their number:
+        # 75.3 °C with one hole, and 69.2 °C with nine, as without the lid.)
         deep = run(lid([(0, 0, 12)]), 10.0)
         sieve = run(lid([(x, y, 4) for x in (-10, 0, 10) for y in (-10, 0, 10)]), 10.0)
         self.assertAlmostEqual(deep["liquids"][0]["t_liquid"], 78.2, delta=3.0)
         self.assertAlmostEqual(sieve["liquids"][0]["t_liquid"], 78.3, delta=4.0)
         self.assertAlmostEqual(sieve["liquids"][0]["t_liquid"], deep["liquids"][0]["t_liquid"], delta=1.5)
         # (nor does a notch of 6 x 4 mm at the edge of the lid with nine holes change much:
-        # 76.1 °C, 0.5 K cooler; in the Airflow solver 0.6 to 1.7 K cooler. Measured by the air
+        # 76.1 °C, 0.5 K cooler; in the Airflow solver 0 to 1.0 K cooler. Measured by the air
         # at the level of the lid, the notch joined the holes to all the air around the lid,
         # and the lid read 69.1 °C, as no lid.)
         notched = run(lid([(x, y, 4) for x in (-10, 0, 10) for y in (-10, 0, 10)] + [(16, 0, 4), (18, 0, 4)]), 10.0)
@@ -1550,14 +1610,14 @@ class Conduction(unittest.TestCase):
             self.assertAlmostEqual(result["liquids"][0]["condensed"], result["liquids"][0]["evaporation"], delta=1e-6)
             self.assertEqual(far_off(result), "")
         # a plate 12 mm above the lid with the hole of 12 mm: all of the surface counts as
-        # below a part, and the water reads 87.6 °C, against 76.6 °C without the plate.
-        # (While the flow that the evaporation drives was not counted: 90.9 °C, where Airflow
-        # with 20 000 cells found 81.3 °C, and 80.4 °C without the plate.) Not repaired: the
-        # warning names the liquid
+        # below a part, and the water reads 87.6 °C, against 76.6 °C without the plate, where
+        # Airflow with 20 000 cells finds 79.4 °C, and 78.5 °C without the plate. (While
+        # the flow that the evaporation drives was not counted: 90.9 °C, Airflow 81.3 and
+        # 80.4 °C.) Not repaired: the warning names the liquid
         capped = run(lid([(0, 0, 12)]) + plate(34.0), 10.0)
         self.assertAlmostEqual(capped["liquids"][0]["t_liquid"], 87.6, delta=1.5)
         self.assertIn("Liquid bath 'C0', below a part with an opening and a second part above that opening, "
-                      "can read up to about 10 K too warm", far_off(capped))
+                      "can read up to about 8 K too warm", far_off(capped))
 
     def test_vapour_between_plates(self):
         # a sealed cell: water on a floor held at 40 °C under a lid held at 30 °C, 6 mm of
@@ -1655,10 +1715,72 @@ class Conduction(unittest.TestCase):
         self.assertAlmostEqual(result["liquids"][0]["t_liquid"], 93.2, delta=1.0)
         self.assertLess(abs(result["balance_error"]), 0.001)
 
+    def test_hot_mixture(self):
+        # water with 30 % of glycol, 10 mm below the rim of the cup with 25 and 30 W and up to
+        # the rim with 40 W: 95.0, 97.0 and 95.7 °C in 7 or 8 iterations (Airflow with 20 000
+        # cells: 92.6 °C with 30 W). The potential of the vapour of a mixture goes on with its
+        # share of the slope of water beyond the bound. (It ended at −ln(1 − share), and the liquid swung
+        # between 74 and 114 °C: 38, 24 and 34 K of change left after 60 iterations, the heat
+        # balance off by 54 to 67 %.)
+        for power, level, expected in ((25.0, 10.0, 95.0), (30.0, 10.0, 97.0), (40.0, 20.0, 95.7)):
+            result = solve(cup(40, 40, 40, 3, power), "thermal", cell_mm=1.5, conditions=[
+                ("bath", (TOP,), {"fill_auto": False, "fill_z": level, "evaporation": True,
+                                  "fluid": "Water–glycol 30 %"})])
+            self.assertAlmostEqual(result["liquids"][0]["t_liquid"], expected, delta=1.0)
+            self.assertLess(result["iterations"], 15)
+            self.assertLess(abs(result["balance_error"]), 0.001)
+            self.assertFalse(any("did not fully settle" in message for message in result["messages"]))
+
+    def test_hot_mixture_under_a_plate(self):
+        # water with 50 % of glycol 10 mm below the rim of the cup with 20 W, a plastic plate
+        # 2 mm above the rim: 100.9 °C in 22 iterations. (Beyond the bound along the mixture's
+        # own tangent, far flatter than that of water: 114 °C and 2.6 K of change left after
+        # 60 iterations, the heat balance off by 5 %.)
+        result = solve(cup(40, 40, 40, 3, 20.0) + [((40, 40, 2), (0, 0, 23), 0.0, "ABS")], "thermal",
+                       cell_mm=2.0, conditions=[
+                           ("bath", (TOP,), {"fill_auto": False, "fill_z": 10.0, "evaporation": True,
+                                             "fluid": "Water–glycol 50 %"})])
+        self.assertAlmostEqual(result["liquids"][0]["t_liquid"], 100.9, delta=1.5)
+        self.assertLess(result["iterations"], 35)
+        self.assertLess(abs(result["balance_error"]), 0.001)
+
+    def test_hot_bath_under_a_lid(self):
+        # 8 W in the cup under a closed plastic lid, the water 10 mm below it: 104.6 °C with
+        # cells of 1.5 mm in 21 iterations, 104.7 °C in 18 with cells of 2 mm. (The faces of
+        # the lid swung between far too cold, where they took much vapour, and just too warm
+        # to take any: 25 K of change left after 60 iterations with cells of 1.5 mm.)
+        bath = ("bath", (TOP,), {"fill_auto": False, "fill_z": 10.0, "evaporation": True})
+        lid = [((40, 40, 3), (0, 0, 21.5), 0.0, "ABS")]
+        for cell in (1.5, 2.0):
+            result = solve(cup(40, 40, 40, 3, 8.0) + lid, "thermal", cell_mm=cell, conditions=[bath])
+            self.assertAlmostEqual(result["liquids"][0]["t_liquid"], 104.6, delta=0.7)
+            self.assertLess(result["iterations"], 35)
+            self.assertLess(abs(result["balance_error"]), 0.001)
+            self.assertFalse(any("did not fully settle" in message for message in result["messages"]))
+
+    def test_hot_bath_over_time(self):
+        # the cup under a lid with a hole of 10 mm, 2 h in 24 steps: it rises to the
+        # temperature of the steady state without swinging from step to step, and the heat
+        # balance holds at the end. (With the vapour found once per step it was off by 3.3 %
+        # with 8 W and by 12.7 % with 12 W, which swung by 0.6 K.)
+        bath = ("bath", (TOP,), {"fill_auto": False, "fill_z": 10.0, "evaporation": True})
+        lid = [((40, 15, 3), (0, sign * 12.5, 21.5), 0.0, "ABS") for sign in (-1, 1)] + \
+            [((15, 10, 3), (sign * 12.5, 0, 21.5), 0.0, "ABS") for sign in (-1, 1)]
+        for power, expected in ((8.0, 84.7), (12.0, 92.3)):
+            blocks = cup(40, 40, 40, 3, power) + lid
+            steady = solve(blocks, "thermal", cell_mm=1.5, conditions=[bath])
+            timed = solve(blocks, "thermal", cell_mm=1.5, conditions=[bath], analysis="transient",
+                          duration_s=7200.0, time_steps=24)
+            self.assertAlmostEqual(steady["liquids"][0]["t_liquid"], expected, delta=1.0)
+            self.assertAlmostEqual(timed["liquids"][0]["t_liquid"], steady["liquids"][0]["t_liquid"], delta=0.1)
+            self.assertLess(abs(timed["balance_error"]), 0.003)
+            course = np.asarray(timed["series"]["max"]).max(0)
+            self.assertGreater(np.diff(course).min(), -0.02)
+
     def test_baths_in_two_cups(self):
         # two cups of 40 mm side by side with the water 10 mm below their rims, under one bath
         # condition or one each: the rim holds back the vapour of each surface by its own size.
-        # 63.4 °C under one condition, 62.9 °C under one each. (The size was taken from all the
+        # 62.6 °C under one condition, 62.1 °C under one each. (The size was taken from all the
         # liquid of the condition: under one condition 58.3 °C, the rim held back 1 % of the
         # vapour instead of 40 %.)
         def shifted(dx):
@@ -1694,8 +1816,8 @@ class Conduction(unittest.TestCase):
 
     def test_bath_in_a_narrow_cup(self):
         # a cup of 20 mm (14 mm inside) with the water 10 mm below the rim takes the rim hold of
-        # the narrowest surface fitted, 34 mm: 65.3 °C, Airflow (60 000 cells) 63.5 °C with
-        # 0.38 W of evaporation. (Run on to it, the hold read 67.9 °C with 0.27 W.)
+        # the narrowest surface fitted, 34 mm: 64.7 °C, Airflow (60 000 cells) 63.0 °C with
+        # 0.40 W of evaporation. (Run on to it, the hold read 67.9 °C with 0.27 W.)
         result = solve(cup(20, 20, 40, 3, 1.75), "thermal", cell_mm=1.5, conditions=[
             ("bath", (TOP,), {"fill_auto": False, "fill_z": 10.0, "evaporation": True})])
         bath = result["liquids"][0]
@@ -1810,8 +1932,9 @@ class Conduction(unittest.TestCase):
         self.assertIn("'B1'", note[0])
         self.assertIn("from 'B0'", note[0])
         # (the warning for the thin strip, which the run with 600 000 cells finds 7 K cooler)
-        self.assertIn("'B0', 1.8 mm beside 'B1', which reaches above it, can read up to about 10 K too warm, "
-                      "and 'B1' up to about 6 K too cool", poor)
+        self.assertIn("'B0' (about 2 mm beside 'B1', which reaches above it) can read up to about 10 K too warm, "
+                      "and 'B1' (about 2 mm beside the warm 'B0', and reaching above it) can read up to about "
+                      "6 K too cool", poor)
         # further away less of that air reaches the plate, and at 30 mm none: Airflow reads
         # 32.4 °C at 10 mm (150 000 cells) and 25.2 °C at 30 mm (60 000); 25.3 °C and
         # 25.2 °C here before
@@ -1836,8 +1959,8 @@ class Conduction(unittest.TestCase):
         half = solve([((100, 3, 50), (0, 0, -25), 5.0, "Aluminium"), ((100, 3, 100), (0, 6, 0), 0.0, "Aluminium")],
                      "thermal")
         self.assertAlmostEqual(half["bodies"][1]["mean"], 39.9, delta=1.5)
-        self.assertIn("'B1', which stands 3.35 mm beside the warm 'B0' and reaches above it, can read up to "
-                      "about 6 K too cool", far_off(half))
+        self.assertIn("'B1' (about 3 mm beside the warm 'B0', and reaching above it) can read up to about "
+                      "6 K too cool", far_off(half))
         # … and in a run over time: after 10 minutes the strip has reached 141 °C and the
         # plate beside it, which is warmed through the air, 37.5 °C
         timed = solve([strip, ((100, 3, 100), (0, 5, 0), 0.0, "Aluminium")], "thermal", cell_mm=1.5,
@@ -2430,11 +2553,11 @@ class Airflow(unittest.TestCase):
     def test_bath_in_a_cup(self):
         # water in the aluminium cup of 40 mm with 5 W. The solver follows the water vapour in
         # the air, and what evaporates is what the air carries off. Filled to the rim that is
-        # 2.38 W, and the water reads 57.0 °C. Under a plastic lid 10 mm above the water with
-        # a hole of 10 mm, 1.11 W evaporate: 0.79 W leave through the hole and 0.33 W condense
+        # 2.44 W, and the water reads 56.4 °C. Under a plastic lid 10 mm above the water with
+        # a hole of 10 mm, 1.18 W evaporate: 0.85 W leave through the hole and 0.34 W condense
         # on the lid, which is colder than the water, and hand it their heat of evaporation;
-        # the water reads 72.1 °C. Under a closed lid no vapour leaves: the 0.44 W that
-        # evaporate all condense on the lid, and the water reads 79.8 °C. (The solver took the
+        # the water reads 71.5 °C. Under a closed lid no vapour leaves: the 0.47 W that
+        # evaporate all condense on the lid, and the water reads 79.7 °C. (The solver took the
         # evaporation of a free plate of the size of the surface, whatever stood around the
         # water: 2.62 W and 54.7 °C to the rim, 2.66 W and 54.9 °C under the lid with the hole.
         # Then it followed the vapour, but not what condenses: 0.91 W and 72.2 °C with the
@@ -2494,9 +2617,9 @@ class Airflow(unittest.TestCase):
         # water 30 mm below the rim of the cup: the air above it is exchanged in bursts and does
         # not come to rest. A run for the steady state goes on with the mean of what the air
         # took off as vapour, and says so. Here after 220 iterations, to keep the test short:
-        # in the last 73 of them the air took off between 95 and 109 % of the mean (in a run
-        # that settles, within 1 %), and the water reads 60.3 °C; after 800 iterations 61.0 °C
-        # with 68 to 144 %.
+        # in the last 73 of them the air took off between 93 and 106 % of the mean (in a run
+        # that settles, within 1 %), and the water reads 59.4 °C; after 800 iterations 59.9 °C
+        # with 86 to 118 %.
         result = solve(cup(40, 40, 40, 3, 5.0), "airflow", flow_max_cells=60000, flow_iterations=220,
                        conditions=[("bath", (TOP,), {"fill_auto": False, "fill_z": -10.0,
                                                      "evaporation": True})])
@@ -2510,7 +2633,7 @@ class Airflow(unittest.TestCase):
 
     def test_bath_over_time(self):
         # the cup with water to the rim over 30 minutes, from the temperature of the room: the
-        # water reads 48.2 °C by then; of the 5 W, 1.46 W evaporate and 1.40 W still warm the
+        # water reads 48.1 °C by then; of the 5 W, 1.51 W evaporate and 1.37 W still warm the
         # water. (A run over time with a liquid in a container stopped with an error, and so
         # did one with a thermostat: the loop over the wetted faces of the liquid went under
         # the name of the list of the heat sources, which is read again in every time step.)
@@ -2527,8 +2650,8 @@ class Airflow(unittest.TestCase):
 
     def test_bath_in_a_sealed_box(self):
         # no side of the air box is open, and three of them are walls held at the temperature
-        # of the room: the vapour condenses on them and leaves the air box so, 2.65 W of the
-        # 5 W, and the water reads 64.4 °C. (Nothing evaporated in a sealed air box, as in a
+        # of the room: the vapour condenses on them and leaves the air box so, 2.72 W of the
+        # 5 W, and the water reads 63.4 °C. (Nothing evaporated in a sealed air box, as in a
         # closed container: 104 °C. Before that the vapour was solved in the sealed air without
         # a way out: with two sides of symmetry the run stopped with an error, with walls all
         # round it did not settle.)
@@ -2682,8 +2805,10 @@ class Airflow(unittest.TestCase):
     def test_baths_in_one_closed_container(self):
         # a closed plastic container with a partition that ends below the lid: water over a
         # floor with 5 W on one side, over an unheated floor on the other. All that evaporates
-        # condenses on the parts, 2.11 W from the warm water (69 °C) and 0.01 W from the cool
-        # one (47 °C), and the liquids' figures add up to the line Condensation. (Shared by
+        # condenses: 2.21 W leave the warm water (68 °C), 2.20 W of them go to the parts and
+        # 0.01 W to the cool water (47 °C), which gives off none, and the liquids' figures add
+        # up to the line Condensation. (While the flow that the evaporation drives was not
+        # counted, the cool water gave off 0.01 W itself, of the 2.13 W in all.) (Shared by
         # the vapour of each in the air, the cool water was credited with 0.31 W, which its
         # 0.01 W of evaporation cut off: 0.30 W of the 2.13 W belonged to no liquid.)
         blocks = [((38.5, 34, 3), (-20.75, 0, -18.5), 5.0, "Aluminium"), ((38.5, 34, 3), (20.75, 0, -18.5), 0.0, "Aluminium"),
@@ -2706,8 +2831,8 @@ class Airflow(unittest.TestCase):
         # one bath condition over two cups with 5 W each: one closed by its own lid, the other
         # open under an aluminium plate 3 mm above its rim, where a third cup with a bath of
         # its own stands beside it. The first liquid lies under two air spaces, the closed cup
-        # and the open air. Of its vapour 0.66 W condense on the lid and 0.94 W on the plate,
-        # of the other liquid's 1.62 W on the plate, and the liquids' figures add up to the
+        # and the open air. Of its vapour 0.70 W condense on the lid and 0.99 W on the plate,
+        # of the other liquid's 1.64 W on the plate, and the liquids' figures add up to the
         # line Condensation, whichever of the two cups comes first along x. (The air space of
         # a liquid was that of its first cell: the 0.66 W on the lid belonged to no liquid,
         # and in the mirror image of the model the first liquid read 1.85 W for 1.62 W.)
@@ -2738,10 +2863,10 @@ class Airflow(unittest.TestCase):
     def test_bath_that_gives_and_takes_vapour(self):
         # one bath condition over a cup with 5 W closed by its own lid and over the unheated
         # side of a closed container, whose floor is held at 10 °C; a second liquid with 5 W
-        # on the other side of that container. The first liquid gives off 0.70 W under the lid
-        # of its cup, all of which condense on that lid, and takes 0.30 W of the vapour of
-        # the second one in the container: its evaporation reads the 0.40 W left, and its
-        # figure for the condensation the 0.70 W on its lid. (Limited to its evaporation over
+        # on the other side of that container. The first liquid gives off 0.74 W under the lid
+        # of its cup, all of which condense on that lid, and takes 0.31 W of the vapour of
+        # the second one in the container: its evaporation reads the 0.43 W left, and its
+        # figure for the condensation the 0.74 W on its lid. (Limited to its evaporation over
         # all its surfaces it read 0.40 W, and the liquids' figures were 0.30 W short of the
         # line Condensation.)
         bath = {"fill_auto": False, "fill_z": 0.0, "evaporation": True}
@@ -2772,7 +2897,7 @@ class Airflow(unittest.TestCase):
         line = next(text for text in result["summary"] if text.startswith("Liquid bath 'C0'"))
         self.assertIn("W given off, of which", line)
         self.assertIn("of the vapour of a warmer liquid that it takes", line)
-        # with 2 W in the cup and 8 W in the container it takes more than it gives off (0.78
+        # with 2 W in the cup and 8 W in the container it takes more than it gives off (0.85
         # against 0.18 W): the line names the condensation left, and still both parts of it.
         # (It gave the net and the 0.18 W on the lid only.)
         result = run(2.0, 8.0)

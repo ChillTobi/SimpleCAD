@@ -2889,6 +2889,17 @@ VAPOUR_MOST = 0.95
 # K by which the Conduction solver follows the tangent further per iteration, in a space with
 # faces colder than the bound in which vapour condenses (see dew_coefficients)
 VAPOUR_ONWARD = 2.0
+# Conduction over time, where vapour condenses on parts: the vapour is found again from the
+# temperatures at the end of the step, this many times in all at most, until it brings the
+# faces within this share of what it should; and this share of the new vapour is taken, times
+# DEW_RELAX, in a step as from one step to the next. (Found once per step, whole, water under a
+# lid with a hole of 10 mm with 8 and 12 W, 24 steps of 5 minutes, zig-zagged at the end, the
+# heat balance off by 3.3 and 12.7 %, and the cup with 10 W under a plate in a closed housing
+# swung between 99.3 and 99.9 °C; now they end at their steady temperatures. Taken whole in
+# every pass, or half of it, the passes themselves swung.)
+VAPOUR_STEP_PASSES = 8
+VAPOUR_STEP_SETTLED = 0.01
+VAPOUR_STEP_RELAX = 0.7
 VAPOUR_FILM = 0.003                 # m: how far the vapour of a free surface reaches into the air above it
                                     # (ρ·D over the film of a free surface, about 0.01 kg/m²s: e-fold)
 HOLE_PASS = 3.0                     # the holes of a lid pass this many times what a free surface of their size gives off
@@ -3024,13 +3035,25 @@ def _surface_vapour(t_surface, t_air, share, sealed, onward=0.0):
     that share of the mass fraction of vapour that it holds at water. Where the air of the
     room reaches, of what it holds more than the room, not below zero. In a sealed space of
     the mass fraction itself: the room means nothing there, and what condenses on a colder
-    face does not depend on it. `onward`: see _vapour_excess."""
+    face does not depend on it.
+    `onward`: see _vapour_excess. Beyond VAPOUR_MOST_T the potential of a mixture goes on with
+    its share of the slope of water. (Along its own tangent there, up to twelve times flatter,
+    glycol 50 % under a plate or a lid with a hole climbed far past its boiling point and did
+    not settle with 20 W. From the level of water along the tangent of water, y → 1 and the
+    mixture stays below −ln(1 − share): a ceiling. Glycol 30 % 10 mm below the rim of a cup of
+    40 mm with 25 and 30 W, 95.0 and 97.0 °C, then swung between about 74 and 114 °C and had 38
+    and 24 K of change left after 60 iterations, the heat balance off by more than half.)"""
     room = _vapour_room(t_air)
     water = _vapour_excess(t_surface, t_air, floor=-np.inf if sealed else 0.0, onward=onward)
+    if np.all(np.asarray(share) >= 1.0):
+        return water
+    bounded = _vapour_excess(t_surface, t_air, floor=-np.inf if sealed else 0.0)
     # the mass fraction at the surface of water, from its potential, and of the mixture
-    fraction = 1.0 - (1.0 - room) * np.exp(-water)
-    mixed = _vapour_potential(share * fraction if sealed else room + share * (fraction - room)) - \
-        _vapour_potential(room)
+    fraction = 1.0 - (1.0 - room) * np.exp(-bounded)
+    held = share * fraction if sealed else room + share * (fraction - room)
+    mixed = _vapour_potential(held) - _vapour_potential(room)
+    mixed = mixed + VAPOUR_MOST_SLOPE * share * np.minimum(
+        np.maximum(np.asarray(t_surface, float) - VAPOUR_MOST_T, 0.0), onward)
     return np.where(np.asarray(share) >= 1.0, water, mixed)
 
 
@@ -6806,9 +6829,14 @@ def detect_contacts(jobs, settings, progress=None):
 
 
 # Conduction: the shapes for which its estimates of the air are known to read far from the
-# Airflow solver (5 K and more; see the solver comparison in the documentation). Where
+# Airflow solver (3 K and more; see the solver comparison in the documentation). Where
 # solve_thermal recognises one from what the estimates have found, it says so in one warning
 # with the size of the deviation: the single estimates only say that they are estimates.
+# The deviations go with the heat, and so with the temperature rise of the part that they are
+# named for: each is given in full from the rise on at which it was found (POOR_FOUND), in
+# proportion below, and not at all below POOR_LEAST. So a part a few K above the room gets no
+# claim, nor does one whose temperature is held. In a run over time the state at its end
+# counts, as in the other messages about these estimates.
 # Housings whose openings carry much heat: a plate with 10 W in a housing of 150 × 150 × 60 mm
 # reads 100 °C with holes of 40 mm in floor and lid, 109 °C with slots of 10 × 120 mm low and
 # high and 114 °C with a grille of seven slots in the lid, against 88, 99 and 98 °C in the
@@ -6821,7 +6849,7 @@ def detect_contacts(jobs, settings, progress=None):
 # Not so a space with an opening as high as itself in a side, which the air passes straight
 # through: 1.63 of 5 W leave a tube of 40 mm that lies, which reads 80 °C in both solvers
 POOR_VENT_HEAT = 1.0          # W that the air passing through the openings of a space takes outside,
-POOR_COLUMN_HEAT = 0.45       # W that rise through openings in the top: from here on too warm
+POOR_COLUMN_HEAT = 0.45       # W that rise through the openings in the top of one space: from here on too warm
 # A small hole in the top right above a heated part, with an opening further down: the warm
 # air of the part leaves straight through the hole and draws in more air than _vent_flow
 # finds. With holes of 10 mm in floor and lid the chip of the housing of 70 mm reads 6.4 K
@@ -6841,10 +6869,19 @@ POOR_POSTS = 3                # openings as high as the space, in its sides
 # crossing the gap; a strip of 3 mm with 5 W 1 and 2 mm beside the plate reads 144 and 150 °C
 # against 133 and 143 °C with 600 000 cells (1.58 and 0.88 W cross). A cube 5 mm beside a
 # taller block passes 0.135 of its 5 W to it: the block agrees within 0.5 K, the cube within 2 K
-POOR_SHARE = 0.1              # share of the heat that leaves the space on posts with its air, or that
-#                               crosses the gap between the two parts, from here on;
+POOR_SHARE = 0.1              # share of the heat of the parts around the space on posts that leaves with
+#                               its air, or of the warm part that crosses the gap to the other, from here on;
 POOR_BESIDE_GAP = 0.0025      # m: in a gap up to this width the warm part reads too warm as well
 POOR_NAMED = 4                # shapes that the warning names, the largest deviations first
+POOR_LEAST = 3.0              # K: a smaller deviation is not named
+POOR_FOUND = {                # K of deviation, and the rise in K of the part named at which it was found
+    "vent": (15.0, 75.0), "column": (15.0, 75.0),
+    "posts_warm": (6.0, 70.0), "posts_cool": (4.0, 35.0),
+    "hole": (6.0, 85.0),
+    "beside_warm": (10.0, 115.0), "beside_cool": (6.0, 15.0),
+    # liquids: the cooler of two in the same air (34.1 against 28.7 °C), one below the holes of
+    # a lid, and one below a lid with a hole and a second part above that hole
+    "shared_warm": (8.0, 13.0), "shared_cool": (7.0, 45.0), "stacked": (8.0, 60.0)}
 
 
 def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), contacts=()):
@@ -7937,7 +7974,7 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                      warmed=np.zeros(vents["spaces"]), new=None, flow=np.zeros(vents["spaces"]),
                      nodal=np.zeros(n_nodes), load=np.zeros(n_nodes))
         del of_space, per_corner, at_nodes, lowest, highest, level, mean_level, nearest, mine, fade, lone
-        del vents["elements"], vents["element_space"], vents["element_height"], vents["span"]
+        del vents["element_height"], vents["span"]
         del vents["element_near"], vents["element_distance"]
 
     def update_vents(relax=1.0):
@@ -8139,7 +8176,8 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                     pair_face = np.concatenate(pair_face)
                     up = at_faces[pair_face]
                     dew = {"low": low, "up": up, "low_free": (low @ free).tocsr(), "up_free": (up @ free).tocsr(),
-                           "of": pair_of, "first": first, "part": element_body[dew_element][pair_face],
+                           "of": pair_of, "first": first, "face": pair_face,
+                           "part": element_body[dew_element][pair_face],
                            # per face: its space, its nodes …
                            "space": dew_of.astype(np.int64), "at_faces": at_faces,
                            "area": h * h * correction[element_body[dew_element]], "ceiling": dew_dir == 4,
@@ -8195,6 +8233,11 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
         low, up = (dew["low_free"], dew["up_free"]) if free else (dew["low"], dew["up"])
         return dew["c"] * ((low @ v)[dew["of"]] - up @ v)
 
+    def dew_heat(T, new=False):
+        """W of vapour per pair of `dew` at the temperatures T: as applied, or as found last."""
+        c, load = (dew["new"], dew["new_load"]) if new else (dew["c"], dew["load"])
+        return c * ((dew["low"] @ T)[dew["of"]] - dew["up"] @ T) + load
+
     def dew_spread(flow, free=False):
         """Bᵀ · flow: what leaves the nodes of the surfaces and enters those of the faces."""
         low, up = (dew["low_free"], dew["up_free"]) if free else (dew["low"], dew["up"])
@@ -8244,6 +8287,9 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
             _vapour_excess(t_up - 0.5, ambient, floor=least, onward=onward[dew["space"]])
         new, load = np.zeros(len(dew["of"])), np.zeros(len(dew["of"]))
         weight = np.ones(n_faces)
+        # W that the vapour found last brings to every face at these temperatures
+        applied = np.zeros(len(dew["space"]))
+        np.add.at(applied, dew["face"], dew_heat(T))
         for position in range(len(dew["dry"])):
             mine = np.nonzero(dew["space"] == position)[0]
             surfaces = np.nonzero(dew["group"] == position)[0]
@@ -8367,10 +8413,18 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                 for n, value in zip(surfaces, kept / max(float(kept.max()), 1e-30)):
                     weight[dew["wet"][n]] = value
             takes = now - e_up[mine] > DEW_LEAST
-            if not takes.any():
+            # A face that stands above that level, but that the vapour found last still heats,
+            # is not let go yet: without that heat it may be far below the level. It counts
+            # along its tangent, on which it takes less than nothing here, and comes to the
+            # level; it is let go when nothing heats it any more. (Let go at once, the faces of
+            # a hot lid swung between far too cold, where they took much too much, and just too
+            # warm to take any: 25 K of change left after 60 iterations for 8 W in a cup under
+            # a closed lid with cells of 1.5 mm, 105.2 °C)
+            stays = ~takes & (applied[mine] > 0.0)
+            if not (takes | stays).any():
                 continue
             dew["dry"][position] = False
-            taken = np.where(takes, g_up * (now - e_up[mine]), 0.0)
+            taken = np.where(takes | stays, g_up * (now - e_up[mine]), 0.0)
             flux = EVAPORATION_HEAT * taken                                          # W per face
             # from every surface: what it gives off less what leaves through its own faces
             less = now / level if out > 0.0 else 1.0
@@ -8388,7 +8442,8 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                 pairs = slice(dew["first"][n], dew["first"][n + 1])
                 apart = t_each[n] - t_up[mine]
                 chord = share * flux / np.maximum(apart, 0.05)
-                slope = np.where(takes, np.minimum(np.maximum(chord, share * steep), DEW_STEEP * chord), 0.0)
+                slope = np.where(takes, np.minimum(np.maximum(chord, share * steep), DEW_STEEP * chord),
+                                 np.where(stays, share * steep, 0.0))
                 new[pairs], load[pairs] = slope, share * flux - slope * apart
                 if out > 0.0:
                     left[dew["wet"][n]] = less
@@ -9056,7 +9111,8 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
         series = None
     else:
         # implicit (backward) Euler: (C/Δt + K + H) T₁ = C/Δt T₀ + q; the surface coefficients
-        # of a step are taken from the temperatures at its start
+        # of a step are taken from the temperatures at its start (those of the
+        # vapour that condenses: at its end, see VAPOUR_STEP_PASSES)
         duration, n_steps = settings["duration_s"], settings["time_steps"]
         dt = duration / n_steps
         capacity = np.array([body["props"]["density"] * body["props"]["cp"] for body in bodies] +
@@ -9166,7 +9222,7 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
             update_exchange(T)
             update_outlook(T)
             update_gaps()
-            update_dew()
+            update_dew(VAPOUR_STEP_RELAX if step_index > 1 else 1.0)
             update_vents()
             load, total_power, flux_now = heat_input((step_index - 1) * dt, step_index * dt,
                                                      factors)
@@ -9175,23 +9231,42 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
             guess = T if step_index == 1 else T + (T - previous)
             T_old = T
             previous = T
-            for liquid_pass in range(3 if channels else 1):
-                data, rhs = system(convection * face_area, radiation * face_area, load)
-                data[diagonal_slots] += node_capacity
-                rhs += node_capacity * T_old
-                last_system = (data, rhs)
-                data, rhs = constrain(data, rhs)
-                # the surface coefficients change slowly: the coarse factorisation is renewed
-                # now and then only
-                T, info, steps_used = solve(data, rhs, guess, TRANSIENT_TOLERANCE,
-                                            refresh=refresh and liquid_pass == 0)
-                cg_total += steps_used
-                solver_short |= info > 0
-                # coolant: the liquid temperatures again from the new wall temperatures
-                if not channels or liquid_pass == 2 or update_liquids(T) < 0.02:
+            # where the vapour of a liquid condenses, its flows follow the temperatures of the
+            # step so steeply that those found at the start of the step swing from step to step:
+            # they are found again from the new temperatures, until they bring what they should
+            for vapour_pass in range(VAPOUR_STEP_PASSES if dew is not None else 1):
+                if vapour_pass:
+                    update_dew(VAPOUR_STEP_RELAX)
+                    guess = T
+                for liquid_pass in range(3 if channels else 1):
+                    data, rhs = system(convection * face_area, radiation * face_area, load)
+                    data[diagonal_slots] += node_capacity
+                    rhs += node_capacity * T_old
+                    last_system = (data, rhs)
+                    data, rhs = constrain(data, rhs)
+                    # the surface coefficients change slowly: the coarse factorisation is renewed
+                    # now and then only
+                    T, info, steps_used = solve(data, rhs, guess, TRANSIENT_TOLERANCE,
+                                                refresh=refresh and vapour_pass == liquid_pass == 0)
+                    cg_total += steps_used
+                    solver_short |= info > 0
+                    # coolant: the liquid temperatures again from the new wall temperatures
+                    if not channels or liquid_pass == 2 or update_liquids(T) < 0.02:
+                        break
+                    convection = np.where(liquid_faces, liquid_h, convection)
+                    guess = T
+                if dew is None or vapour_pass == VAPOUR_STEP_PASSES - 1:
                     break
-                convection = np.where(liquid_faces, liquid_h, convection)
-                guess = T
+                face_t = T[face_nodes].mean(1)
+
+                def vapour_heat(new):          # W per open surface, and per face that takes vapour
+                    return np.concatenate([(convection * face_area * (face_t - face_ambient))[wet], np.bincount(
+                        dew["face"], dew_heat(T, new), len(dew["space"]))])
+                brought = vapour_heat(False)
+                convection, radiation = face_coefficients(T)
+                should = vapour_heat(True)
+                if np.abs(brought - should).sum() <= VAPOUR_STEP_SETTLED * np.abs(should).sum():
+                    break
             for number, channel in enumerate(channels):
                 coolant_series[number, step_index] = channel["t_out"]
             t_min, t_max = min(t_min, float(T.min())), max(t_max, float(T.max()))
@@ -9247,8 +9322,58 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
     passing = max(total_in, 0.5 * (abs(q_convection) + abs(q_radiation) + abs(q_liquid) +
                                    float(np.abs(reaction).sum())), 1e-12)
     # the shapes for which the estimates below are known to read far from the Airflow solver
-    # (see POOR_VENT_HEAT): one warning for all of them, with the deviation that is documented
+    # (see POOR_VENT_HEAT): one warning for all of them, with the deviation that is documented,
+    # as far as the temperature rise of the part supports it (see POOR_FOUND), and one entry
+    # for all that one rule finds
     poor = []                                                # (K, text)
+    rises = np.nan_to_num(body_stats(T)[1] - ambient, nan=0.0)          # K, of the mean
+    for index, condition in enumerate(conditions):
+        if condition["kind"] == "fixed":
+            rises[np.unique(face_body[(face_condition == index) & (face_body < len(bodies))])] = 0.0
+
+    def poor_kelvin(rule, parts):
+        """K that `rule` can be off for the warmest of these parts, 0: nothing to say."""
+        most, found = POOR_FOUND[rule]
+        kelvin = most * min(1.0, max((float(rises[i]) for i in parts), default=0.0) / found)
+        return kelvin if kelvin >= POOR_LEAST else 0.0
+
+    def listed(names, limit=4):
+        names = list(names)
+        if len(names) > limit:
+            return ", ".join(names[:limit]) + f" and {len(names) - limit} more"
+        return ", ".join(names[:-1]) + " and " + names[-1] if len(names) > 1 else names[0]
+
+    def warmest(parts):
+        return f"'{bodies[max(parts, key=lambda i: rises[i])]['name']}'"
+
+    # what "a tenth of the heat" is measured against: the heat of the parts concerned, that
+    # which their sources give or that which leaves them into the air and by radiation,
+    # whichever is more (a chip hands most of its heat to its board, a heat sink has no source
+    # of its own). Not the heat of the model: another source elsewhere changes nothing here
+    source_heat = np.zeros(air_index + 1)
+    for index, body in enumerate(bodies):
+        source_heat[index] = max(profile_peak_power(body.get("profile"), body.get("power") or 0.0), 0.0)
+    for index, condition in enumerate(conditions):
+        if condition["kind"] == "flux":
+            mask = face_condition == index
+            source_heat += np.bincount(face_body[mask], face_area[mask], air_index + 1) * max(
+                float(flux_now[index]), 0.0) / max(float(face_area[mask].sum()), 1e-30)
+    surface_heat = np.bincount(face_body, convection_flow + radiation_flow, air_index + 1)
+
+    def heat_of(parts, more=0.0):
+        """W of these parts; `more`: what leaves them in another way than from their faces."""
+        parts = np.asarray(parts, int)
+        return max(float(source_heat[parts].sum()), float(surface_heat[parts].sum()) + more, 1e-12)
+
+    def parts_around(elements):
+        """The parts that touch these cells of enclosed air."""
+        cells = np.zeros(np.add(owner.shape, 2), bool)
+        cells[I[elements] + 1, J[elements] + 1, K[elements] + 1] = True
+        beside = np.zeros_like(cells)
+        for axis in range(3):
+            beside |= np.roll(cells, 1, axis) | np.roll(cells, -1, axis)
+        near = np.unique(owner[beside[1:-1, 1:-1, 1:-1]])
+        return [int(i) for i in near if 0 <= i < len(bodies) and i != air_index]
     if len(plume_faces):
         warmer = plume_share * np.maximum(T[plume_nodes].mean(1) - ambient, 0.0)
         for at_side, heading, counted in (
@@ -9273,7 +9398,7 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
     # the vapour that condenses around the liquids: W per face of `dew`, and per part
     dew_flows, dew_total, condensation_results = np.zeros(0), 0.0, []
     if dew is not None:
-        dew_flows = dew_flow(T) + dew["load"]
+        dew_flows = dew_heat(T)
         dew_total = float(dew_flows.sum())
         per_part = np.bincount(dew["part"], dew_flows, air_index + 1)
         condensation_results = [{"name": bodies[n]["name"], "heat": float(per_part[n])}
@@ -9357,38 +9482,76 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                             f"{'' if len(busy) == 3 else 's'} are treated the same way.")
         as_high = vents["high"] - vents["low"] >= 0.9 * (vents["top"] - vents["bottom"])[vents["space"]]
         around = np.bincount(vents["space"][as_high & (vents["axis"] != 2)], minlength=vents["spaces"])
-        for space in busy:
-            several = openings[space] != 1
-            which = (f"the space with {openings[space]} opening{'s' if several else ''} "
-                     f"({vent_area[space] * 1e4:.3g} cm²{' in all' if several else ''})")
-            if carried[space] >= POOR_VENT_HEAT and not around[space]:
-                poor.append((15.0, f"the parts in {which}, whose air takes {carried[space]:.3g} W outside, "
-                                   "can read up to about 15 K too warm (more air passes than estimated)"))
-            if around[space] >= POOR_POSTS and carried[space] >= POOR_SHARE * passing:
-                poor.append((6.0, f"the parts at {which}, the air below a board or a cover on posts, can "
-                                  "read up to about 6 K too warm (a warm part above a cold base) or 4 K too "
-                                  "cool (a warm part below a cover)"))
+        in_space = {space: parts_around(vents["elements"][vents["element_space"] == space])
+                    for space in range(vents["spaces"])}
+
+        def of_spaces(rule_spaces):        # "the space around 'A' with 2 openings (… cm² in all)"
+            return listed(f"the space around {warmest(in_space[space])} with {openings[space]} "
+                          f"opening{'s' if openings[space] != 1 else ''} ({vent_area[space] * 1e4:.3g} cm²"
+                          f"{' in all' if openings[space] != 1 else ''})" for space in rule_spaces)
+        order = [int(space) for space in np.argsort(-carried, kind="stable") if carried[space] > 0.0]
+        passed = [space for space in order if carried[space] >= POOR_VENT_HEAT and not around[space] and
+                  poor_kelvin("vent", in_space[space])]
+        if passed:
+            kelvin = max(poor_kelvin("vent", in_space[space]) for space in passed)
+            poor.append((kelvin, f"the parts in {of_spaces(passed)}, whose air takes "
+                                 f"{listed(f'{carried[space]:.3g}' for space in passed)} W outside, can read "
+                                 f"up to about {kelvin:.0f} K too warm (more air passes than estimated)"))
+        posts = [space for space in order if around[space] >= POOR_POSTS and in_space[space] and
+                 carried[space] >= POOR_SHARE * heat_of(in_space[space], carried[space])]
+        too_warm, too_cool = (max((poor_kelvin(rule, in_space[space]) for space in posts), default=0.0)
+                              for rule in ("posts_warm", "posts_cool"))
+        posts = [space for space in posts if poor_kelvin("posts_cool", in_space[space])]
+        if posts:
+            poor.append((max(too_warm, too_cool),
+                         f"the parts at {of_spaces(posts)}, the air below a board or a cover on posts, can read "
+                         "up to about " + " or ".join(text for kelvin, text in (
+                             (too_warm, f"{too_warm:.0f} K too warm (a warm part above a cold base)"),
+                             (too_cool, f"{too_cool:.0f} K too cool (a warm part below a cover)")) if kelvin)))
         # a small hole in the top of a space with an opening further down, and the heated
         # parts straight below it (those that the air would blow against if it came in there)
         highest = np.full(vents["spaces"], -np.inf)
         lowest = np.full(vents["spaces"], np.inf)
         np.maximum.at(highest, vents["space"], vents["high"])
         np.minimum.at(lowest, vents["space"], vents["low"])
-        holes = (vents["axis"] == 2) & (vents["narrow"] < POOR_HOLE) & np.isin(vents["space"], busy) & \
+        used = [space for space in order if in_space[space] and
+                carried[space] > 0.005 * heat_of(in_space[space], carried[space])]
+        holes = (vents["axis"] == 2) & (vents["narrow"] < POOR_HOLE) & np.isin(vents["space"], used) & \
             (vents["high"] > highest[vents["space"]] - 0.5 * h) & (vents["low"] > lowest[vents["space"]] + 1.5 * h)
         ahead = vents["blown"][0]
         struck = ahead[holes[vents["pieces"][0]] & (ahead[:, 0] >= 0)]
-        for index in np.unique(owner[tuple(struck.T)]):
-            if profile_peak_power(bodies[index]["profile"], bodies[index]["power"]) > 0:
-                poor.append((6.0, f"'{bodies[index]['name']}', right below an opening narrower than "
-                                  f"{POOR_HOLE * 1000.0:g} mm in the top of a space that air passes through, "
-                                  "can read up to about 6 K too warm (its warm air leaves straight through "
-                                  "the opening and draws in more air than estimated)"))
+        struck = [int(i) for i in np.unique(owner[tuple(struck.T)])
+                  if profile_peak_power(bodies[i]["profile"], bodies[i]["power"]) > 0 and poor_kelvin("hole", [i])]
+        if struck:
+            struck.sort(key=lambda i: -rises[i])
+            kelvin, several = poor_kelvin("hole", struck), len(struck) > 1
+            poor.append((kelvin, listed(f"'{bodies[i]['name']}'" for i in struck) +
+                         f", right below {'openings' if several else 'an opening'} narrower than "
+                         f"{POOR_HOLE * 1000.0:g} mm in the top of a space that air passes through, can read "
+                         f"up to about {kelvin:.0f} K too warm ({'their' if several else 'its'} warm air leaves "
+                         "straight through the opening and draws in more air than estimated)"))
     q_openings = float(convection_flow[column_faces].sum())
-    if abs(q_openings) >= POOR_COLUMN_HEAT:
-        poor.append((15.0, f"the parts below the openings in the top of enclosed spaces, through which "
-                           f"{q_openings:.3g} W rise, can read up to about 15 K too warm (more air passes "
-                           "than estimated)"))
+    if len(column_faces):
+        # the heat that rises through openings in the top, per space of enclosed air
+        label, _count = ndi.label(owner == air_index)
+        elements = face_element[column_faces]
+        of_label = label[I[elements], J[elements], K[elements]]
+        rising = np.bincount(of_label, convection_flow[column_faces])
+        air_elements = np.nonzero(element_body == air_index)[0]
+        label = label[I[air_elements], J[air_elements], K[air_elements]]
+        risen = []
+        for n in np.argsort(-rising, kind="stable"):
+            if rising[n] < POOR_COLUMN_HEAT:
+                break
+            inside = parts_around(air_elements[label == n])
+            if poor_kelvin("column", inside):
+                risen.append((poor_kelvin("column", inside), warmest(inside), f"{rising[n]:.3g}"))
+        if risen:
+            kelvin = max(entry[0] for entry in risen)
+            poor.append((kelvin, f"the parts below the openings in the top of the space{'s' if len(risen) > 1 else ''} "
+                                 f"around {listed(entry[1] for entry in risen)}, through which "
+                                 f"{listed(entry[2] for entry in risen)} W rise, can read up to about "
+                                 f"{kelvin:.0f} K too warm (more air passes than estimated)"))
     q_gaps = 0.0
     if gaps is not None:
         # the gaps whose air is exchanged slowly, the widest areas first
@@ -9443,24 +9606,32 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
             messages.append(f"{more} more upright air gap{' passes' if more == 1 else 's pass'} "
                             f"{float(np.abs(upright[named[2:]]).sum()):.3g} W the same way.")
         # a part that reaches above a warm one close beside it
-        for n in named if len(plume_faces) else ():
+        beside_warm, beside_cool = [], []                    # (K, the part and its neighbour)
+        for n in np.argsort(-np.abs(upright), kind="stable") if len(plume_faces) else ():
             warm, cold = divmod(int(beside[n]), air_index + 1)
             if upright[n] < 0.0:
                 warm, cold = cold, warm
-            if abs(upright[n]) < POOR_SHARE * passing or not (
+            if abs(upright[n]) < POOR_SHARE * heat_of([warm], abs(upright[n])) or not (
                     plume_beside & (plume_from == warm) & (face_body[plume_faces] == cold) & (warmer >= 1.0)).any():
                 continue
             members = np.nonzero(sides == n)[0]
             weight = gaps["side_area"][members] * gaps["c"][4 * (len(gaps["lower"]) + members)]
             width = float(np.average(gaps["across"][members], weights=np.maximum(weight, 1e-30)))
-            if width <= POOR_BESIDE_GAP:
-                poor.append((10.0, f"'{bodies[warm]['name']}', {width * 1000.0:.3g} mm beside "
-                                   f"'{bodies[cold]['name']}', which reaches above it, can read up to about "
-                                   f"10 K too warm, and '{bodies[cold]['name']}' up to about 6 K too cool"))
-            else:
-                poor.append((6.0, f"'{bodies[cold]['name']}', which stands {width * 1000.0:.3g} mm beside the "
-                                  f"warm '{bodies[warm]['name']}' and reaches above it, can read up to about "
-                                  "6 K too cool"))
+            # (the gap as the cells have it: not to be read as the modelled one)
+            about = f"about {max(width * 1000.0, 0.1):.{0 if width >= 0.95e-3 else 1}f} mm"
+            kelvin = poor_kelvin("beside_warm", [warm]) if width <= POOR_BESIDE_GAP else 0.0
+            if kelvin:
+                beside_warm.append((kelvin, f"'{bodies[warm]['name']}' ({about} beside '{bodies[cold]['name']}', "
+                                            "which reaches above it)"))
+            kelvin = poor_kelvin("beside_cool", [cold])
+            if kelvin:
+                beside_cool.append((kelvin, f"'{bodies[cold]['name']}' ({about} beside the warm "
+                                            f"'{bodies[warm]['name']}', and reaching above it)"))
+        texts = [f"{listed(text for _kelvin, text in found)} can read up to about "
+                 f"{max(kelvin for kelvin, _text in found):.0f} K too {way}"
+                 for found, way in ((beside_warm, "warm"), (beside_cool, "cool")) if found]
+        if texts:
+            poor.append((max(kelvin for kelvin, _text in beside_warm + beside_cool), ", and ".join(texts)))
     if abs(balance_error) > (0.05 if transient else 0.02):
         messages.append(f"⚠ Heat balance off by {balance_error:+.1%}; the result is not converged"
                         + (" (use more time steps)." if transient else "."))
@@ -9669,18 +9840,31 @@ def solve_thermal(jobs, settings, progress=None, cancelled=None, conditions=(), 
                             f"{entry['wall_max']:.1f} °C; {c['fluid']} "
                             f"{FLUIDS[c['fluid']]['limit_text']}.")
     if dew is not None:
+        shared, warm_k, cool_k = [], 0.0, 0.0
         for number in np.unique(dew["group"]):
-            together = np.unique(dew["body"][dew["group"] == number])
+            together = [int(i) for i in np.unique(dew["body"][dew["group"] == number])]
             if len(together) > 1:
-                poor.append((8.0, "of the liquids " + ", ".join(f"'{bodies[i]['bath']['name']}'" for i in together) +
-                             f", which share the air above them, the cooler one{'' if len(together) == 2 else 's'} "
-                             "can read up to about 8 K too warm, and one below the holes of a lid up to about "
-                             "7 K too cool"))
-        for at, cover in enumerate(dew["cover"]):
-            if cover is not None and cover["stacked"]:
-                poor.append((10.0, f"Liquid bath '{bodies[dew['body'][at]]['bath']['name']}', below a part "
-                                   "with an opening and a second part above that opening, can read up to "
-                                   "about 10 K too warm (all of its surface counts as covered)"))
+                hottest_one = max(together, key=lambda i: rises[i])
+                kelvin = poor_kelvin("shared_warm", [i for i in together if i != hottest_one])
+                below = poor_kelvin("shared_cool", together)
+                if kelvin or below:
+                    shared.append(", ".join(f"'{bodies[i]['bath']['name']}'" for i in together))
+                    warm_k, cool_k = max(warm_k, kelvin), max(cool_k, below)
+        if shared:
+            poor.append((max(warm_k, cool_k), "of the liquids " + listed(shared) +
+                         ", which share the air above them, " + ", and ".join(text for kelvin, text in (
+                             (warm_k, f"the cooler one{'' if shared[0].count(',') == 1 and len(shared) == 1 else 's'} "
+                                      f"can read up to about {warm_k:.0f} K too warm"),
+                             (cool_k, f"one below the holes of a lid up to about {cool_k:.0f} K too cool")) if kelvin)))
+        covered = sorted({int(dew["body"][at]) for at, cover in enumerate(dew["cover"])
+                          if cover is not None and cover["stacked"] and poor_kelvin("stacked", [dew["body"][at]])})
+        if covered:
+            kelvin, several = poor_kelvin("stacked", covered), len(covered) > 1
+            poor.append((kelvin, f"Liquid bath{'s' if several else ''} " +
+                         listed(f"'{bodies[i]['bath']['name']}'" for i in covered) +
+                         ", below a part with an opening and a second part above that opening, can read up to "
+                         f"about {kelvin:.0f} K too warm (all of {'their' if several else 'its'} surface counts as "
+                         "covered)"))
     if poor:
         poor.sort(key=lambda entry: -entry[0])
         messages.append(

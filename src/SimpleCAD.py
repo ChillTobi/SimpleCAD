@@ -1053,7 +1053,11 @@ def install_decimal_point_keys(app):
 
 # simplecad_debug.txt output; overridden by the "debug_enabled" user setting (Edit → Settings → Debug).
 DEBUG_ENABLED = True
+# The folder with icons, doc, settings, libraries and logs: the main folder, one above src. The
+# built program has its icons in the folder it unpacks itself into, next to this file.
 _LOG_DIR = os.path.dirname(os.path.abspath(__file__))
+if not getattr(sys, "frozen", False):
+    _LOG_DIR = os.path.dirname(_LOG_DIR)
 _DBG_LOG = os.path.join(_LOG_DIR, "simplecad_debug.txt")
 _ERROR_LOG = os.path.join(_LOG_DIR, "simplecad_error.txt")   # errors and native crashes only
 

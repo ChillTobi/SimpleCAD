@@ -165,12 +165,13 @@ sketch. Because of this the object tree always shows how the parts depend on eac
 python build.py --exe         # build a single-file executable with PyInstaller
 python build.py --shortcut    # create a desktop shortcut / launcher with icon
 python build.py --platform linux --venv</code></pre>
-<p>If <code>simplecad_simulation.py</code> is in the same folder, <code>build.py</code> adds its extra dependencies and bundles it into the executable. The CAM add-on (<code>simplecad_cam.py</code>, <code>simplecad_cam_paths.py</code>, <code>simplecad_cam_cone.py</code>, <code>simplecad_cam_gcode.py</code>, <code>simplecad_cam_import.py</code>, <code>simplecad_cam_laser.py</code>, <code>simplecad_cam_clamps.py</code>, <code>simplecad_cam_sheet.py</code>, <code>simplecad_cam_sim.py</code>, <code>simplecad_cam_thread.py</code>) is bundled the same way; it needs no extra packages.</p>
+<p>The program files (<code>SimpleCAD.py</code> and its add-ons <code>simplecad_….py</code>) are in the folder <code>src</code>. Settings, libraries and log files are kept in the main folder, next to <code>build.py</code>.</p>
+<p>If <code>simplecad_simulation.py</code> is in <code>src</code>, <code>build.py</code> adds its extra dependencies and bundles it into the executable. The CAM add-on (<code>simplecad_cam.py</code>, <code>simplecad_cam_paths.py</code>, <code>simplecad_cam_cone.py</code>, <code>simplecad_cam_gcode.py</code>, <code>simplecad_cam_import.py</code>, <code>simplecad_cam_laser.py</code>, <code>simplecad_cam_clamps.py</code>, <code>simplecad_cam_sheet.py</code>, <code>simplecad_cam_sim.py</code>, <code>simplecad_cam_thread.py</code>) is bundled the same way; it needs no extra packages.</p>
 <h3>Starting</h3>
 <ul>
-  <li>Windows: <code>run.bat</code> (activates <code>.venv</code> and runs <code>SimpleCAD.py</code>)</li>
+  <li>Windows: <code>run.bat</code> (activates <code>.venv</code> and runs <code>src\SimpleCAD.py</code>)</li>
   <li>Linux: <code>./run.sh</code></li>
-  <li>Manually: <code>python SimpleCAD.py</code></li>
+  <li>Manually: <code>python src/SimpleCAD.py</code></li>
 </ul>
 </section>
 
@@ -1034,7 +1035,7 @@ python build.py --platform linux --venv</code></pre>
 <div class="note">Not yet supported: detailed copper geometry as separate bodies, STEP models of components, automatic detection of thermal-via arrays as a group, and CEM-3 or ceramic cores. In Airflow mode, small boards on a coarse grid under-predict convection. The grid is refined at a small package by itself: three cell layers through the board under it and through the package, and six cells across a footprint that would otherwise get fewer than four. A 0.5 W SOIC-8 on FR-4 reads a junction of 149 °C in Conduction with fine cells, 152 °C in Airflow with 60 000 cells and 151 °C with the default 250 000 (158 °C with 30 000; 150 °C with 500 000).</div>
 
 <h3 id="th-materials">Materials</h3>
-<p>The <b>Materials</b> dialog lists the built-in materials (read only, shown in grey) and your own. Each of your materials shows where it is stored ("library" or, in italics, "this study") and how many bodies use it. Use <b>New</b>, <b>Duplicate</b> (e.g. copy a built-in one and change it) and <b>Delete</b>. Your materials are stored in <code>thermal_materials.json</code> next to SimpleCAD and copied into every study that uses them, so a study file still works on another computer.</p>
+<p>The <b>Materials</b> dialog lists the built-in materials (read only, shown in grey) and your own. Each of your materials shows where it is stored ("library" or, in italics, "this study") and how many bodies use it. Use <b>New</b>, <b>Duplicate</b> (e.g. copy a built-in one and change it) and <b>Delete</b>. Your materials are stored in <code>thermal_materials.json</code> in the main folder of SimpleCAD and copied into every study that uses them, so a study file still works on another computer.</p>
 <p>Material properties: k (W/m·K), optional in-plane k for laminates, cp (J/kg·K), density (kg/m³), emissivity, optional max. service temperature, note, and optional tables <b>k(T)</b> and <b>cp(T)</b> (cp(T) only matters in transient runs). The plain k and cp refer to 20 °C.</p>
 <p>Built-in materials (typical handbook values at about 20 °C; actual grades vary):</p>
 <div class="table-wrap"><table>
@@ -1987,9 +1988,9 @@ feed (mm/min)   = speed · flutes · fz</code></pre>
 <h2>Settings &amp; troubleshooting</h2>
 <ul>
   <li><b>Edit → Settings</b>: <i>Shortcuts</i> tab, and <i>Debug</i> tab (show frame rate, write the debug output file <code>simplecad_debug.txt</code>).</li>
-  <li>Errors (uncaught exceptions, native crash tracebacks, Qt critical messages) are written to <code>simplecad_error.txt</code>, next to the script or in the temp folder. Uncaught exceptions do not end the program.</li>
+  <li>Errors (uncaught exceptions, native crash tracebacks, Qt critical messages) are written to <code>simplecad_error.txt</code>, in the main folder of SimpleCAD or in the temp folder. Uncaught exceptions do not end the program.</li>
   <li>When you close the program it asks, in this order: cancel the open sketch → save the assembly → save the simulation study → save the CAM job → save the project.</li>
-  <li>The CAM tool library and the machine profiles are edited in the CAM window, not under Edit → Settings. They are kept in <code>cam_library.json</code> next to <code>SimpleCAD.py</code>; the built program keeps them in the folder <code>.simplecad</code> of your user folder.</li>
+  <li>The CAM tool library and the machine profiles are edited in the CAM window, not under Edit → Settings. They are kept in <code>cam_library.json</code> in the main folder of SimpleCAD; the built program keeps them in the folder <code>.simplecad</code> of your user folder.</li>
 </ul>
 </section>
 

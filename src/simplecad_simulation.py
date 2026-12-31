@@ -302,7 +302,7 @@ AIR_PRANDTL = 0.71
 GRAVITY = 9.81                      # m/s², along -Z
 
 
-# User materials: the user's own library (thermal_materials.json next to SimpleCAD) plus the
+# User materials: the user's own library (thermal_materials.json in the main folder) plus the
 # materials of the open study. A study keeps a copy of every user material its bodies use, so it
 # opens with the same data elsewhere; that copy wins over a library material of the same name.
 # A user material can carry tables k(T) and cp(T) ([[°C, value], ...], linear in between, the
@@ -17046,7 +17046,7 @@ class TestBarDialog(QDialog):
 
 class MaterialsDialog(QDialog):
     """The materials: built-in ones (read only) and the user's own, kept in the user's library
-    (thermal_materials.json next to SimpleCAD) and copied into every study that uses them. User
+    (thermal_materials.json in the main folder) and copied into every study that uses them. User
     materials can have k(T) and cp(T) tables."""
 
     def __init__(self, parent, study, select=None):

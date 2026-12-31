@@ -9,7 +9,7 @@ import unittest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path[:0] = [os.path.dirname(HERE), HERE]
+sys.path[:0] = [os.path.join(os.path.dirname(HERE), "src"), HERE]
 from PyQt5.QtWidgets import QApplication                                    # noqa: E402
 
 app = QApplication.instance() or QApplication([])

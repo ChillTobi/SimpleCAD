@@ -25,7 +25,7 @@ from unittest import mock
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 try:
     import qt_modern_style  # noqa: F401  (styling only)
 except ImportError:
@@ -816,7 +816,7 @@ class Build(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             for name in files:
                 (Path(folder) / name).write_text("")
-            with mock.patch.object(self.build, "ROOT", Path(folder)), \
+            with mock.patch.object(self.build, "SRC", Path(folder)), \
                     mock.patch.object(self.build, "check_requirements"), \
                     mock.patch.object(self.build, "run") as run, mock.patch("builtins.print"):
                 self.build.build_exe("linux")
@@ -833,7 +833,7 @@ class Build(unittest.TestCase):
                                   "simplecad_cam_gcode", "simplecad_cam_import", "simplecad_cam_laser",
                                   "simplecad_cam_clamps", "simplecad_cam_sheet", "simplecad_cam_sim", "simplecad_cam_thread"])
         # (whatever one of them imports has to be named: PyInstaller does not see add-ons)
-        modules = {path.stem for path in ROOT.glob("simplecad_cam*.py")}
+        modules = {path.stem for path in (ROOT / "src").glob("simplecad_cam*.py")}
         self.assertEqual(set(hidden), modules)
         self.assertNotIn("simplecad_cam", self.command("SimpleCAD.py"))
 

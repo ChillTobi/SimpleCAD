@@ -10539,7 +10539,9 @@ def _polar_columns_solid(frame, columns, bore=0.0, label="part", faces_per_strip
         strip_start = len(side)
         i = k = 0
         while i < len(left) - 1 or k < len(right) - 1:
-            if i == len(left) - 1 or (k < len(right) - 1 and right[k + 1][0] < left[i + 1][0]):
+            # (<= : at a step, two radii at one height, both columns reach the foot of the step first)
+            if i == len(left) - 1 or (k < len(right) - 1 and (right[k + 1][0] < left[i + 1][0] or
+                                                              right[k + 1][0] <= left[i][0])):
                 add(li[i], ri[k], ri[k + 1], side); k += 1
             else:
                 add(li[i], ri[k], li[i + 1], side); i += 1
@@ -14895,6 +14897,10 @@ class View3D(QGLWidget):
         screen = QApplication.primaryScreen().availableGeometry()     # a tool panel fits beside it
         self.setMinimumSize(min(ui_px(600), screen.width() // 4), min(ui_px(500), screen.height() // 2))
         self.see_through = set()                 # ids of the parts drawn transparent for a preview
+        self.replaced = set()                    # ids of the parts a preview stands for (being edited)
+
+    def _shown(self, entry):
+        return entry_visible(entry) and id(entry) not in self.replaced
 
     BLINK_MS = 5000
 
@@ -14986,7 +14992,7 @@ class View3D(QGLWidget):
 
     def _meas_valid(self, it):
         entry = it["entry"]
-        return entry.get("solid") is it["solid"] and entry_visible(entry) and \
+        return entry.get("solid") is it["solid"] and self._shown(entry) and \
             any(o is entry for o in self.state.get("objects", []))
 
     def measure_validate(self):
@@ -15001,7 +15007,7 @@ class View3D(QGLWidget):
         p = np.array([pos.x(), pos.y()], dtype=float)
         entries = measure_entries(self.state.get("objects", []))
         if self._angle_mode and self._angle_entry is not None and self._angle_entry.get("cut"):
-            entries = [self._angle_entry] if entry_visible(self._angle_entry) else []
+            entries = [self._angle_entry] if self._shown(self._angle_entry) else []
         target = self._main_window._thread_active_target() if self._mode == MODE_THREADPICK else None
         if target is not None: entries = [o for o in entries if o is target["entry"]]
         corners = [(entry, P) for entry in entries for P in entry_corners(entry)]
@@ -15862,7 +15868,7 @@ class View3D(QGLWidget):
 
     def _draw_surfaces(self):
         surfaces = [entry for entry in self.state.get("objects", [])
-                    if entry["type"] == "surface" and entry_visible(entry)]
+                    if entry["type"] == "surface" and self._shown(entry)]
         preview = getattr(self, "_surface_preview", None)
         if not surfaces and preview is None:
             return
@@ -16118,7 +16124,7 @@ class View3D(QGLWidget):
         glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
         hot_entry, hot_fi = self._hover_face()
         objs = [o for o in self.state.get("objects", [])
-                if o["type"] in ("extrusion", "imported") and entry_visible(o) and "solid" in o]
+                if o["type"] in ("extrusion", "imported") and self._shown(o) and "solid" in o]
         def opacity(entry):
             shown = max(0.0, min(1.0, float(entry.get("opacity", 1.0))))
             return min(shown, 0.3) if id(entry) in self.see_through else shown
@@ -16447,7 +16453,7 @@ class View3D(QGLWidget):
             sel_chains = mw._feat_chains if mw is not None else []
             entries_to_draw = [
                 o for o in self.state.get("objects", [])
-                if _is_feature_body(o) and entry_visible(o)
+                if _is_feature_body(o) and self._shown(o)
                 and o.get("solid", (None, []))[1]]
             glDisable(GL_LIGHTING); glDisable(GL_DEPTH_TEST)
             glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
@@ -16478,7 +16484,7 @@ class View3D(QGLWidget):
         for entry in self.state.get("objects", []):
             if entry["type"] != "sketch": continue
             is_sel = sketch_selected_in_3d(entry, sel)
-            if not entry_visible(entry) and not sketch_preview_visible(entry, sel): continue
+            if not self._shown(entry) and not sketch_preview_visible(entry, sel): continue
             sk = entry["sketch"]
             op = float(entry.get("opacity", 1.0))
             hot = hv is not None and hv[0] == "sketch" and hv[1] is entry
@@ -16502,7 +16508,7 @@ class View3D(QGLWidget):
     def _draw_gear_centerlines(self):
         entries = [entry for entry in self.state.get("objects", [])
                    if entry.get("gear_parameters") and not entry.get("preview")
-                   and entry_visible(entry) and entry.get("solid", (None, []))[1]]
+                   and self._shown(entry) and entry.get("solid", (None, []))[1]]
         if not entries:
             return
         glPushAttrib(GL_ENABLE_BIT | GL_LINE_BIT | GL_COLOR_BUFFER_BIT)
@@ -16567,7 +16573,7 @@ class View3D(QGLWidget):
                     and entry is not self._angle_entry:
                 continue
             if entry["type"] not in ("extrusion", "imported") or \
-                    id(entry) in excluded or not solid or not solid[1] or not entry_visible(entry):
+                    id(entry) in excluded or not solid or not solid[1] or not self._shown(entry):
                 continue
             if entry.get("preview") == ELEMENT_PREVIEW:
                 continue        # a click goes through it, to the hole a fastener is shown in
@@ -16604,7 +16610,7 @@ class View3D(QGLWidget):
         excluded=getattr(self, "_surface_pick_excluded", set()) \
             if self._mode == MODE_SELSURFACE else set()
         for entry in self.state.get("objects", []):
-            if entry["type"] != "surface" or id(entry) in excluded or not entry_visible(entry):
+            if entry["type"] != "surface" or id(entry) in excluded or not self._shown(entry):
                 continue
             origin, u, v, normal = (np.asarray(axis, float) for axis in entry["frame"])
             denominator = float(np.dot(d, normal))
@@ -16645,7 +16651,7 @@ class View3D(QGLWidget):
         # sketch outlines (drawn on top of everything)
         best_d, best = thr, None
         for entry in objects:
-            if entry["type"] != "sketch" or not entry_visible(entry): continue
+            if entry["type"] != "sketch" or not self._shown(entry): continue
             sk = entry["sketch"]
             for pts, _ in sketch_polylines(sk):
                 dd = self._polyline_dist(p, sk.to3d_many(pts))
@@ -18212,6 +18218,13 @@ class View3D(QGLWidget):
         self.update()
 
     def mouseDoubleClickEvent(self, e):
+        if self._mode == MODE_NORMAL and e.button() == Qt.LeftButton and self._main_window is not None and \
+                not (self._measure_mode or self._feat_mode or self._bridge_mode or self._angle_mode):
+            hit = self._pick3d(e.pos())
+            if hit is not None and hit[0] in ("object", "face"):
+                self._press_pos = None               # (letting go is no click on what is behind)
+                self._main_window._double_click_part(hit[1] if hit[0] == "object" else hit[1][0])
+            return
         if self._mode != MODE_SKETCH or e.button() != Qt.LeftButton: return
         sv = self.state.get("sketch_view_state", {})
         if sv.get("mode") != DTOOL_SELECT: return
@@ -18340,7 +18353,7 @@ class View3D(QGLWidget):
         p = np.array([pos.x(), pos.y()], dtype=float)
         cands = []
         for entry in self.state.get("objects", []):
-            if not _is_feature_body(entry) or not entry_visible(entry): continue
+            if not _is_feature_body(entry) or not self._shown(entry): continue
             if not entry.get("solid", (None, []))[1]: continue
             for dist, point, ci in self._chains_screen_hits(p, entry, thr):   # all segments at once
                 cands.append((dist, point, entry, ci))
@@ -18429,7 +18442,7 @@ class View3D(QGLWidget):
         stay as they are: hovering tests the same corners and edges near the cursor again."""
         objects = self.state.get("objects", [])
         scene = (None if self._mvp is None else self._mvp.tobytes(), self.width(), self.height(),
-                 tuple((id(o.get("solid")), entry_visible(o), o.get("opacity", 1.0), bool(o.get("cut")))
+                 tuple((id(o.get("solid")), self._shown(o), o.get("opacity", 1.0), bool(o.get("cut")))
                        for o in objects))
         cache = self.__dict__.get("_occluded_cache")
         if cache is None or cache[0] != scene:
@@ -18472,7 +18485,7 @@ class View3D(QGLWidget):
         for entry in objects:
             if entry["type"] not in ("extrusion", "imported") or entry.get("cut") or \
                     entry.get("preview") or not entry.get("solid", (None, []))[1] or \
-                    entry.get("opacity", 1.0) < 0.99 or not entry_visible(entry):
+                    entry.get("opacity", 1.0) < 0.99 or not self._shown(entry):
                 continue
             todo = np.flatnonzero(open_rays)
             if not len(todo):
@@ -24173,6 +24186,18 @@ def fastener_mesh(parameters, columns_n=48):
     return verts, tris
 
 
+def _has_funnel_shank(entry, right):
+    """Whether a screw or insert has the shape older versions gave it: a shank that widens to the
+    head like a funnel (a groove with slanted sides). Such a mesh is as large as the `right` one,
+    with a little more volume; one that was cut since has less and is left alone."""
+    if not entry.get("fastener") or not entry.get("solid") or not right.get("solid"):
+        return False
+    (V, T), (W, U) = entry["solid"][:2], right["solid"][:2]
+    if not len(V) or not np.allclose([np.min(V, 0), np.max(V, 0)], [np.min(W, 0), np.max(W, 0)], atol=0.05):
+        return False
+    return 1.001 < mesh_volume(V, T) / max(mesh_volume(W, U), 1e-9) < 1.3
+
+
 def fastener_frame(entry):
     """(origin, axis) of a fastener part in the project: the centre of its seat (the face under
     the head; countersunk screws and inserts: flush with the surface) and the direction from
@@ -24215,6 +24240,54 @@ def joint_material(name):
     return "Stainless steel" if "stainless" in lower else "Aluminium"
 
 
+_MESH_ARRAYS = {}        # meshes as arrays while a fastener is placed (dropped when its panel closes)
+
+
+def mesh_arrays(entry):
+    """(vertices N×3, triangles M×3, centre and radius of a sphere around it) of a solid as arrays.
+    They are kept: a preview asks for them at every change of a value."""
+    V, T = entry["solid"][:2]
+    kept = _MESH_ARRAYS.get(id(V))
+    if kept is None or kept[0] is not V or kept[1] is not T:
+        points = np.array(V, float).reshape(-1, 3)
+        centre = 0.5 * (points.min(0) + points.max(0)) if len(points) else np.zeros(3)
+        radius = float(np.linalg.norm(points - centre, axis=1).max()) if len(points) else 0.0
+        kept = V, T, (points, np.array(T, int).reshape(-1, 3), centre, radius), {}
+        if isinstance(V, list):                              # (an array may be changed in place)
+            _MESH_ARRAYS[id(V)] = kept
+    return kept[2]
+
+
+def mesh_is_near(entry, point, axis, radius):
+    """Can a solid come within `radius` of an axis?"""
+    _V, _T, centre, size = mesh_arrays(entry)
+    rel = centre - point
+    return float(np.linalg.norm(rel - float(rel @ axis) * axis)) <= size + radius
+
+
+def mesh_near_axis(entry, point, axis, radius):
+    """The triangles (M×3×3) of a solid that come near an axis (at least all within `radius`)."""
+    V, T = mesh_arrays(entry)[:2]
+    if not mesh_is_near(entry, point, axis, 1.5 * radius):
+        return np.zeros((0, 3, 3))
+    foot = point - float(point @ axis) * axis
+    line = axis if float(axis[int(np.argmax(np.abs(axis)))]) > 0.0 else -axis
+    key = (*np.round(foot, 6), *np.round(line, 9), radius)
+    kept = _MESH_ARRAYS.get(id(entry["solid"][0]))
+    near = {} if kept is None else kept[3]
+    if key not in near:
+        u = _unit(np.cross(line, np.eye(3)[int(np.argmin(np.abs(line)))]))
+        flat = (V - foot) @ np.column_stack((u, np.cross(line, u)))
+        side = (flat[:, 0] > radius, flat[:, 0] < -radius, flat[:, 1] > radius, flat[:, 1] < -radius)
+        away = np.zeros(len(T), bool)
+        for beyond in side:                                  # (all three corners on the far side of one edge)
+            away |= beyond[T[:, 0]] & beyond[T[:, 1]] & beyond[T[:, 2]]
+        if len(near) >= 20:
+            near.clear()
+        near[key] = V[T[~away]]
+    return near[key]
+
+
 def hole_along_axis(vertices, point, axis, radius):
     """(low, high) extent along the axis (from `point`) of the mesh vertices inside the hole's
     cylinder, or None: the two ends of a bore, measured from its mesh."""
@@ -24237,8 +24310,7 @@ def fastener_hole(entry, face_index, objects):
     feats = [o for o in objects if o.get("type") == "feature" and o.get("parent") is entry
              and (o.get("feat") or {}).get("type") == "thread" and o["feat"].get("kind") == "internal"
              and o.get("visible", True)]
-    V = np.asarray(entry["solid"][0], float)
-    T = np.asarray(entry["solid"][1], int).reshape(-1, 3)
+    V, T = mesh_arrays(entry)[:2]
     face = entry["faces"][face_index]
     tri_ids = np.asarray(list(face.get("tris", ())), int)
     if not len(tri_ids):
@@ -24285,28 +24357,50 @@ def fastener_hole(entry, face_index, objects):
     return hole
 
 
-def fastener_stack(hole, objects, outward, reach=None):
-    """Thickness of the other solids stacked on a hole's open end: how far their bores reach
-    along the axis beyond the end the screw enters from (0 without clamped parts), with the
-    material of the first of them."""
+def fastener_stack(hole, objects, outward, reach=None, counted=None, older=False):
+    """Thickness of the other solids stacked on a hole's open end, taken from the hole outwards: how
+    far their bores reach along the axis beyond the end the screw enters from (0 without clamped
+    parts), with the material of the first of them. Hidden solids are left out, or those not in
+    `counted` (ids). `older`: as versions before did, to find the joints they made: in the order
+    the solids were made, and with their chamfers."""
     axis = hole["axis"] * outward
     start = hole["point"] + hole["axis"] * (hole["high"] if outward > 0 else hole["low"])
     reach = reach or 12.0 * 2.0 * hole["radius"]
-    top, material = 0.0, None
-    for other in objects:
-        if other is hole["entry"] or not _assembly_is_solid(other) or not other.get("visible", True) \
-                or other.get("fastener"):
-            continue
-        V = np.asarray(other["solid"][0], float).reshape(-1, 3)
-        rel = V - start
+    def around(entry):
+        """heights above the hole's end and distances from its axis of the vertices near it"""
+        rel = mesh_arrays(entry)[0] - start
         t = rel @ axis
         rho = np.linalg.norm(rel - np.outer(t, axis), axis=1)
         near = (rho <= 1.6 * hole["radius"] + 0.3) & (t > -0.05) & (t < reach)
-        if int(near.sum()) >= 6 and float(t[near].min()) < top + 0.6:
-            if material is None:
-                material = other.get("material")
-            top = max(top, float(t[near].max()))
+        return t[near], rho[near]
+    found = []
+    for other in objects:
+        if other is hole["entry"] or not _assembly_is_solid(other) or other.get("fastener") or \
+                not (other.get("visible", True) if counted is None else id(other) in counted) or \
+                not mesh_is_near(other, start, axis, 1.6 * hole["radius"] + 0.3):
+            continue
+        t, rho = around(other)
+        if len(t) >= 6:
+            bore = rho <= 1.03 * float(rho.min()) + 0.05     # (the head may go into a counterbore)
+            found.append((float(t.min()), float(t[bore].max()), float(t.max()), other.get("material")))
+    top, material = 0.0, None
+    if older:
+        for low, _high, outer, own in found:
+            if low < top + 0.6:
+                material = own if material is None else material
+                top = max(top, outer)
+        return top, material
+    own, _rho = around(hole["entry"])                        # the surface around the hole: above its chamfer
+    surface = float(max((t for t in own if t < hole["radius"] + 0.5), default=0.0))
+    for low, high, outer, own in sorted(found, key=lambda item: item[:3]):
+        if low < max(top, surface) + 0.6 and outer > 0.05:
+            material = own if material is None else material
+            top, surface = max(top, high), max(surface, outer)
     return top, material
+
+
+# settings of a joint check that come from where the screw is, not from the user
+JOINT_PLACEMENT = ("thread", "washer", "clamped", "clamped_material", "engagement", "thread_material")
 
 
 def joint_settings(data=None):
@@ -24321,10 +24415,10 @@ def joint_settings(data=None):
             pass
     if data.get("mode") in ("share", "torque", "preload"):
         j["mode"] = data["mode"]
-    if data.get("thread") in JOINT_THREADS:
+    if isinstance(data.get("thread"), str) and data["thread"] in JOINT_THREADS:
         j["thread"] = data["thread"]
     for key in ("clamped_material", "thread_material"):
-        if data.get(key) in JOINT_MATERIALS:
+        if isinstance(data.get(key), str) and data[key] in JOINT_MATERIALS:
             j[key] = data[key]
     j["washer"] = bool(data.get("washer", False))
     j["share"] = min(1.0, max(0.05, j["share"]))
@@ -34768,6 +34862,7 @@ class ElementPanel(QWidget):
     changed = pyqtSignal()
     TITLE = NOTE = ""
     WORKING = frozenset()               # values that change the results but not the shape
+    OPTIONAL = {}                       # parts that go with a check box: {role: its key}
 
     def __init__(self, values):
         super().__init__()
@@ -34909,10 +35004,28 @@ class ElementPanel(QWidget):
         "position", "rotation"}]"""
         raise NotImplementedError
 
-    def finish(self, entries, names, p):
+    def finish(self, entries, names, p, kept=None):
         """Gives the created objects (one per part) their names, none of `names`, and their data.
-        Returns the message for the status line."""
+        Edited parts keep theirs: `kept` is the name of the set, or {role: name} of the parts that
+        are not to be named. Returns the message for the status line."""
         raise NotImplementedError
+
+    def title(self, p):
+        """What a set of parts is called ("Fan" for Fan 1 rotor and Fan 1 frame); None for parts
+        that are no set."""
+        return None
+
+    def stems(self, p):
+        """The names of parts that are no set, before a number is added: {role: name}."""
+        return {}
+
+    def resume(self, edit):
+        """The panel opens for existing parts: {role: object}, those that are gone switched off."""
+        for role, key in self.OPTIONAL.items():
+            if role in edit["roles"] and role not in edit["members"]:
+                box = self._inputs[key]
+                box.blockSignals(True); box.setChecked(False); box.blockSignals(False)
+                self.show_rows(self.parameters())
 
     def shape_key(self, p):
         """The same for parameters that make the same parts."""
@@ -34945,6 +35058,18 @@ class ElementPanel(QWidget):
     def _clear_curve(self):
         if self.curve is not None:
             self.curve.set_curve(None)
+
+
+def _is_named_after(name, stem):
+    """Whether `name` is `stem` or "stem (2)", as given by `_free_name`."""
+    return name == stem or re.fullmatch(re.escape(stem) + r" \(\d+\)", name) is not None
+
+
+def element_kind(entry):
+    """Which machine element tool made an object, None for others."""
+    if entry is None or entry.get("type") != "imported" or entry.get("preview"):
+        return None
+    return next((kind for kind in ELEMENT_PANELS if isinstance(entry.get(kind), dict)), None)
 
 
 def _free_name(stem, names):
@@ -35058,9 +35183,12 @@ class BearingPanel(ElementPanel):
         return [{"role": "bearing", "mesh": bearing_mesh(bearing), "color": (0.72, 0.74, 0.78),
                  "material": "Steel" if bearing["type"] != "plain" else "Bronze"}]
 
-    def finish(self, entries, names, p):
+    def stems(self, p):
+        return {"bearing": f"Bearing {p['name']}"}
+
+    def finish(self, entries, names, p, kept=None):
         bearing, seat = dict(self.bearing(), load_case=p["load_case"]), self.seat()
-        name = _free_name(f"Bearing {bearing['name']}", names)
+        name = (kept or {}).get("bearing") or _free_name(self.stems(p)["bearing"], names)
         entries[0].update(name=name, bearing=bearing)
         return (f"{name}: shaft Ø{bearing['d']:g} {seat['shaft']}, housing Ø{bearing['D']:g} "
                 f"{seat['housing']} · move it into place with the placement fields or in the assembly")
@@ -35135,10 +35263,13 @@ class SpringPanel(ElementPanel):
         return [{"role": "spring", "mesh": spring_mesh(p), "color": (0.72, 0.74, 0.78),
                  "material": "Bronze" if p["material"] == "bronze" else "Steel"}]
 
-    def finish(self, entries, names, p):
+    def stems(self, p):
+        return {"spring": f"{SPRING_TYPES[p['kind']].split(' (')[0]} {p['wire_d']:g}×"
+                          f"{p['coil_d'] + p['wire_d']:g}"}
+
+    def finish(self, entries, names, p, kept=None):
         data = spring_data(p)
-        name = _free_name(f"{SPRING_TYPES[data['kind']].split(' (')[0]} {data['wire_d']:g}×"
-                          f"{data['coil_d'] + data['wire_d']:g}", names)
+        name = (kept or {}).get("spring") or _free_name(self.stems(p)["spring"], names)
         entries[0].update(name=name, spring=data, material="Bronze" if data["material"] == "bronze" else "Steel")
         rate = f"{data['rate']:.4g} N·mm/°" if data["kind"] == "torsion" else f"{data['rate']:.4g} N/mm"
         return (f"{name}: rate {rate} · in the assembly's Motion mode a spring can take over "
@@ -35260,6 +35391,7 @@ class FanPanel(ElementPanel):
             "drag: an estimate, typically within 10–20 % for a propeller and 20–30 % for a "
             "small fan. Stator vanes, the shape of the blade tips and the surroundings of "
             "the fan are not included.")
+    OPTIONAL = {"frame": "frame"}
     WORKING = frozenset(("speed", "fluid", "pressure", "advance"))
     ROWS = {   # which inputs each kind shows
         "axial": ("hub_d", "airfoil", "plate_t", "plate_camber", "pitch_law", "chord_root", "chord_tip",
@@ -35363,12 +35495,14 @@ class FanPanel(ElementPanel):
         return [{"role": role, "mesh": meshes[role], "color": colors[role], "material": "ABS"}
                 for role in FAN_ROLES if role in meshes]
 
-    def finish(self, entries, names, p):
+    def title(self, p):
+        return {"axial": "Fan", "propeller": "Propeller", "centrifugal": "Fan wheel"}[p["kind"]]
+
+    def finish(self, entries, names, p, kept=None):
         """Each part carries the fan's data ("fan"); the Simulation add-on offers its curve for a
         Fan of an Airflow study."""
         data = fan_data(p)
-        title = {"axial": "Fan", "propeller": "Propeller", "centrifugal": "Fan wheel"}[p["kind"]]
-        name = _free_set(title, FAN_ROLES, names)
+        name = kept or _free_set(self.title(p), FAN_ROLES, names)
         for entry in entries:
             entry.update(name=f"{name} {entry['role']}", fan=dict(data, role=entry["role"], set=name))
         if p["kind"] == "propeller":
@@ -35386,6 +35520,7 @@ class TurbinePanel(ElementPanel):
             "an estimate, typically within 10 % for the best power coefficient of a large wind "
             "turbine rotor and 10–20 % elsewhere. Tower, yaw, gusts, the generator and the draft "
             "tube are not included; a Kaplan-type runner's guide vanes only as the swirl they give.")
+    OPTIONAL = {"casing": "casing"}
     WORKING = frozenset(("speed", "fluid", "flow_speed", "head"))
     ROWS = {   # which inputs each kind shows
         "wind": ("hub_d", "airfoil", "plate_t", "plate_camber", "law", "design_tsr", "design_alpha",
@@ -35510,9 +35645,12 @@ class TurbinePanel(ElementPanel):
         return [{"role": role, "mesh": meshes[role], "color": looks[role][0], "opacity": looks[role][1],
                  "material": "ABS"} for role in TURBINE_ROLES if role in meshes]
 
-    def finish(self, entries, names, p):
+    def title(self, p):
+        return {"wind": "Turbine", "kaplan": "Runner"}[p["kind"]]
+
+    def finish(self, entries, names, p, kept=None):
         data = turbine_data(p)
-        name = _free_set({"wind": "Turbine", "kaplan": "Runner"}[p["kind"]], TURBINE_ROLES, names)
+        name = kept or _free_set(self.title(p), TURBINE_ROLES, names)
         for entry in entries:
             entry.update(name=f"{name} {entry['role']}", turbine=dict(data, role=entry["role"], set=name))
         if p["kind"] == "wind":
@@ -35589,12 +35727,15 @@ class WingPanel(ElementPanel):
     def build(self, p):
         return [{"role": "wing", "mesh": wing_meshes(p)["wing"], "color": (0.85, 0.87, 0.90), "material": "ABS"}]
 
-    def finish(self, entries, names, p):
+    def title(self, p):
+        return "Wing"
+
+    def finish(self, entries, names, p, kept=None):
         data = wing_data(p)
         number = 1
         while f"Wing {number}" in names:
             number += 1
-        name = f"Wing {number}"
+        name = kept or f"Wing {number}"
         entries[0].update(name=name, wing=dict(data, set=name))
         return (f"{name}: lift {data['lift_n']:.3g} N, drag {data['drag_n']:.3g} N at {data['alpha']:g}° "
                 f"and {data['speed']:g} m/s · Simulation: wind tunnel in an Airflow study")
@@ -35755,29 +35896,35 @@ class MagnetPanel(ElementPanel):
                                               ("armature", (0.75, 0.77, 0.80), "Steel"))
                 if meshes[role] is not None]
 
-    def finish(self, entries, names, p):
+    def title(self, p):
+        return MAGNET_SHAPES[p["shape"]].split(" (")[0] if p["core"] != "air" else "Air coil"
+
+    def finish(self, entries, names, p, kept=None):
         """Each part carries the magnet's data ("magnet"), which Motion (force element) and
         Thermal (coil loss) take over."""
         data = magnet_data(p)
-        name = _free_set(MAGNET_SHAPES[data["shape"]].split(" (")[0] if data["core"] != "air" else "Air coil",
-                         ("core", "coil", "armature"), names)
+        name = kept or _free_set(self.title(p), ("core", "coil", "armature"), names)
         for entry in entries:
             entry.update(name=f"{name} {entry['role']}", magnet=dict(data, role=entry["role"], set=name))
         return (f"{name}: {data['force_open']:.3g} N open, {data['force_closed']:.3g} N closed · "
                 "Motion: Spring ▾ → Electromagnet; Thermal: Heat from the coils")
 
 
-def fastener_fit(hole, objects, view_dir=None):
+def fastener_fit(hole, objects, view_dir=None, counted=None, older=False):
     """How a fastener goes into a hole: {"threaded", "size", "pitch" (None when no standard
     screw fits), "through", "outward" (+1 / −1 along the hole axis: the side the head is on),
     "start" (centre of the hole's end on that side), "axis" (pointing out of the hole),
     "depth", "clamped", "clamped_material", "behind" (parts stacked on the far side),
-    "host", "host_material", "diameter"}."""
+    "host", "host_material", "diameter", "solids" and "rests" (see fastener_seat)}.
+    `older`: as versions before placed it, at the bottom of the hole's chamfers."""
+    there = {id(o["solid"][0]) for o in objects if o.get("solid")}
+    for key in [key for key in _MESH_ARRAYS if key not in there]:
+        del _MESH_ARRAYS[key]                                # (moved, changed or deleted since)
     feat = hole["thread"]
     low_open, high_open = hole["open"]
     through = low_open and high_open
-    stacks = {+1: fastener_stack(hole, objects, +1) if high_open else (0.0, None),
-              -1: fastener_stack(hole, objects, -1) if low_open else (0.0, None)}
+    stacks = {+1: fastener_stack(hole, objects, +1, counted=counted, older=older) if high_open else (0.0, None),
+              -1: fastener_stack(hole, objects, -1, counted=counted, older=older) if low_open else (0.0, None)}
     if not through:
         outward = 1 if high_open or not low_open else -1
     elif stacks[1][0] > 1e-6 or stacks[-1][0] > 1e-6:
@@ -35801,6 +35948,8 @@ def fastener_fit(hole, objects, view_dir=None):
         if fitting and diameter <= 1.35 * max(fitting) + 0.5:
             size = max(fitting)
             pitch = fastener_coarse_pitch(size)
+    solids = [(o, True) for o in objects if _assembly_is_solid(o) and not o.get("fastener") and
+              (o is hole["entry"] or (o.get("visible", True) if counted is None else id(o) in counted))]
     def fit(side):
         return {"threaded": feat is not None, "size": size, "pitch": pitch, "through": through,
                 "outward": side, "axis": hole["axis"] * side,
@@ -35808,10 +35957,204 @@ def fastener_fit(hole, objects, view_dir=None):
                 "depth": hole["high"] - hole["low"], "clamped": stacks[side][0],
                 "clamped_material": stacks[side][1], "behind": stacks[-side][0],
                 "host": hole["entry"]["name"], "host_material": hole["entry"].get("material"),
-                "diameter": diameter}
+                "diameter": diameter, "solids": [] if older else solids, "rests": {},
+                "older": older}
     result = fit(outward)
     result["flipped"] = fit(-outward) if through else None
     return result
+
+
+def fastener_fit_apart(fit, up, under, material=None):
+    """A fastener_fit for a joint whose nut side is at the point `under` instead of at the end of
+    the parts stacked on the hole: a part behind a gap is clamped too, or a hidden one. `up`: the
+    direction the head points, `material`: of the part the nut rests on."""
+    if fit is None or under is None or not fit.get("flipped"):
+        return fit
+    ends = [dict(end) for end in (fit, fit["flipped"])]
+    end = next((x for x in ends if float(x["axis"] @ up) > 0.9999), None)
+    if end is None:
+        return fit
+    far = end["start"] - end["axis"] * (end["depth"] + end["behind"])
+    distance = float((far - under) @ up)
+    if abs(distance) < 1e-6 or end["clamped"] + end["depth"] + end["behind"] + distance < 0.1:
+        return fit
+    for x in ends:
+        x["behind" if x is end else "clamped"] += distance
+        x["rests"] = {}
+        if x is not end and x["clamped_material"] is None:
+            x["clamped_material"] = material
+    return dict(ends[0], flipped=ends[1])
+
+
+def _spans_along(entry, base, up, u, v, points):
+    """Where the lines through `points` (N×2, along u and v from `base`) in the direction `up` run
+    inside a solid: per line [(from, to)], heights above `base`."""
+    rel = mesh_near_axis(entry, base, up, max(25.0, 1.01 * float(np.abs(points).max()))) - base
+    if not len(rel):
+        return [[] for _point in points]
+    corners, heights = np.stack((rel @ u, rel @ v), axis=-1), rel @ up
+    near = np.all(corners.min(1) <= points.max(0), axis=1) & np.all(corners.max(1) >= points.min(0), axis=1)
+    corners, heights = corners[near], heights[near]
+    e1, e2 = corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]
+    area = e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0]
+    solid = np.abs(area) > 1e-12
+    corners, heights, e1, e2, area = corners[solid], heights[solid], e1[solid], e2[solid], area[solid]
+    lines = []
+    for point in points:
+        d = point - corners[:, 0]
+        b = (d[:, 0] * e2[:, 1] - d[:, 1] * e2[:, 0]) / area
+        c = (e1[:, 0] * d[:, 1] - e1[:, 1] * d[:, 0]) / area
+        hit = (b >= 0) & (c >= 0) & (b + c <= 1)
+        at = np.sort(heights[hit, 0] + b[hit] * (heights[hit, 1] - heights[hit, 0]) +
+                     c[hit] * (heights[hit, 2] - heights[hit, 0]))
+        lines.append([(float(x), float(y)) for x, y in zip(at[::2], at[1::2]) if y - x > 1e-6])
+    return lines
+
+
+def fastener_nut_rests(solids, under, up, radii, reach, end=None, around=3):
+    """Where a nut (or its washer) that stood at the point `under` comes to rest on the `solids`
+    [(solid entry, shown)]: there, if a part still has its face there; at the end of what was put in
+    front of it; else at the point `end` of the parts stacked on the hole when that is further out
+    now (a tube that became higher), else at the next face towards the head, less than `reach` away.
+    `radii`: of the hole, of the circle the nut bears on and of its outer edge; `around`: in how many
+    of 12 directions a face has to be there. A hidden solid counts, unless it is in the same place as one that is shown (an older version of it). Gives (the point, the solid it
+    rests on), or (None, None) when there is no face."""
+    up = np.asarray(up, float)
+    u = _unit(np.cross(up, np.eye(3)[int(np.argmin(np.abs(up)))]))
+    v = np.cross(up, u)
+    hole, bears, edge = radii
+    # circles from the edge of the hole outwards: a sleeve may be narrower than the nut
+    circles = [hole + share * (bears - hole) for share in (0.1, 0.4, 0.7, 1.0)] if hole < bears else [bears]
+    angles = np.arange(12) * math.pi / 6.0 + 0.2
+    points = np.concatenate([radius * np.column_stack((np.cos(angles), np.sin(angles)))
+                             for radius in (*circles, edge)])
+
+    def merged(spans, tolerance=0.02):
+        result = []
+        for low, high in sorted(spans):
+            if result and low < result[-1][1] + tolerance:
+                result[-1][1] = max(result[-1][1], high)
+            else:
+                result.append([low, high])
+        return result
+    lines, single, owners = [[] for _ in angles], [[] for _ in points], []
+    for entry, shown in sorted(solids, key=lambda item: not item[1]):
+        spans = _spans_along(entry, under, up, u, v, points)
+        if not any(spans):
+            continue
+        own = [merged(span for circle in range(len(circles)) for span in spans[12 * circle + index])
+               for index in range(12)]
+        if not shown and sum(any(min(b, d) - max(a, c) > 0.3 for a, b in mine for c, d in line)
+                             for mine, line in zip(own, lines)) >= 3:
+            continue
+        for line, mine in zip(lines, own):
+            line.extend(mine)
+        for line, mine in zip(single, spans):
+            line.extend(mine)
+        owners.append((entry, own))
+    lines = [merged(line) for line in lines]
+    single = [merged(line) for line in single]
+
+    def material(height, of=lines):
+        return sum(any(low < height < high for low, high in line) for line in of)
+
+    def is_face(height):
+        return material(height + 0.04) >= around and material(height - 0.04) < around
+
+    def on_edge(height):
+        """a countersink wider than that circle holds the nut at its outer edge"""
+        starts = []
+        for index in range(12) if len(circles) > 1 else ():
+            inner, outer, rim = (single[12 * circle + index] for circle in (-3, -2, -1))
+            here = next((low for low, _high in outer if abs(low - height) < 0.05), None)
+            slope = None if here is None else next((low - here for low, _high in inner if low > here), None)
+            if slope is not None and 0.3 < slope / (circles[-1] - circles[-2]) < 3.0:
+                cone = 1.3 * slope / (circles[-1] - circles[-2]) * (edge - bears) + 0.05
+                starts += [low for low, _high in rim if 0.0 < here - low < cone][-1:]    # (else a wall beside it)
+        return sorted(starts)[2] if len(starts) >= 3 else height
+
+    def result(height):
+        counts = [(sum(any(abs(low - height) < 0.1 for low, _high in line) for line in own), entry)
+                  for entry, own in owners]
+        entry = max(counts, key=lambda item: item[0])[1]
+        height = on_edge(height)
+        return (under if abs(height) < 1e-6 else under + up * height), entry
+    if is_face(0.0):
+        return result(0.0)
+    faces = []
+    for low in sorted(low for line in lines for low, _high in line):
+        if not faces or low > faces[-1] + 0.04:
+            faces.append(low)
+    faces = [height for height in faces if is_face(height)]
+    if material(-0.04) >= around:                                 # something is in front of it
+        for height in reversed([height for height in faces if height < 0.0]):
+            if sum(any(height - 0.6 < high < height - 0.01 for _low, high in line) for line in lines) < 3:
+                return result(height)
+        return None, None
+    out = 0.0 if end is None else float((np.asarray(end, float) - under) @ up)
+    outer = next((height for height in faces if out < -0.04 and abs(height - out) < 0.1), None)
+    if outer is not None:
+        return result(outer)
+    return next((result(height) for height in faces if 0.0 < height < reach), (None, None))
+
+
+def mesh_sample(entry):
+    """Some corners of a solid's mesh, to find out later how it was moved (see mesh_movement)."""
+    V = np.asarray(entry["solid"][0], float).reshape(-1, 3)
+    index = np.unique(np.linspace(0, len(V) - 1, min(len(V), 400)).astype(int))
+    return entry, len(V), index, V[index].copy()
+
+
+def mesh_movement(sample):
+    """(R, t): the solid has been turned and moved since, x → R·x + t; None when its shape is
+    another one now."""
+    entry, count, index, then = sample
+    V = np.asarray(entry["solid"][0], float).reshape(-1, 3)
+    if len(V) != count or count < 4:
+        return None
+    now = V[index]
+    if float(np.abs(now - then).max()) < 1e-9:
+        return np.eye(3), np.zeros(3)
+    a, b = then.mean(0), now.mean(0)
+    U, _s, Vt = np.linalg.svd((then - a).T @ (now - b))
+    R = Vt.T @ np.diag([1.0, 1.0, np.sign(np.linalg.det(Vt.T @ U.T))]) @ U.T
+    if float(np.abs((then - a) @ R.T + b - now).max()) > 0.005:
+        return None
+    return R, b - R @ a
+
+
+def fastener_bearing(data, part):
+    """(radius on which it bears all round, radius of its outer edge) of the face of a "head", "nut"
+    or "washer" of a fastener with this fastener_data."""
+    if part == "washer":
+        return 0.485 * data["washer"][1], 0.5 * data["washer"][1]
+    if part == "nut":
+        return 0.48 * data["nut"][0], 0.57 * data["nut"][0]
+    if data["kind"] == "hex":
+        return 0.48 * data["s"], 0.57 * data["s"]
+    return 0.485 * data["dk"], 0.5 * data["dk"]
+
+
+def fastener_seat(fit, bearing, far=False):
+    """How far from the hole's end (along "axis"; `far`: from its other end, the other way) a face
+    with this fastener_bearing rests on the parts there: on their surface, not at the bottom of a
+    chamfer or countersink; in a counterbore when it fits in."""
+    along = fit["behind"] if far else fit["clamped"]
+    key = far, round(along, 6), bearing
+    if key not in fit["rests"]:
+        out = -fit["axis"] if far else fit["axis"]
+        base = fit["start"] - fit["axis"] * fit["depth"] if far else fit["start"]
+        point = None
+        if fit["solids"] and 0.5 * fit["diameter"] < bearing[1]:
+            point, _solid = fastener_nut_rests(fit["solids"], base + out * along, -out,
+                                               (0.5 * fit["diameter"], *bearing), 0.0, around=8)
+        fit["rests"][key] = along if point is None else max(0.0, float((point - base) @ out))
+    return fit["rests"][key]
+
+
+def fastener_far_end(fit, bearing):
+    """The point where a nut (or its washer) with this fastener_bearing rests on the far side."""
+    return fit["start"] - fit["axis"] * (fit["depth"] + fastener_seat(fit, bearing, True))
 
 
 def fastener_plan(parameters, fit, washer=False, nut=False):
@@ -35835,34 +36178,41 @@ def fastener_plan(parameters, fit, washer=False, nut=False):
             if fit["depth"] < data["insert_length"] - 1e-6:
                 notes.append(f"The hole is only {fit['depth']:.2f} mm deep; the insert is "
                              f"{data['insert_length']:g} mm long.")
+        seat = 0.0 if kind == "insert" else fastener_seat(fit, fastener_bearing(data, kind))
         return {"length": p["length"], "longest": None, "notes": notes, "joint": None,
-                "parts": [(p, start + axis * fit["clamped"], axis)]}
+                "parts": [(p, start + axis * seat, axis)]}
+    if washer and kind == "countersunk":
+        notes.append("A countersunk head takes no washer.")
+        washer = False
     washer_h = data["washer"][2] if washer else 0.0
     nut = bool(nut and fit["through"] and not fit["threaded"])
     host_material = joint_material(fit["host_material"])
+    clamped = fastener_seat(fit, fastener_bearing(data, "washer" if washer else "head"))
+    behind = fastener_seat(fit, fastener_bearing(data, "washer" if washer else "nut"), True) if nut else 0.0
+    sunk = 0.0                                               # head within the threaded part: no thread there
     if nut:
-        grip = fit["clamped"] + fit["depth"] + fit["behind"] + (2.0 * washer_h if washer else 0.0)
+        grip = clamped + fit["depth"] + behind + (2.0 * washer_h if washer else 0.0)
         needed, longest = grip + data["nut"][1] + 2.0 * P, None
     else:
-        grip = fit["clamped"] + washer_h
-        needed = grip + min(fastener_engagement(host_material) * d, fit["depth"])
+        grip = clamped + washer_h
+        if kind == "countersunk" and not fit["older"]:
+            sunk = max(0.0, data["k"] - grip)
+        needed = grip + min(sunk + fastener_engagement(host_material) * d, fit["depth"])
         longest = grip + fit["depth"] - (0.0 if fit["through"] else 0.5 * P)
-    head = data["k"] if kind == "countersunk" else 0.0       # a countersunk head lies in the part
+    # (a countersunk head lies in the part, within the grip; older versions put it below the countersink)
+    head = data["k"] if kind == "countersunk" and fit["older"] else 0.0
     length = fastener_standard_length(needed + head, None if longest is None else longest + head)
-    seat = start + axis * (fit["clamped"] + washer_h)
+    seat = start + axis * (clamped + washer_h)
     parts.append((dict(p), seat, axis))
     wp = dict(p, kind="washer")
-    if washer and kind != "countersunk":
-        parts.append((wp, start + axis * fit["clamped"], axis))
-    elif washer:
-        notes.append("A countersunk head takes no washer.")
-        washer_h, washer = 0.0, False
+    if washer:
+        parts.append((wp, start + axis * clamped, axis))
     if nut:
-        far = start - axis * (fit["depth"] + fit["behind"])
+        far = start - axis * (fit["depth"] + behind)
         if washer:
             parts.append((wp, far, -axis))
         parts.append((dict(p, kind="nut"), far - axis * washer_h, -axis))
-    engagement = data["nut"][1] if nut else max(0.0, min(p["length"] - head - grip, fit["depth"]))
+    engagement = data["nut"][1] if nut else max(0.0, min(p["length"] - head - grip, fit["depth"]) - sunk)
     if not fit["threaded"] and not nut:
         notes.append("The hole has no thread: add one with the Thread tool, or use a nut or an insert.")
     if fit["threaded"] and fit["size"] is None:
@@ -35873,8 +36223,10 @@ def fastener_plan(parameters, fit, washer=False, nut=False):
         notes.append(f"The hole is made for {wanted}.")
     if longest is not None and p["length"] - head > longest + 1e-6:
         notes.append(f"The screw is too long for the hole: at most {longest + head:.1f} mm.")
-    if not nut and p["length"] - head - grip < 0.8 * d - 1e-6:
-        notes.append(f"Only {max(0.0, p['length'] - head - grip):.1f} mm of thread engage; "
+    if nut and p["length"] - head < grip + data["nut"][1] - 1e-6:
+        notes.append(f"The screw is too short for the nut: at least {grip + data['nut'][1] + head:.1f} mm.")
+    if not nut and p["length"] - head - grip - sunk < 0.8 * d - 1e-6:
+        notes.append(f"Only {max(0.0, p['length'] - head - grip - sunk):.1f} mm of thread engage; "
                      f"use at least {0.8 * d:.1f} mm.")
     joint = joint_settings({
         "thread": "nut" if nut else "tapped", "washer": washer,
@@ -35883,6 +36235,16 @@ def fastener_plan(parameters, fit, washer=False, nut=False):
         "engagement": engagement, "thread_material": host_material, "host": fit["host"]})
     return {"length": length, "longest": None if longest is None else longest + head,
             "parts": parts, "joint": joint, "notes": notes}
+
+
+def fastener_roles(parts):
+    """The parts of a fastener_plan by what they are in the joint: {"main", "washer" (under the
+    head), "far washer", "nut": part}."""
+    roles = {}
+    for part in parts:
+        kind = part[0]["kind"]
+        roles["main" if not roles else "far washer" if kind in roles else kind] = part
+    return roles
 
 
 class FastenerPanel(ElementPanel):
@@ -35897,6 +36259,7 @@ class FastenerPanel(ElementPanel):
         super().__init__(p)
         self.fit = None
         self._no_hole = ""                  # why the face clicked last is no hole
+        self._edit = None                   # the parts being edited
         self._auto_length = False
         self.target = QLabel()
         self.target.setWordWrap(True)
@@ -35948,9 +36311,12 @@ class FastenerPanel(ElementPanel):
         self._edited()
 
     def set_fit(self, fit):
-        """Another hole (or none): size, length, nut and side start from it."""
+        """Another hole (or none): size, length, nut and side start from it, except for a joint
+        that is edited, which keeps its own."""
         self.fit = fit
         self._no_hole = ""
+        if self._edit is not None:
+            self._edited(); return
         self._auto_length = fit is not None
         for box in (self.size, self.nut, self.flip):
             box.blockSignals(True)
@@ -35962,6 +36328,27 @@ class FastenerPanel(ElementPanel):
         for box in (self.size, self.nut, self.flip):
             box.blockSignals(False)
         self._edited()
+
+    def resume(self, edit):
+        """An existing joint: its size and length stay, washer, nut and side as they are."""
+        self._edit = edit
+        self.fit, self._no_hole = edit["fit"], ""
+        self._auto_length = bool(edit.get("suggested"))      # (an older joint put right: its length too)
+        for box, checked in ((self.washer, edit["washer"]), (self.nut, edit["nut"]), (self.flip, edit["flip"])):
+            box.blockSignals(True); box.setChecked(checked); box.blockSignals(False)
+        for box, roles in ((self.washer, {"washer", "far washer"}), (self.nut, {"nut"})):
+            box.clicked.connect(lambda _on, roles=roles: edit["skip"].difference_update(roles))
+        self.show_rows(self.parameters())
+        edit["joint"] = self.plan()["joint"]             # what the hole and these values gave
+
+    def move_to(self, fit, direction, moved):
+        """The edited joint goes into another hole (or back into its own: `moved` False), its head
+        on the side of `direction`."""
+        self._edit["moved"] = moved
+        self.flip.blockSignals(True)
+        self.flip.setChecked(fit.get("flipped") is not None and float(fit["axis"] @ direction) < 0.0)
+        self.flip.blockSignals(False)
+        self.set_fit(fit)
 
     def set_no_hole(self, reason):
         if self._no_hole != reason:
@@ -35989,7 +36376,9 @@ class FastenerPanel(ElementPanel):
         self.flip.setVisible(self.fit is not None and self.fit.get("flipped") is not None)
         if fit is None:
             text = ("No hole chosen: the part is made at the origin. To place it, "
-                    "click the face of a hole in the 3-D view.")
+                    "click the face of a hole in the 3-D view.") if self._edit is None else \
+                   ("The part stays where it is. To place it in a hole, click the face of the "
+                    "hole in the 3-D view.")
         else:
             what = "threaded hole" if fit["threaded"] else "through hole" if fit["through"] else "blind hole"
             text = (f"<b>{html.escape(fit['host'])}</b>: {what} Ø {fit['diameter']:.2f} mm, "
@@ -35999,7 +36388,9 @@ class FastenerPanel(ElementPanel):
         self.target.setText(text + (f"<br>⚠ {html.escape(self._no_hole)}" if self._no_hole else ""))
         if screw and self._auto_length:
             try:
-                length = self.plan()["length"]
+                # (asked with a long screw: the length set may be too short for this size)
+                length = fastener_plan(dict(p, length=10.0 * p["size"]), fit, self.washer.isChecked(),
+                                       self.nut.isChecked())["length"]
             except ValueError:
                 return
             self.length.blockSignals(True)
@@ -36024,27 +36415,46 @@ class FastenerPanel(ElementPanel):
 
     def build(self, p):
         parts = []
-        for part, origin, axis in self.plan()["parts"]:
+        for role, (part, origin, axis) in fastener_roles(self.plan()["parts"]).items():
             position, rotation = fastener_placement(origin, axis)
             insert = part["kind"] == "insert"
-            parts.append({"role": part["kind"], "mesh": fastener_mesh(part), "position": position,
+            parts.append({"role": role, "mesh": fastener_mesh(part), "position": position,
                           "rotation": rotation, "color": (0.72, 0.6, 0.3) if insert else FASTENER_COLOR,
                           "material": "Brass" if insert else "Steel"})
         return parts
 
-    def finish(self, entries, names, p):
+    def stems(self, p):
+        stems = {}
+        for role, (part, _origin, _axis) in fastener_roles(self.plan()["parts"]).items():
+            data = fastener_data(dict(part, length=p["length"]) if role == "main" else part)
+            stems[role] = data["label"] if data["kind"] not in FASTENER_SCREWS else \
+                f"{FASTENER_KINDS[data['kind']].split(' (')[0].replace(' screw', '')} {data['label']}"
+        return stems
+
+    def finish(self, entries, names, p, kept=None):
         """Each part names the one whose hole it sits in as its "host" (it follows that part into
         an assembly); the screw carries the settings of its joint check."""
-        plan, taken = self.plan(), set(names)
-        for index, (entry, (part, _origin, _axis)) in enumerate(zip(entries, plan["parts"])):
-            data = fastener_data(part)
-            if index == 0 and plan["joint"] is not None:
-                data["joint"] = plan["joint"]
-            if self.fit is not None and self.fit["host"]:
-                data["host"] = self.fit["host"]
-            stem = data["label"] if data["kind"] not in FASTENER_SCREWS else \
-                f"{FASTENER_KINDS[data['kind']].split(' (')[0].replace(' screw', '')} {data['label']}"
-            entry.update(name=_free_name(stem, taken), fastener=data)
+        plan, taken, stems = self.plan(), set(names), self.stems(p)
+        parts = fastener_roles(plan["parts"])
+        host = self.fit["host"] if self.fit is not None else None
+        if self._edit is not None and self._edit["data"].get("host") and not self._edit["moved"] and \
+                (host is None or self._edit["host_there"]):
+            host = self._edit["data"]["host"]                # (of the parts stacked there, the one it had)
+        for entry in entries:
+            role = entry["role"]
+            data = fastener_data(parts[role][0])
+            if role == "main":
+                joint = plan["joint"] if self._edit is None else self._edited_joint(plan["joint"], p)
+                if joint is not None:
+                    data["joint"] = dict(joint, host=host) if host else joint
+                if plan["joint"] is not None:                # (to tell later what was set by hand)
+                    data["placed"] = {key: plan["joint"][key] for key in JOINT_PLACEMENT}
+                elif self._edit is not None and self._edit["data"].get("placed") and joint is not None:
+                    data["placed"] = self._edit["data"]["placed"]
+            if host:
+                data["host"] = host
+            name = (kept or {}).get(role) or _free_name(stems[role], taken)
+            entry.update(name=name, fastener=data)
             taken.add(entry["name"])
         made = ", ".join(entry["name"] for entry in entries)
         if self.fit is None:
@@ -36053,6 +36463,27 @@ class FastenerPanel(ElementPanel):
         return f"{made} placed in {self.fit['host']}" + (
             " · right-click the screw → Joint check for torque, preload and safety factors"
             if p["kind"] in FASTENER_SCREWS else "")
+
+    def _edited_joint(self, joint, p):
+        """Settings of the joint check after an edit: those made by hand stay, those that come
+        from the hole and the screw follow the new values."""
+        before = self._edit["data"].get("joint")
+        given = self._edit["data"].get("placed") or self._edit.get("older") or self._edit["joint"]
+        #                                                      (older parts do not keep it)
+        if p["kind"] not in FASTENER_SCREWS:
+            return None
+        if joint is None or before is None:
+            return before if joint is None else joint
+
+        def by_hand(key):
+            if key == "clamped" and self._edit.get("grip") == before.get(key):
+                return False                                 # (the parts stood just that far apart)
+            a, b = before.get(key), given.get(key)
+            return abs(a - b) > 0.0051 if isinstance(a, float) and isinstance(b, float) else a != b  # (OK rounds)
+        # another hole, or the nut was put on or taken off here: what was set by hand was for the old one
+        anew = given is None or self._edit["moved"] or \
+            (given.get("thread") != joint["thread"] and self.nut.isChecked() != self._edit["nut"])
+        return dict(before, **{key: joint[key] for key in JOINT_PLACEMENT if anew or not by_hand(key)})
 
 
 ELEMENT_PANELS = {"bearing": BearingPanel, "spring": SpringPanel, "magnet": MagnetPanel, "fan": FanPanel,
@@ -46444,10 +46875,55 @@ class MainWindow(ToolbarRows, QMainWindow):
 
     def _mark_dirty(self):
         self._dirty = True; self._update_title()
-        self._proj_hist.push(self._project_state())      # every project change = undo step
+        self._history_push()                             # every project change = undo step
         self._queue_element_preview()                    # (the part a fastener sits in may have moved)
 
     # ── undo / redo ───────────────────────────────────────────────────────────
+    def _history_push(self):
+        """The project as it is now becomes an undo step, if it has changed."""
+        before = self._proj_hist.cur
+        changed = self._proj_hist.push(self._project_state())
+        if changed and self._step_names:
+            self._renamed_steps.append((hash(before), hash(self._proj_hist.cur), self._step_names))
+            del self._renamed_steps[:-self._proj_hist.limit]
+        self._step_names = []
+
+    def _note_renamed(self, what, old, new, shared=False):
+        """A part ("name") or fan ("set") gets a new name, for _follow_step_names; called before
+        anything follows it. `shared`: another one has the old or the new name, so only what names
+        it by now is meant."""
+        names = [(item, item.get(key)) for item, key in self._open_names(what)]
+        shared = shared or any(name == new for _item, name in names)     # (of a deleted part)
+        self._step_names.append((what, old, new, [item for item, name in names if name == old]
+                                 if shared else None))
+
+    def _open_names(self, what):
+        """[(dict, key)] of what names parts or fans in the open assembly and the open study."""
+        found = []
+        for data in (self._assembly, getattr(self, "_thermal_study", None) or {}):
+            for component in data.get("components") or []:
+                if what == "name" and component.get("kind") == "project":
+                    found.append((component, "source_name"))
+                elif what == "set" and component.get("flow"):
+                    found.append((component["flow"], "source"))
+        return found
+
+    def _follow_step_names(self, left, now):
+        """After undo / redo: the open assembly and the open study are no part of the restored
+        project. Names that were given in this step (or are taken back by it) are followed there."""
+        for before, after, names in reversed(self._renamed_steps):
+            if (before, after) == (hash(left), hash(now)):
+                changes = [(what, old, new, only) for what, old, new, only in names]
+            elif (after, before) == (hash(left), hash(now)):
+                changes = [(what, new, old, only) for what, old, new, only in reversed(names)]
+            else:
+                continue
+            for what, old, new, only in changes:
+                for item, key in self._open_names(what):
+                    if item.get(key) == old and (only is None or any(item is x for x in only)):
+                        item[key] = new
+            return
+
     def _project_state(self):
         """The project as JSON text (an undo state; also tells whether anything changed).
         The data of an "Assembly" or "CAM" entry holds every mesh of its parts and is only ever
@@ -46569,7 +47045,8 @@ class MainWindow(ToolbarRows, QMainWindow):
         else:
             self._flush_import_position_history()
             hist, restore, where = self._proj_hist, self._restore_project_state, "project"
-            self._proj_hist.push(self._project_state())
+            self._history_push()
+        left = hist.cur
         s = hist.undo() if undo else hist.redo()
         if s is None:
             self._st(f"Nothing to {word.lower()} ({where})"); return
@@ -46584,6 +47061,8 @@ class MainWindow(ToolbarRows, QMainWindow):
             restore(hist.cur)
             self.view3d.update()
             self._st(f"{word}: this step cannot be restored and was left out ({ex})"); return
+        if where == "project":
+            self._follow_step_names(left, s)
         self.view3d.update()
         self._st(f"{word} ({where}) — {len(hist.undo_stack)} undo / "
                  f"{len(hist.redo_stack)} redo step(s) left")
@@ -47880,6 +48359,8 @@ class MainWindow(ToolbarRows, QMainWindow):
 
     # ── machine elements: one panel with a live preview for seven tools ──────
     def _build_element_dock(self):
+        self._step_names = []               # renamings since the last undo step, see _history_push
+        self._renamed_steps = []            # [(state before, state after, renamings)], for Undo
         self._element_preview = None        # the running tool: {"kind", "panel", "entries", …}
         self._last_elements = {}            # the values each tool was last used with
         self._element_timer = QTimer(self); self._element_timer.setSingleShot(True)
@@ -47905,7 +48386,7 @@ class MainWindow(ToolbarRows, QMainWindow):
         self.btn_element_ok = QPushButton("✔ Create")
         self.btn_element_ok.clicked.connect(self._confirm_element)
         self.btn_element_cancel = QPushButton("Cancel")
-        self.btn_element_cancel.clicked.connect(self._cancel_element)
+        self.btn_element_cancel.clicked.connect(lambda: self._cancel_element())
         buttons = _right_aligned_buttons([self.btn_element_ok, self.btn_element_cancel], 2)
         buttons.setContentsMargins(8, 0, 8, 0)
         layout.addLayout(buttons)                            # (they stay below the scrolled part)
@@ -47960,9 +48441,10 @@ class MainWindow(ToolbarRows, QMainWindow):
         are placed in the hole."""
         self._open_element_tool("fastener")
 
-    def _open_element_tool(self, kind):
+    def _open_element_tool(self, kind, edit=None):
+        """The panel of a tool; `edit` (_element_edit): for parts it has made before."""
         preview = self._element_preview
-        if preview is not None and preview["kind"] == kind:
+        if edit is None and preview is not None and preview["kind"] == kind:
             self._expand_element_dock()
             self._show_compact_dock(self._dock_element); return
         if self._busy():
@@ -47970,11 +48452,14 @@ class MainWindow(ToolbarRows, QMainWindow):
         if self.view3d._feat_mode:
             self._st(f"Finish or cancel the current {self._feat_type} first"); return
         self._set_measure_mode(False)
-        panel = ELEMENT_PANELS[kind](self._last_elements.get(kind))
+        panel = ELEMENT_PANELS[kind](edit["data"] if edit is not None else self._last_elements.get(kind))
         self._element_preview = {"kind": kind, "panel": panel, "entries": [], "key": None, "results": None,
-                                 "host": None, "size_kind": None, "in_view": False}
+                                 "host": None, "size_kind": None, "in_view": False, "edit": edit}
         self._expand_element_dock()
-        self._dock_element.setWindowTitle(panel.TITLE)
+        title = edit["title"] if edit is not None else ""    # (a long one would widen the panel)
+        self._dock_element.setWindowTitle(
+            panel.TITLE if edit is None else f"Edit {title if len(title) <= 40 else title[:38] + '…'}")
+        self.btn_element_ok.setText("✔ Create" if edit is None else "✔ Apply")
         self._element_scroll.setMinimumWidth(0)
         self._element_scroll.setWidget(panel)
         panel.message.setContentsMargins(8, 0, 8, 0)
@@ -47985,12 +48470,508 @@ class MainWindow(ToolbarRows, QMainWindow):
         last = max(fields, key=lambda field: panel.form.indexOf(field))
         QWidget.setTabOrder(last, self.btn_element_ok)
         QWidget.setTabOrder(self.btn_element_ok, self.btn_element_cancel)
-        self._st(f"{panel.TITLE}: the preview follows the values; Create makes the parts, Esc cancels")
-        self._pick_element_host()
+        if edit is None:
+            self._st(f"{panel.TITLE}: the preview follows the values; Create makes the parts, Esc cancels")
+            self._pick_element_host()
+        else:
+            self._st(f"Editing {edit['title']}: the preview follows the values; Apply changes the part, "
+                     "Esc cancels")
+            panel.resume(edit)
+            edit["old"] = panel.parameters()
+            if edit.get("suggested"):                        # (the panel has already put its length right)
+                edit["old"]["length"] = edit["data"]["length"]
+            self._element_preview["host"] = edit.get("host")
+            self.view3d.replaced = {id(member) for member in edit["members"].values()}
         panel.changed.connect(self._queue_element_preview)
         self._fit_element_panel()
         self._show_compact_dock(self._dock_element)
         self._update_element_preview()
+
+    # -- the same panel for parts made before ------------------------------------------------
+    def _double_click_part(self, entry):
+        """A double-click on a part (explorer or 3-D view) opens the tool that made it."""
+        running = (self._element_preview or {}).get("edit")
+        if running is not None and any(member is entry for member in running["members"].values()):
+            self._expand_element_dock()                      # (it is being edited: the panel comes forward)
+            self._show_compact_dock(self._dock_element)
+        elif self.view3d._feat_mode and element_kind(entry):
+            self._st(f"Finish or cancel the current {self._feat_type} first")
+        elif (entry.get("fastener") or {}).get("kind") in FASTENER_SCREWS:
+            if not self._busy():
+                self._joint_check_entry(entry)
+        elif element_kind(entry) or entry.get("gear_pump") or entry.get("pump_parameters") or \
+                entry.get("gear_parameters"):
+            self._edit_entry_obj(entry)
+
+    def _edit_element(self, entry):
+        """Opens the machine element panel with the values of a part; the parts of its set (or of
+        its screw joint) are changed together and keep name, place and look."""
+        kind = element_kind(entry)
+        edit = self._fastener_edit(entry) if kind == "fastener" else self._element_edit(entry, kind)
+        for bridge in self.state["objects"]:
+            for source in bridge.get("bridge_sources") or []:
+                if any(source.get("entry") is member for member in edit["members"].values()):
+                    self._st(f"{source['entry']['name']} is merged into {bridge['name']}: delete that Bridge "
+                             "first (its parts come back), then edit")
+                    return
+        self._open_element_tool(kind, edit)
+
+    def _element_edit(self, entry, kind):
+        """{"data" (values of the part), "title", "set", "members": {role: object}, "clicked",
+        "roles" (the parts these values make)} of a machine element."""
+        data = entry[kind]
+        role = data.get("role") or kind
+        members = {role: entry}
+        if data.get("role") and data.get("set"):
+            objects = self.state["objects"]
+            values = {key: value for key, value in data.items() if key != "role"}
+            same = {id(o): (o, index) for index, o in enumerate(objects)       # (a renamed set may share
+                    if element_kind(o) == kind and o[kind].get("role") and     # its name with a new one)
+                    {key: value for key, value in o[kind].items() if key != "role"} == values}
+
+            def apart(a, b):
+                """how little two parts seem to belong together"""
+                (at, turn), (at_b, turn_b) = ([np.asarray(o.get(key, (0.0, 0.0, 0.0)), float)
+                                               for key in ("position", "rotation")] for o in (a, b))
+                off = float(np.linalg.norm(at - at_b))
+                named = [o["name"] == f"{data['set']} {o[kind]['role']}" for o in (a, b)]
+                listed = [by_role[o[kind]["role"]] for o in (a, b)]
+                count = [next(i for i, x in enumerate(parts) if x is o) for parts, o in zip(listed, (a, b))]
+                return (off > 1e-6 or not np.allclose(turn, turn_b), named[0] != named[1], round(off, 6),
+                        abs(count[0] - count[1]) if len(listed[0]) == len(listed[1]) else 0,
+                        abs(same[id(a)][1] - same[id(b)][1]))
+            by_role = {}
+            for o, _index in same.values():
+                by_role.setdefault(o[kind]["role"], []).append(o)
+            for other_role in sorted(set(by_role) - {role}):     # each part goes to one of the others
+                pairs = sorted(((a, b) for a in by_role[role] for b in by_role[other_role]),
+                               key=lambda pair: apart(*pair))
+                used = set()
+                for a, b in pairs:
+                    if id(a) not in used and id(b) not in used:
+                        used |= {id(a), id(b)}
+                        if a is entry:
+                            members[other_role] = b
+        return {"data": data, "title": data.get("set") if len(members) > 1 else entry["name"],
+                "set": data.get("set"), "members": members, "clicked": entry,
+                "roles": self._element_roles(kind, data)}
+
+    @staticmethod
+    def _element_roles(kind, data):
+        if kind == "fan":
+            return ("rotor", "frame") if data["kind"] == "axial" and data["frame"] else ("rotor",)
+        if kind == "turbine":
+            return ("rotor", "casing") if data["kind"] == "kaplan" and data["casing"] else ("rotor",)
+        if kind == "magnet":
+            return ("core", "coil", "armature") if data["core"] != "air" else ("coil",)
+        return (kind,)
+
+    def _fastener_edit(self, entry):
+        """The same for a fastener: with a screw in a hole, its washers and nut belong to it. The
+        hole and the parts are found by where they are."""
+        objects = [o for o in self.state["objects"] if not o.get("preview")]
+        fasteners = [o for o in objects if element_kind(o) == "fastener"]
+        seat, axis = fastener_frame(entry)
+
+        def in_line(other):
+            point, direction = fastener_frame(other)
+            off = point - seat
+            return abs(abs(float(direction @ axis)) - 1.0) < 1e-4 and \
+                float(np.linalg.norm(off - (off @ axis) * axis)) < 0.05
+        mates = [o for o in fasteners if o is entry or
+                 (in_line(o) and abs(o["fastener"]["size"] - entry["fastener"]["size"]) < 1e-6)]
+        mains = [entry] if entry["fastener"]["kind"] in (*FASTENER_SCREWS, "insert") else \
+            [o for o in mates if o["fastener"]["kind"] in FASTENER_SCREWS] + [entry]
+        solids = [o for o in objects if _assembly_is_solid(o) and not o.get("fastener")]
+        shown = {id(o) for o in solids if entry_visible(o)}
+        ways = [shown] + ([{id(o) for o in solids}] if len(shown) < len(solids) else [])
+        edit = {"set": None, "clicked": entry, "moved": False, "skip": set()}
+
+        def clamps(main):
+            """whether the part a screw names as its host is one it goes through"""
+            seat, axis = fastener_frame(main)
+            for solid in solids:
+                if solid["name"] == main["fastener"].get("host"):
+                    rel = np.asarray(solid["solid"][0], float).reshape(-1, 3) - seat
+                    t = rel @ axis
+                    near = t[np.linalg.norm(rel - np.outer(t, axis), axis=1) < 2.0 * main["fastener"]["size"]]
+                    reach = main["fastener"].get("length", 0.0) + main["fastener"]["size"]
+                    return bool(len(near)) and float(near.min()) < 0.1 and float(near.max()) > -reach
+            return False
+        for main in mains:
+            best = None
+            for host in self._fastener_seats(main, objects):
+                own = host[0]["name"] == main["fastener"].get("host")
+                for counted in ways:                 # (a plate hidden since then is still clamped)
+                    found = self._fastener_members(main, host, mates, counted)
+                    if found is None or not any(member is entry for member in found["members"].values()):
+                        continue
+                    rank = (*found.pop("rank"), own, counted is shown)
+                    if best is None or rank > best[0]:
+                        best = rank, dict(found, host=host, counted=counted)
+                if best is not None and best[0][:6] == (len(mates), True, len(mates), 0, True, True):
+                    break                            # (everything there is in this hole)
+            if best is not None:
+                return dict(edit, data=main["fastener"], title=main["name"], host_there=clamps(main),
+                            host_then=mesh_sample(best[1]["host"][0]),
+                            parts=self._joint_parts(best[1]["host"][0], best[1]["fit"], best[1]["nut_at"]),
+                            home_counted=best[1]["counted"], roles=tuple(best[1]["members"]), **best[1])
+        return dict(edit, data=entry["fastener"], title=entry["name"], members={"main": entry},
+                    roles=("main",), host=None, fit=None, flip=False, washer=False, nut=False, counted=None,
+                    home_counted=None, nut_at=None, host_then=None, parts=[],
+                    host_there=clamps(entry))
+
+    def _nut_rests(self, nut, under, up, reach, end=None):
+        """fastener_nut_rests with the parts of the project; `nut`: its "radii"."""
+        return fastener_nut_rests([(o, entry_visible(o)) for o in self.state["objects"]
+                                   if _assembly_is_solid(o) and not o.get("fastener") and not o.get("preview")],
+                                  under, up, nut["radii"], reach, end)
+
+    def _joint_parts(self, host, fit, nut):
+        """The parts an edited fastener goes through, to see later how they were moved: those shown
+        and the one under its nut."""
+        axis, start, near = fit["axis"], fit["start"], 0.8 * fit["diameter"] + 0.3
+        low, high = -fit["depth"] - fit["behind"] - 0.3, fit["clamped"] + 0.3
+        parts = []
+        for o in self.state["objects"]:
+            if not _assembly_is_solid(o) or o.get("fastener") or o.get("preview"):
+                continue
+            if o is host or (nut is not None and o is nut["on"][0]):
+                parts.append(mesh_sample(o))
+            elif entry_visible(o):
+                rel = np.asarray(o["solid"][0], float).reshape(-1, 3) - start
+                t = rel @ axis
+                inside = (t > low) & (t < high)
+                if np.any(np.linalg.norm(rel[inside] - np.outer(t[inside], axis), axis=1) < near):
+                    parts.append(mesh_sample(o))
+        return parts
+
+    def _joint_head(self, edit, up):
+        """The direction `up` of an edited joint now that parts were moved with the panel open: it
+        turns with the part that has the hole, but not when only that one was turned over."""
+        turned = self._host_movement(edit)[0] @ up
+        if float(turned @ up) > -0.999:
+            return turned
+        for part in edit["parts"]:
+            movement = mesh_movement(part) if any(o is part[0] for o in self.state["objects"]) else None
+            if movement is not None and float((movement[0] @ up) @ up) > 0.0:
+                return up
+        return turned
+
+    @staticmethod
+    def _host_movement(edit):
+        """(R, t): how the part of an edited joint was moved with the panel open."""
+        return (mesh_movement(edit["host_then"]) if edit["host_then"] is not None else None) or \
+            (np.eye(3), np.zeros(3))
+
+    def _fastener_fit_edited(self, fit, edit):
+        """The hole of an edited joint with its nut where it rests now: it follows the part it was
+        on, else the part with the hole."""
+        if fit is None or edit is None or edit["moved"] or edit["host_then"] is None:
+            return fit
+        nut, host = edit["nut_at"], self._host_movement(edit)
+        if fit["flipped"] and float(fit["axis"] @ self._joint_head(edit, edit["fit"]["axis"])) < 0.0:
+            fit = dict(fit["flipped"], flipped=dict(fit, flipped=None))      # (parts have gone from one side)
+        if nut is None:
+            return fit
+        head = self._joint_head(edit, nut["up"])
+        end = next((end for end in (fit, fit.get("flipped")) if end is not None and float(end["axis"] @ head) > 0.5), None)
+        if end is None:
+            return fit
+        up, start = end["axis"], end["start"]
+        movements = [host, (np.eye(3), np.zeros(3))]
+        if any(o is nut["on"][0] for o in self.state["objects"]):
+            movements.insert(0, mesh_movement(nut["on"]))
+        head = fastener_seat(end, nut["head"])
+        under = start + up * (head - nut["grip"])            # (as far from the head as it was)
+        for R, t in (movement for movement in movements if movement is not None):
+            point = R @ nut["under"] + t
+            on_axis = start + float((point - start) @ up) * up
+            if float(R @ nut["up"] @ up) > 0.9 and float(np.linalg.norm(point - on_axis)) < 0.05 and \
+                    float((start - on_axis) @ up) > 0.1:
+                under = on_axis
+                break
+        point, solid = self._nut_rests(nut, under, up, float((start - under) @ up) + head,
+                                       fastener_far_end(end, nut["radii"][1:]))
+        return fastener_fit_apart(fit, up, point, None if solid is None else solid.get("material"))
+
+    def _fastener_seats(self, entry, objects):
+        """The holes around a fastener's axis: [(solid, face, view direction, its rotation)], its
+        own part first."""
+        seat, axis = fastener_frame(entry)
+        size, name = entry["fastener"]["size"], entry["fastener"].get("host")
+        found = []
+        for solid in sorted((o for o in objects if _assembly_is_solid(o) and not o.get("fastener")),
+                            key=lambda o: o["name"] != name):
+            V = np.asarray(solid["solid"][0], float).reshape(-1, 3)
+            T = np.asarray(solid["solid"][1], int).reshape(-1, 3)
+            rel = V - seat
+            rho = np.linalg.norm(rel - np.outer(rel @ axis, axis), axis=1)
+            if float(rho.min()) > 2.0 * size:
+                continue
+            threads = [o["feat"] for o in objects if o.get("type") == "feature" and o.get("parent") is solid
+                       and (o.get("feat") or {}).get("type") == "thread" and o["feat"].get("kind") == "internal"]
+            faces = []
+            for index, face in enumerate(solid.get("faces", [])):
+                ids = np.asarray(list(face.get("tris", ())), int)
+                if face.get("planar") or not len(ids):
+                    continue
+                around = rho[np.unique(T[ids])]
+                low, high = float(around.min()), float(around.max())
+                if high < 2.0 * size and (high - low < 0.03 * high + 0.02 or threads):
+                    faces.append((high, index))
+            for _high, index in sorted(faces):
+                found.append((solid, index, axis, self._turned(solid)))
+        return found
+
+    def _fastener_members(self, main, host, mates, counted):
+        """The joint when the screw sits in this hole as the tool places it, else None: its parts
+        {role: object} (some may have been deleted), "washer", "nut" and "flip" as in the panel,
+        "fit", "nut_at" (see _fastener_fit_edited) and "rank": (parts found, the hole is narrow enough to hold
+        them, those exactly in place, −missing ones, the nut is just where the tool puts it)."""
+        solid, face, axis, _turned = host
+        fit = self._fastener_fit_at(solid, face, axis, counted)
+        if fit is None:
+            return None
+        before = self._fastener_fit_at(solid, face, axis, counted, older=True)
+        before = [end for end in (before, before["flipped"]) if end is not None]
+        frames = [(o, *fastener_frame(o)) for o in mates]
+        screw = main["fastener"]["kind"] in FASTENER_SCREWS
+        alone = sum(o["fastener"]["kind"] in FASTENER_SCREWS for o in mates) == 1
+        seat, up = fastener_frame(main)
+        own = main["fastener"].get("host")
+        size = fastener_data(main["fastener"])
+
+        def nut_side(stored):
+            """where the far washer and the nut stood for these settings of the joint"""
+            height = size["washer"][2] if stored["washer"] else 0.0
+            under = seat - up * (height + stored["clamped"])
+            return {"far washer": under, "nut": under - up * height}
+
+        def stands(places):
+            return any(o["fastener"]["kind"] == kind and float(theirs @ up) < -0.9999 and
+                       float(np.linalg.norm(point - places[role])) < 0.02
+                       for role, kind in (("nut", "nut"), ("far washer", "washer")) for o, point, theirs in frames)
+        given, own_settings = main["fastener"].get("placed"), main["fastener"].get("joint")
+        placed_at, nut, grip_then, usual = {}, None, None, True
+        for stored in (given, own_settings) if screw else ():
+            if nut is None and stored and stored["thread"] == "nut":
+                places = nut_side(stored)
+                if not stands(places):
+                    continue
+                nut = {"under": places["far washer"], "up": up, "grip": stored["clamped"],
+                       "head": fastener_bearing(size, "washer" if stored["washer"] else "head"), "radii":
+                       (0.5 * fit["diameter"], *fastener_bearing(size, "washer" if stored["washer"] else "nut"))}
+                if stored is own_settings and given:         # (a thickness by hand: only if it is right)
+                    under, _on = self._nut_rests(nut, nut["under"], up, stored["clamped"])
+                    if under is None or float(np.linalg.norm(under - nut["under"])) > 1e-6:
+                        nut = None
+                        continue
+                placed_at, grip_then = places, stored["clamped"]
+        if nut is not None:
+            ends = [fastener_far_end(end, nut["radii"][1:]) for end in (fit, fit["flipped"], *before)
+                    if end is not None and float(end["axis"] @ up) > 0.9999]
+            usual = any(float(np.linalg.norm(end - nut["under"])) < 0.02 for end in ends)
+            reach = max([nut["grip"]] + [float((end["start"] - nut["under"]) @ up) for end in
+                                         (fit, fit["flipped"]) if end is not None and float(end["axis"] @ up) > 0.9999])
+            under, on = self._nut_rests(nut, nut["under"], up, reach, ends[0] if ends else None)
+            if under is None or (usual and float(np.linalg.norm(under - nut["under"])) > 1e-6):
+                nut = None                                   # (just where the tool puts it)
+            else:
+                if not usual:
+                    fit = fastener_fit_apart(fit, up, under, on.get("material"))
+                nut.update(on=mesh_sample(on), under=under, grip=float((places["far washer"] - under) @ up) + nut["grip"])
+        wide = float(fit["diameter"]) > (size["washer"][1] if any(
+            (x or {}).get("washer") for x in (given, own_settings)) else size["nut"][0])
+        best = None
+        for flip in (False, True) if fit.get("flipped") else (False,):
+            side = fit["flipped"] if flip else fit
+            for washer in (True, False) if screw else (False,):
+                for with_nut in (True, False) if screw and side["through"] and not side["threaded"] else (False,):
+                    plan = fastener_roles(fastener_plan(main["fastener"], side, washer, with_nut)["parts"])
+                    # (placed by an older version: at the bottom of the hole's chamfers)
+                    older = fastener_plan(main["fastener"], next((end for end in before if float(
+                        end["axis"] @ side["axis"]) > 0.0), side), washer, with_nut)
+                    deep, sunk = fastener_roles(older["parts"]), False
+                    if washer and "washer" not in plan:
+                        continue
+                    members, exact, grip = {}, 0, None
+                    for role, (part, origin, direction) in plan.items():
+                        fits = [(o, float(np.linalg.norm(point - origin))) for o, point, theirs in frames
+                                if o["fastener"]["kind"] == part["kind"] and float(theirs @ direction) > 0.9999
+                                and (o is main) == (role == "main")
+                                and not any(o is m for m in members.values())]
+                        there = [o for o, off in fits if off < 0.02]
+                        if not there:
+                            there = [o for o, point, _theirs in frames if any(o is x for x, _off in fits)
+                                     and float(np.linalg.norm(point - deep[role][1])) < 0.02]
+                            sunk = sunk or bool(there)
+                        exact += bool(there)
+                        if not there and role in placed_at:
+                            # the parts have changed since: they are where the old face was
+                            there = [o for o, point, _theirs in frames if any(o is x for x, _off in fits)
+                                     and float(np.linalg.norm(point - placed_at[role])) < 0.02]
+                            grip = grip_then if there else grip
+                        if not there and role in ("nut", "far washer") and alone and not placed_at:
+                            # (not known where it was:) it is inside the plate, which became thicker
+                            far = [o for o, point, _theirs in frames if any(o is x for x, _off in fits)
+                                   and own and o["fastener"].get("host") == own
+                                   and float((point - seat) @ up) < 0.0 < float((point - origin) @ up)]
+                            there = far if len(far) == 1 else []
+                        if there:
+                            members[role] = there[0]
+                        elif role == "main":
+                            break
+                    if "main" not in members:
+                        continue
+                    rank = (len(members), not (screw and wide), exact, len(members) - len(plan), usual)
+                    if best is None or rank > best["rank"]:
+                        best = {"members": members, "washer": washer, "nut": with_nut, "flip": flip, "fit": fit,
+                                "grip": grip, "nut_at": nut, "rank": rank, "older": older["joint"] if sunk else None,
+                                "suggested": sunk and abs(older["length"] - main["fastener"].get("length", 0.0)) < 1e-6}
+        return best
+
+    def _apply_element_edit(self, p):
+        """The edited parts take over the preview's shape and values; parts that are no longer
+        made go, new ones are added."""
+        preview = self._element_preview
+        edit, panel, entries, kind = preview["edit"], preview["panel"], preview["entries"], preview["kind"]
+        members, objects = edit["members"], self.state["objects"]
+        roles = [entry["role"] for entry in entries]
+        gone = [member for role, member in members.items() if role not in roles and role not in edit["skip"]]
+        for member in gone:
+            if entry_descendants(member, objects):
+                self._element_failed(f"{member['name']} would go, but other objects are built on it: "
+                                     "delete those first")
+                return
+        taken = {o["name"] for o in objects if not o.get("preview")}
+        taken_sets = taken | self._set_part_names()
+        old_title, renamed = panel.title(edit["old"]), []
+        if old_title is not None:
+            stays = edit["set"] and panel.title(p) == old_title
+            panel.finish(entries, taken_sets, p, edit["set"] if stays else None)
+            new_set = entries[0][kind]["set"]
+            for entry in entries:
+                member = members.get(entry["role"])
+                if member is None:
+                    entry["name"] = _free_name(entry["name"], taken)
+                    taken.add(entry["name"])
+                    continue
+                own = edit["set"] if kind == "wing" else f"{edit['set']} {entry['role']}"
+                if stays or member["name"] != own:
+                    entry["name"] = member["name"]           # (one the user gave it stays)
+            title = new_set
+        else:
+            kept, new_set = {}, None
+            for role, stem in panel.stems(p).items():
+                member, before = members.get(role), edit["stems"].get(role)
+                if member is not None and (before in (None, stem) or
+                                           not _is_named_after(member["name"], before)):
+                    kept[role] = member["name"]
+            panel.finish(entries, taken, p, kept)
+            title = ", ".join(entry["name"] for entry in entries)
+        reshaped = preview["key"][0] != edit["key"][0] or not self._element_unmoved(edit, entries)
+        old_objects = [o for o in objects if not o.get("preview")]
+        built_on = any(entry_descendants(member, objects) for member in members.values())
+        old_values = [(o, dict(o), copy.deepcopy(vars(o["sketch"])) if built_on and o.get("sketch") is not None
+                       else None) for o in old_objects]
+        for entry in entries:
+            role, look = entry.pop("role"), entry.pop("_look")
+            entry.pop("preview")
+            member = members.get(role)
+            if member is None:
+                continue
+            made = edit["looks"].get(role)                   # a colour or material chosen by hand stays
+            if made is not None:
+                if np.allclose(member.get("color", made[0]), made[0], atol=1e-3):
+                    member["color"] = look[0]
+                if abs(float(member.get("opacity", 1.0)) - made[1]) < 1e-3:
+                    member["opacity"] = look[1]
+                if member.get("material") == made[2]:
+                    member["material"] = entry["material"]
+            self.view3d.release_buffers(member); self.view3d.release_buffers(entry)
+            for key in ("mesh_vertices", "triangles", "faces", "mesh_faces", "solid", "position", "rotation", kind):
+                member[key] = entry[key]
+            self._cache_normals(member)
+            if member["name"] != entry["name"]:
+                renamed.append((member, member["name"], entry["name"]))
+        added = [entry for entry, role in zip(entries, roles) if role not in members]
+        for member in gone:
+            self.view3d.release_buffers(member)
+        leave = {id(entry) for entry in (*entries, *gone)}
+        last = max(index for index, o in enumerate(objects) if any(o is m for m in members.values()))
+        self.state["objects"][:] = [o for o in objects[:last + 1] if id(o) not in leave] + added + \
+            [o for o in objects[last + 1:] if id(o) not in leave]
+        try:                                                 # what is built on the parts follows them
+            for member in members.values() if reshaped else ():
+                self._regenerate(member)
+            self._apply_cuts()
+        except Exception as ex:
+            _trace(f"Editing {edit['title']} failed:\n{traceback.format_exc()}")
+            self.state["objects"][:] = old_objects
+            self._put_back(old_values)
+            self._close_element_tool()
+            self._rebuild_tree(); self.view3d.update()
+            self._st(f"{edit['title']} stays as it was: what is built on it cannot follow ({ex})")
+            return
+        note = ""
+        for member, old, new in renamed:
+            member["name"] = new
+            note = self._names_follow(member, old, new) or note
+        if new_set is not None and edit["set"] and new_set != edit["set"]:
+            self._sets_follow(kind, edit["set"], new_set)
+        selected = edit["clicked"]
+        if any(selected is member for member in gone):
+            selected = next((members[role] for role in roles if role in members), (added or [None])[0])
+        self._close_element_tool()
+        self._select_after_element(selected)
+        self._st(f"Updated {title}{note}")
+
+    def _put_back(self, old_values):
+        """Objects get the values they had: [(object, its old dict, the old values of its sketch)]."""
+        buffers = ("_vbo_id", "_edge_vbo_id")
+        for entry, old, sketch in old_values:
+            same = entry.get("solid") is old.get("solid")
+            if not same:
+                self.view3d.release_buffers(entry)
+            drawn = {key: entry[key] for key in buffers if key in entry}
+            entry.clear()
+            entry.update({key: value for key, value in old.items() if key not in buffers}, **drawn)
+            if sketch is not None:
+                vars(entry["sketch"]).clear()
+                vars(entry["sketch"]).update(sketch)
+            if not same and entry.get("solid"):
+                self._cache_normals(entry)
+
+    def _set_part_names(self):
+        """The names the parts of all sets would have by themselves: a renamed fan keeps its
+        "Fan 1", so another one must not be called that."""
+        names = set()
+        for entry in self.state["objects"]:
+            data = entry.get(element_kind(entry) or "") or {}
+            if data.get("set"):
+                names |= {data["set"], f"{data['set']} {data.get('role')}"}
+        return names
+
+    def _sets_follow(self, kind, old, new):
+        """Fan items of simulation studies name the fan of the project whose curve they follow."""
+        if kind != "fan" or any((o.get(kind) or {}).get("set") == old for o in self.state["objects"]):
+            return
+        self._note_renamed("set", old, new)
+        for study in [getattr(self, "_thermal_study", None) or {}] + \
+                [o.get("study_data") or {} for o in self.state["objects"] if o.get("type") == "thermal"]:
+            for component in study.get("components") or []:
+                if (component.get("flow") or {}).get("source") == old:
+                    component["flow"]["source"] = new
+
+    def _select_after_element(self, entry):
+        self.state["selected"] = entry
+        self.state["selected_entry_ids"] = set()
+        self.state["sel_face"] = None
+        self.state["sel_faces"] = []
+        self._rebuild_tree()
+        self._mark_dirty()
+        self.view3d.update()
 
     def _expand_element_dock(self):
         if self._dock_collapse_states[self._dock_element]["collapsed"]:
@@ -48020,11 +49001,14 @@ class MainWindow(ToolbarRows, QMainWindow):
         self._fit_element_panel()
         try:
             p = panel.parameters()
-            key = panel.shape_key(p)
+            key = (panel.shape_key(p), self._element_places())
             if preview["key"] != key:
                 in_view = self._element_in_view() if preview["entries"] else preview["in_view"]
                 self._show_element_parts(panel.build(p))
+                key = (key[0], self._element_places())       # (the first one tells which are deleted)
                 preview["key"] = key
+                if preview["edit"] is not None:
+                    preview["edit"].setdefault("key", key)   # (that of the parts as they were)
                 if in_view and not self._element_in_view():  # (grown out of it)
                     preview["size_kind"] = None
         except Exception as ex:                       # (bad values, or manifold3d missing / failing)
@@ -48065,10 +49049,30 @@ class MainWindow(ToolbarRows, QMainWindow):
 
     def _show_element_parts(self, parts):
         self._drop_element_parts()
-        entries = self._element_preview["entries"]
+        entries, edit = self._element_preview["entries"], self._element_preview["edit"]
+        looks = {part["role"]: (part["color"], float(part.get("opacity", 1.0)), part["material"])
+                 for part in parts}
+        if edit is not None and "looks" not in edit:         # (the first preview: the parts as they were)
+            edit["looks"] = looks
+            edit["was_hidden"] = not entry_visible(edit["clicked"])      # (shown while it is edited)
+            edit["skip"] = {role for role in looks if role not in edit["members"]}      # deleted before
+            edit["stems"] = self._element_preview["panel"].stems(edit["old"])
+        if edit is not None and set(looks) <= edit["skip"]:
+            raise ValueError("Nothing is left of it with these values: the parts they make were deleted "
+                             "from the project before.")
         for part in parts:
+            if edit is not None and part["role"] in edit["skip"]:
+                continue
             vertices, triangles = part["mesh"]
             position, rotation = (list(part.get(key, (0.0, 0.0, 0.0))) for key in ("position", "rotation"))
+            member = edit["members"].get(part["role"]) if edit is not None else None
+            if edit is not None and self._element_preview["host"] is None:           # it stays where it is
+                position, rotation = (list(map(float, (member or edit["clicked"]).get(key, (0.0, 0.0, 0.0))))
+                                      for key in ("position", "rotation"))
+            elif member is not None:                         # in its hole it keeps its turn about the axis
+                own = member.get("rotation", (0.0, 0.0, 0.0))
+                if float(_import_rotation_matrix(own)[:, 2] @ _import_rotation_matrix(rotation)[:, 2]) > 1 - 1e-9:
+                    rotation = [float(x) for x in own]
             solid = list(vertices)
             if any(position) or any(rotation):
                 solid = (np.asarray(vertices, float) @ _import_rotation_matrix(rotation).T
@@ -48081,11 +49085,27 @@ class MainWindow(ToolbarRows, QMainWindow):
                 "mesh_vertices": vertices, "triangles": triangles, "faces": _mesh_face_records([], triangles),
                 "mesh_faces": [], "source_format": self._element_preview["kind"], "fixed_position": False,
                 "solid": (solid, triangles), "material": part["material"],
-                "role": part["role"], "preview": ELEMENT_PREVIEW,
+                "role": part["role"], "preview": ELEMENT_PREVIEW, "_look": looks[part["role"]],
             }
+            if member is not None:                           # as the part it stands for looks
+                entry["visible"] = entry_visible(member) or (member is edit["clicked"] and edit["was_hidden"])
+                made = edit["looks"].get(part["role"], looks[part["role"]])
+                if not np.allclose(member.get("color", made[0]), made[0], atol=1e-3):
+                    entry["color"] = member["color"]
+                if abs(float(member.get("opacity", 1.0)) - made[1]) > 1e-3:
+                    entry["opacity"] = member["opacity"]
             self._cache_normals(entry)
             entries.append(entry)
         self.state["objects"].extend(entries)
+
+    def _element_places(self):
+        """Where the parts being edited are and how they look: the preview is built anew when that
+        changes, or when a deleted one is wanted again."""
+        edit = self._element_preview["edit"]
+        return None if edit is None else (tuple(sorted(edit.get("skip", ()))), *(
+            (*(float(x) for key in ("position", "rotation") for x in member.get(key, (0.0, 0.0, 0.0))),
+             tuple(member.get("color", ())), member.get("opacity", 1.0), entry_visible(member))
+            for member in edit["members"].values()))
 
     def _drop_element_parts(self):
         preview = self._element_preview
@@ -48106,7 +49126,7 @@ class MainWindow(ToolbarRows, QMainWindow):
             bounds = [entry_bounds(entry) for entry in preview["entries"]]
             lo, hi = np.min([b[0] for b in bounds], axis=0), np.max([b[1] for b in bounds], axis=0)
             for other in self.state["objects"]:
-                box = None if other.get("preview") or not entry_visible(other) else entry_bounds(other)
+                box = None if other.get("preview") or not self.view3d._shown(other) else entry_bounds(other)
                 if box is not None:
                     common = np.clip(np.minimum(hi, box[1]) - np.maximum(lo, box[0]), 0.0, None)
                     if np.prod(common) > 0.5 * np.prod(hi - lo):
@@ -48135,7 +49155,13 @@ class MainWindow(ToolbarRows, QMainWindow):
         small. (With a model in the view the zoom stays: the hole for a fastener is picked there.)"""
         preview, view = self._element_preview, self.view3d
         entries = preview["entries"]
-        others = [o for o in self.state["objects"] if not o.get("preview") and entry_visible(o)
+        if preview["edit"] is not None:                      # the view stays with the part, if it shows it
+            points = self._element_on_screen()
+            middle = None if points is None else (points.min(axis=0) + points.max(axis=0)) / 2.0
+            if middle is None or (middle < 0.0).any() or (middle > (view.width(), view.height())).any():
+                self._fit_entries(entries)
+            return
+        others = [o for o in self.state["objects"] if not o.get("preview") and view._shown(o)
                   and entry_bounds(o) is not None]
         if others and preview["kind"] == "fastener":
             return
@@ -48159,42 +49185,57 @@ class MainWindow(ToolbarRows, QMainWindow):
             return
         panel, entries = preview["panel"], preview["entries"]
         parameters = panel.parameters()
-        names = {o["name"] for o in self.state["objects"] if not o.get("preview")}
+        edit = preview["edit"]
+        if edit is not None:
+            if parameters == edit["old"] and preview["key"][0] == edit["key"][0] and \
+                    self._element_unmoved(edit, entries):
+                self._cancel_element("unchanged")
+                return
+            self._apply_element_edit(parameters)
+            return
+        names = {o["name"] for o in self.state["objects"] if not o.get("preview")} | self._set_part_names()
         try:
             message = panel.finish(entries, names, parameters)
         except Exception as ex:
             self._element_failed(ex)
             return
         for entry in entries:
-            entry.pop("preview"); entry.pop("role")
+            entry.pop("preview"); entry.pop("role"); entry.pop("_look")
         self._last_elements[preview["kind"]] = parameters
         self._close_element_tool()
-        self.state["selected"] = entries[0]
-        self.state["selected_entry_ids"] = set()
-        self.state["sel_face"] = None
-        self.state["sel_faces"] = []
-        self._rebuild_tree()
-        self._mark_dirty()
-        self.view3d.update()
+        self._select_after_element(entries[0])
         self._st(message)
 
-    def _cancel_element(self):
+    @staticmethod
+    def _element_unmoved(edit, entries):
+        """Whether the preview has the same parts at the same places as those being edited."""
+        members = edit["members"]
+        return {entry["role"] for entry in entries} == set(members) and all(
+            np.allclose(entry["position"], members[entry["role"]].get("position", (0.0, 0.0, 0.0)), atol=0.02)
+            and np.allclose(_import_rotation_matrix(entry["rotation"]), _import_rotation_matrix(
+                members[entry["role"]].get("rotation", (0.0, 0.0, 0.0))), atol=1e-4)
+            and not _has_funnel_shank(members[entry["role"]], entry) for entry in entries)
+
+    def _cancel_element(self, how="cancelled"):
         if self._element_preview is None:
             return
-        title = self._element_preview["panel"].TITLE
+        edit = self._element_preview["edit"]
+        title = self._element_preview["panel"].TITLE if edit is None else \
+            edit["title"] if how == "unchanged" else f"Editing {edit['title']}"
         self._drop_element_parts()
         self._close_element_tool()
         face = self.state.get("sel_face")
         if face and face[0]["type"] == "imported":           # (only this tool selects its faces)
             self._select_entry(None)
-        self._st(f"{title} cancelled")
+        self._st(f"{title} {how}")
 
     def _close_element_tool(self):
         self._element_timer.stop(); self._element_results_timer.stop()
         message = self._element_preview["panel"].message
         message.hide(); message.deleteLater()                # (the rest goes with the next panel)
+        _MESH_ARRAYS.clear()
         self._element_preview = None
-        self.view3d.see_through = set()
+        self.view3d.see_through, self.view3d.replaced = set(), set()
         self._dock_element.hide()
 
     def _create_gear_pump(self, _checked=False):
@@ -48549,8 +49590,9 @@ class MainWindow(ToolbarRows, QMainWindow):
             face = best[1] if best else None
         return None if entry is None or face is None else (entry, face)
 
-    def _fastener_fit_at(self, entry, face, view_dir):
-        """How a fastener goes into the hole this face belongs to; None when it is no hole."""
+    def _fastener_fit_at(self, entry, face, view_dir, counted=None, older=False):
+        """How a fastener goes into the hole this face belongs to; None when it is no hole.
+        `counted`: ids of the solids that can be stacked on it, else those shown."""
         objects = [o for o in self.state["objects"] if not o.get("preview")]
         if not any(o is entry for o in objects) or not _assembly_is_solid(entry) or entry.get("fastener") \
                 or not 0 <= face < len(entry.get("faces", [])):
@@ -48559,7 +49601,7 @@ class MainWindow(ToolbarRows, QMainWindow):
             hole = fastener_hole(entry, face, objects)
         except Exception:
             return None
-        return None if hole is None else fastener_fit(hole, objects, view_dir)
+        return None if hole is None else fastener_fit(hole, objects, view_dir, counted, older)
 
     def _picks_holes(self):
         """The Fastener tool is open: a click takes the face of an imported part too."""
@@ -48579,6 +49621,39 @@ class MainWindow(ToolbarRows, QMainWindow):
         Rz = np.array([[math.cos(rz), -math.sin(rz), 0], [math.sin(rz), math.cos(rz), 0], [0, 0, 1]])
         Rx = np.array([[1, 0, 0], [0, math.cos(rx), -math.sin(rx)], [0, math.sin(rx), math.cos(rx)]])
         view_dir = (Rx @ Rz).T @ np.array([0.0, 0.0, 1.0])
+        edit, panel = preview["edit"], preview["panel"]
+        if edit is not None:                                 # the head stays on its side
+            now = panel.active_fit()
+            direction = now["axis"] if now is not None else fastener_frame(edit["members"]["main"])[1]
+            def is_hole(fit, side):
+                return fit is not None and side is not None and any(
+                    end is not None and float(end["axis"] @ side["axis"]) > 0.9999 and
+                    float(np.linalg.norm(end["start"] - side["start"])) < 0.02 for end in (fit, fit["flipped"]))
+            if host is not None and chosen[0] is host[0] and \
+                    is_hole(self._fastener_fit_at(*chosen, direction, edit["counted"]), now):
+                panel.set_no_hole("")                        # (another face of the hole it is in)
+                return
+            home = self._fastener_fit_at(*chosen, direction, edit["home_counted"])
+            if edit["host"] is not None and chosen[0] is edit["host"][0]:
+                R, t = self._host_movement(edit)
+                was = {"axis": R @ edit["fit"]["axis"], "start": R @ edit["fit"]["start"] + t}
+            else:
+                was = None
+            if is_hole(home, was):
+                edit["counted"] = edit["home_counted"]
+                preview["host"] = (*chosen, direction, self._turned(chosen[0]))
+                edit["moved"] = False
+                panel.move_to(self._fastener_fit_edited(home, edit), direction, False)
+                return
+            fit = self._fastener_fit_at(*chosen, direction)
+            if fit is not None and abs(float(fit["axis"] @ direction)) < 0.5:       # (a hole across)
+                direction = view_dir
+                fit = self._fastener_fit_at(*chosen, direction)
+            if fit is not None:
+                edit["counted"] = None
+                preview["host"] = (*chosen, direction, self._turned(chosen[0]))
+                panel.move_to(fit, direction, True)
+                return
         fit = self._fastener_fit_at(*chosen, view_dir)
         if fit is not None:
             preview["host"] = (*chosen, view_dir, self._turned(chosen[0]))
@@ -48601,13 +49676,15 @@ class MainWindow(ToolbarRows, QMainWindow):
             return
         entry, face, view_dir, turned = host
         view_dir = self._turned(entry) @ turned.T @ view_dir            # (the head stays on its side)
-        panel, fit = self._element_preview["panel"], self._fastener_fit_at(entry, face, view_dir)
+        panel, edit = self._element_preview["panel"], self._element_preview["edit"]
+        fit = self._fastener_fit_at(entry, face, view_dir, edit["counted"] if edit is not None else None)
         if fit is None:
             self._element_preview["host"] = None
             panel.set_fit(None)
-            self._st("The hole is no longer there: the parts are at the origin now")
+            self._st("The hole is no longer there: the parts are at the origin now" if edit is None else
+                     "The hole is no longer there: the part stays where it was")
         else:
-            panel.fit = fit
+            panel.fit = self._fastener_fit_edited(fit, edit)
             panel.show_rows(panel.parameters())
 
     def _joint_check_entry(self, entry):
@@ -52910,6 +53987,10 @@ class MainWindow(ToolbarRows, QMainWindow):
             self._open_cam_entry(clicked)         # a CAM job kept in the project
             return
         if item.data(0, Qt.UserRole + 1) != "draft":
+            part, when = getattr(self, "_toggled_part", (None, 0.0))
+            twice = QApplication.doubleClickInterval() / 1000.0 + 0.1
+            if clicked is not None and not (part is clicked and _time.monotonic() - when < twice):
+                self._double_click_part(clicked)      # a machine element, gear or pump
             return
         entry = self._entry_of(item.parent())
         if entry is not None and entry.get("draft") and not self._busy():
@@ -52927,6 +54008,7 @@ class MainWindow(ToolbarRows, QMainWindow):
             on = item.checkState(0) == Qt.Checked
             if on == bool(entry.get("visible", True)):
                 return
+            self._toggled_part = (entry, _time.monotonic())
             self._set_visible([entry], on)
         except Exception as ex:
             import traceback; traceback.print_exc()
@@ -52990,7 +54072,7 @@ class MainWindow(ToolbarRows, QMainWindow):
         objects = self.state["objects"]
         kids = entry_descendants(entry, objects)
         menu = QMenu(self)
-        a_edit = menu.addAction("Edit"); a_edit.setEnabled(True)
+        a_edit = menu.addAction("Edit fastener…" if element_kind(entry) == "fastener" else "Edit")
         a_copy_to = None
         if entry.get("type") == "sketch":
             a_copy_to = menu.addAction("Copy to face / surface")
@@ -53106,7 +54188,18 @@ class MainWindow(ToolbarRows, QMainWindow):
         if not new_name or new_name == entry["name"]: return
         old = entry["name"]; entry["name"] = new_name
         if entry["type"] == "sketch": entry["sketch"].name = new_name
-        if entry["type"] in ("extrusion", "imported"):      # assembly components follow their source
+        note = self._names_follow(entry, old, new_name)
+        self._rebuild_tree(); self._mark_dirty()
+        self._st(f"Renamed '{old}' → '{new_name}'{note}")
+
+    def _names_follow(self, entry, old, new_name):
+        """What names an object by its name follows a new one. Returns a note for the status."""
+        objects = self.state["objects"]
+        mine = next((o is entry for o in objects if o is entry or
+                     (o["name"] == old and _assembly_is_solid(o))), True)    # (else they mean the other one)
+        if entry["type"] in ("extrusion", "imported") and mine:  # assembly components follow their source
+            self._note_renamed("name", old, new_name, any(
+                o is not entry and o["name"] in (old, new_name) for o in objects))
             for component in self._assembly["components"]:
                 if component["kind"] == "project" and component.get("source_name") == old:
                     component["source_name"] = new_name
@@ -53127,9 +54220,13 @@ class MainWindow(ToolbarRows, QMainWindow):
                     if isinstance(source, dict) and source.get("kind") == "project" and \
                             source.get("name") == old:
                         source["name"] = new_name
-        note = self._cam_follow_rename(entry, old, new_name)
-        self._rebuild_tree(); self._mark_dirty()
-        self._st(f"Renamed '{old}' → '{new_name}'{note}")
+            if not any(o is not entry and o["name"] == old for o in self.state["objects"]):
+                for fastener in self.state["objects"]:       # screws name the part they sit in
+                    data = fastener.get("fastener") or {}
+                    for record in (data, data.get("joint") or {}):
+                        if record.get("host") == old:
+                            record["host"] = new_name
+        return self._cam_follow_rename(entry, old, new_name)
 
     def _edit_entry_obj(self, entry):
         """Open the editor for sketches, surfaces, extrusions, or features."""
@@ -53169,8 +54266,8 @@ class MainWindow(ToolbarRows, QMainWindow):
                 self._mark_dirty()
                 self._st(f"Updated drawing: {entry['name']}")
             return
-        if entry["type"] == "imported" and (entry.get("fastener") or {}).get("kind") in FASTENER_SCREWS:
-            self._joint_check_entry(entry)
+        if element_kind(entry) is not None:
+            self._edit_element(entry)
             return
         if entry["type"] == "imported" and isinstance(entry.get("gear_pump"), dict):
             self._open_gear_pump_editor(entry)
@@ -54181,7 +55278,7 @@ class MainWindow(ToolbarRows, QMainWindow):
         self._mesh_position_timer.start(400)
 
     def _record_import_position_history(self):
-        self._proj_hist.push(self._project_state())
+        self._history_push()
 
     def _flush_import_position_history(self):
         timer = getattr(self, "_mesh_position_timer", None)
@@ -57191,6 +58288,11 @@ class MainWindow(ToolbarRows, QMainWindow):
                             e["fastener"]["host"] = str(od["fastener"]["host"])
                         if isinstance(od["fastener"].get("joint"), dict):
                             e["fastener"]["joint"] = joint_settings(od["fastener"]["joint"])
+                        if isinstance(od["fastener"].get("placed"), dict):
+                            placed = joint_settings(od["fastener"]["placed"])
+                            placed = {key: placed[key] for key in JOINT_PLACEMENT}
+                            if placed == od["fastener"]["placed"]:       # (a damaged one is as good as none)
+                                e["fastener"]["placed"] = placed
                     except ValueError:
                         pass
                 if e["source_format"] == "bridge":

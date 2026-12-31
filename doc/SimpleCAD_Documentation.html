@@ -221,7 +221,7 @@ python build.py --platform linux --venv</code></pre>
   <li>The <b>checkbox</b> toggles the visibility of that one object only. The context menu has extra actions that also show or hide children.</li>
   <li><kbd>Shift</kbd>/<kbd>Ctrl</kbd>+click selects several objects.</li>
   <li>Right-click opens the context menu: Edit, Rename (<kbd>F2</kbd>), Delete (<kbd>Del</kbd>), visibility actions, and for sketches <i>Copy to face / surface</i>.</li>
-  <li>Double-click a technical drawing, assembly, simulation study or CAM job to open it.</li>
+  <li>Double-click a technical drawing, assembly, simulation study or CAM job to open it. A double-click on a <a href="#f-elements-edit">machine element</a>, gear or pump opens its panel with its values.</li>
 </ul>
 
 <h3 id="ui-props">Properties panel</h3>
@@ -410,6 +410,16 @@ python build.py --platform linux --venv</code></pre>
   <li>The mouse wheel over the panel scrolls it. It changes a value only in the field you have clicked.</li>
   <li>The next time a tool is opened, it starts with the values it created its last part with.</li>
 </ul>
+<h4 id="f-elements-edit">Changing a finished part</h4>
+<p><b>Double-click</b> the part in the Objects explorer or in the 3-D view (or right-click it in the explorer → <i>Edit</i>). Its panel opens with the values it was made with, and the preview stands in for the part. <b>✔ Apply</b> changes the part, one undo step; Cancel or Esc leaves it as it was.</p>
+<ul>
+  <li>Parts made together (rotor and frame, core, coil and armature) are changed together. Each keeps its place and turn, and the name, colour and transparency you gave it. Surfaces, sketches and bodies built on them follow. Parts that no longer belong go, new ones are added; a part you had deleted stays away. A new part is put where the part you clicked is.</li>
+  <li>A name that contains the size, like "Compression spring 1×11", follows the new size, unless you had renamed the part. Assemblies, simulations, drawings and CAM jobs follow the new name.</li>
+  <li><b>Screws</b>: a double-click opens the <a href="#f-joint">joint check</a>; the panel opens with a right-click → <b>Edit fastener…</b>. A screw, its washers and its nut are recognised as one joint as long as they still sit in the hole together, and settings of the joint check made by hand stay. With the panel open, a click on another hole moves the joint there with its size and length (thickness, engagement and materials are taken from the new hole). When the plate on the nut's side has become thinner or thicker, Apply moves the nut to its new face, also when that plate sits behind a gap or is hidden; the gap then counts as clamped thickness. A fastener that no longer sits in its hole, also after a change on the side of the head, is changed alone, where it is; click its hole to place it again.</li>
+  <li>An assembly or a simulation study keeps its copy of the part until you use its <i>Update</i>.</li>
+  <li>A part that others are built on (a surface with a sketch) cannot go, and one that is merged into a Bridge cannot be edited until that Bridge is deleted.</li>
+  <li>A double-click also opens gears and pumps for editing.</li>
+</ul>
 
 <h3 id="f-spring"><img src="../icons/spring.png" alt="" width="24"> Spring generator</h3>
 <p>The <b>Spring</b> tool makes a round-wire coil spring as a part of its own at the origin (axis +Z) and works out its values while you type. Choose the <b>type</b>, the <b>wire material</b>, the <b>wire diameter d</b>, the <b>coil diameter D</b> (mean diameter, wire centre to wire centre = outside diameter − d) and the number of <b>active turns n</b>.</p>
@@ -439,13 +449,14 @@ python build.py --platform linux --venv</code></pre>
 </table></div>
 <ol>
   <li><b>Click the face of a hole</b> (or select the hole's Thread feature), before you start the tool or while its panel is open: the preview shows the parts in the hole, and a click on another hole moves them there. In an imported part (STEP, STL, OBJ) a hole can only be clicked while the panel is open. Without a hole the part is made at the origin.</li>
-  <li><b>A threaded hole</b> sets size and pitch. The screw goes in from the open end; parts lying on top of the hole (their bores on the same axis) count as clamped, and the <b>length</b> is suggested from their thickness plus the thread engagement (1 × d in steel, 1.5 × d in aluminium, 2.5 × d in plastic), rounded up to a standard length and limited by the hole depth.</li>
+  <li><b>A threaded hole</b> sets size and pitch. The screw goes in from the open end; parts lying on top of the hole (their bores on the same axis) count as clamped, in whatever order they were made, and the <b>length</b> is suggested from their thickness plus the thread engagement (1 × d in steel, 1.5 × d in aluminium, 2.5 × d in plastic), rounded up to a standard length and limited by the hole depth.</li>
   <li><b>A plain through hole</b> takes the largest screw that passes it, with a <b>nut on the far side</b>; <i>Head on the other side</i> turns the joint round. <b>Washer</b> adds one under the head (and under the nut).</li>
+  <li><b>Head, washer and nut lie on the surface</b>, also when the hole has a chamfer; in a counterbore they go to its floor when they fit in. A <b>countersunk</b> head lies flush with the surface, or lower when the countersink is wider than the head. Click the wall of the hole, not its chamfer. In joints made with an older version, head and nut sit at the bottom of the chamfer: open them with <i>Edit fastener…</i> and press <b>Apply</b> to put them right.</li>
   <li>Property classes 4.8, 8.8, 10.9, 12.9 and A2-70; the panel shows the proof and breaking load and warns when size, length or engagement do not fit the hole.</li>
 </ol>
 <p>Fasteners are normal solids: they appear in drawings and exports. Added to an <a href="#assembly">assembly</a> together with the part whose hole they sit in, they are put in their hole and aligned to it automatically.</p>
 <h4 id="f-joint">Joint check</h4>
-<p>Right-click a screw → <b>Joint check…</b> (or <i>Edit</i>; in the Assembly: <i>Fits and clearances → Screw joints</i>). It answers three questions: is the screw strong enough, does the joint stay tight, and what do the tightening torque and temperature do to it. Clamped thickness, engagement and materials are taken from the placement and can be changed; the settings are saved with the screw.</p>
+<p>Double-click a screw, or right-click it in the explorer → <b>Joint check…</b> (in the Assembly: <i>Fits and clearances → Screw joints</i>). It answers three questions: is the screw strong enough, does the joint stay tight, and what do the tightening torque and temperature do to it. Clamped thickness, engagement and materials are taken from the placement and can be changed; the settings are saved with the screw.</p>
 <ul>
   <li><b>Torque and preload</b>: torque = K · d · preload, with the nut factor K (0.2 for dry steel; lower when oiled). Set a share of the proof load, a torque or a preload. The preload is shown as a range (±25 % by default), because friction makes it that uncertain; the torque at which the screw starts to yield is shown too.</li>
   <li><b>Strength</b>: tension and the twist from tightening together against the yield strength, at the highest preload plus the screw's share of the outside load.</li>

@@ -444,7 +444,7 @@ _LIBRARY_STATE = {"error": None}    # text of a library file that could not be r
 
 
 def library_path():
-    """The library is next to SimpleCAD.py; the built program unpacks itself into a folder that
+    """The library is in the main folder of SimpleCAD; the built program unpacks itself into a folder that
     is deleted at the end, so there it is in the user's folder."""
     if getattr(sys, "frozen", False):
         return os.path.join(os.path.expanduser("~"), ".simplecad", LIBRARY_FILE)

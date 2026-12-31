@@ -21,7 +21,8 @@ from pathlib import Path
 ROOT = Path(__file__).parent
 VENV = ROOT / ".venv"
 ICONS = ROOT / "icons"
-ENTRY = ROOT / "SimpleCAD.py"
+SRC = ROOT / "src"                  # SimpleCAD.py and its add-ons
+ENTRY = SRC / "SimpleCAD.py"
 
 # pip requirement -> (import name, what it is used for). The minimum versions are the ones
 # SimpleCAD was tested with (Python 3.13); every package SimpleCAD imports must be listed.
@@ -50,7 +51,7 @@ ADDONS = {"simplecad_simulation": {
     "simplecad_cam": {},
 }
 for _addon, _packages in ADDONS.items():
-    if (ROOT / f"{_addon}.py").exists():
+    if (SRC / f"{_addon}.py").exists():
         PACKAGES.update(_packages)
 REQUIREMENTS = list(PACKAGES)
 # packages PyInstaller cannot trace on its own (compiled parts, imports made inside functions,
@@ -142,12 +143,13 @@ def build_exe(os_name: str):
         "--name", "SimpleCAD",
         "--add-data", f"{ICONS}{sep}icons",
         "--icon", str(icon),
+        "--paths", str(SRC),
         str(ENTRY),
     ]
 
     check_requirements(os_name)       # nothing is built from an incomplete environment
     for addon in ADDONS:
-        if (ROOT / f"{addon}.py").exists():
+        if (SRC / f"{addon}.py").exists():
             cmd += ["--hidden-import", addon]
             bundle = ADDON_BUNDLE.get(addon, {})
             for package in bundle.get("hidden", []):
